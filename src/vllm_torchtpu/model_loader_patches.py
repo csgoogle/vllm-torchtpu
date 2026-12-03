@@ -60,6 +60,7 @@ import time
 import typing
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import torch
 from torch.distributed.constants import default_pg_timeout
@@ -339,6 +340,75 @@ class _OnlineFp8LayerFinisher:
         logger.info("[sharded-ep-load] completed online FP8 for %s", prefix)
 
 
+# 3D/2D stacked-expert tensor suffixes whose leading axis indexes global
+# experts (e.g. Amazon Ergo's [256, ...] routed expert tensors). When EP uses
+# contiguous linear placement, each rank streams only its [e_start:e_end]
+# byte range instead of fetching the whole stacked tensor.
+_STACKED_EXPERT_SUFFIXES: tuple[str, ...] = (
+    ".feed_forward.up_proj",
+    ".feed_forward.up_proj_scale",
+    ".feed_forward.down_proj",
+    ".feed_forward.down_proj_scale",
+    ".feed_forward.expert_output_norm.scale",
+)
+
+
+def _contiguous_expert_slice(
+    local_expert_ids: set[int],
+) -> tuple[int, int] | None:
+    """Return ``(start, end)`` if ``local_expert_ids`` is a non-empty contiguous
+    range ``range(start, end)``, else ``None``."""
+    if not local_expert_ids:
+        return None
+    start = min(local_expert_ids)
+    end = max(local_expert_ids) + 1
+    if end - start != len(local_expert_ids):
+        return None
+    return start, end
+
+
+def _stacked_expert_byte_slice(
+    tensor_meta: Any,
+    size: int,
+    expert_slice: tuple[int, int] | None,
+) -> tuple[int, int, int, Any] | None:
+    """For a stacked ``[E, ...]`` expert tensor, return
+    ``(lead_skip, slice_bytes, trail_skip, sliced_meta)`` for ``expert_slice``.
+
+    Returns ``None`` if the tensor is not a sliceable stacked-expert tensor or
+    already covers all experts.
+    """
+    if expert_slice is None or size <= 0:
+        return None
+    if not tensor_meta.name.endswith(_STACKED_EXPERT_SUFFIXES):
+        return None
+    shape = getattr(tensor_meta, "shape", None)
+    if not shape or len(shape) < 2:
+        return None
+    num_experts = int(shape[0])
+    e_start, e_end = expert_slice
+    local_n = e_end - e_start
+    if (
+        num_experts <= 0
+        or e_start < 0
+        or e_end > num_experts
+        or local_n >= num_experts
+        or size % num_experts != 0
+    ):
+        return None
+
+    import copy
+
+    row_bytes = size // num_experts
+    lead_skip = e_start * row_bytes
+    slice_bytes = local_n * row_bytes
+    trail_skip = (num_experts - e_end) * row_bytes
+    sliced_meta = copy.copy(tensor_meta)
+    new_shape = [local_n, *shape[1:]]
+    sliced_meta.shape = tuple(new_shape) if isinstance(shape, tuple) else new_shape
+    return lead_skip, slice_bytes, trail_skip, sliced_meta
+
+
 def _sharded_runai_weights_iterator(
     hf_weights_files: list[str],
     local_expert_ids: set[int],
@@ -396,6 +466,8 @@ def _sharded_runai_weights_iterator(
                 tensors_by_request.append(run_tensors)
             run_start, run_sizes, run_tensors = None, [], []
 
+        expert_slice = _contiguous_expert_slice(local_expert_ids)
+
         for path, meta in zip(hf_weights_files, metas):
             pos = meta.offset
             for tensor_meta, size in zip(meta.tensors_metadata, meta.read_sizes):
@@ -411,6 +483,23 @@ def _sharded_runai_weights_iterator(
                 elif size == 0:
                     kept += 1
                     zero_size_tensors.append(tensor_meta)
+                elif (
+                    stacked := _stacked_expert_byte_slice(
+                        tensor_meta, size, expert_slice
+                    )
+                ) is not None:
+                    lead_skip, slice_bytes, trail_skip, sliced_meta = stacked
+                    if lead_skip:
+                        _flush(path)
+                    kept += 1
+                    kept_bytes += slice_bytes
+                    skipped_bytes += lead_skip + trail_skip
+                    if run_start is None:
+                        run_start = pos + lead_skip
+                    run_sizes.append(slice_bytes)
+                    run_tensors.append(sliced_meta)
+                    if trail_skip:
+                        _flush(path)
                 else:
                     kept += 1
                     kept_bytes += size

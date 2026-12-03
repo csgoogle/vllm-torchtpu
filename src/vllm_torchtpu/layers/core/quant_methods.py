@@ -13,6 +13,8 @@
 # limitations under the License.
 UNQUANTIZED = "unquantized"
 MXFP4 = "mxfp4"
+MXFP8 = "mxfp8"
+MODELOPT_MXFP8 = "modelopt_mxfp8"
 AWQ = "awq"
 FP8 = "fp8"
 COMPRESSED_TENSORS = "compressed-tensors"

@@ -45,10 +45,13 @@ scaling.
    - Returns output tensor
 """
 
+import math
+import zlib
 from typing import TYPE_CHECKING, Any, cast
 
 import jax.numpy as jnp
 import torch
+from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
@@ -69,8 +72,10 @@ from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
     fused_moe_gmm,
+    load_kmajor_fp4,
     prebuild_fused_moe_kernel,
     quantize_native_fp4_kmajor,
+    requant_load_kmajor_fp4,
     resolve_activation_name,
 )
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
@@ -85,7 +90,7 @@ from vllm_torchtpu.layers.core.quantization import (
     e8m0_to_fp32_bits,
 )
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.utils import synchronize_tensors
+from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
 if TYPE_CHECKING:
     from vllm_torchtpu.layers.adapter.quantization.configs import TpuRoutedExperts
@@ -235,12 +240,117 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
         # situ beta parameters, which this kernel path does not take.
         return resolve_activation_name(layer.activation)
 
+    def _initialize_dummy_native_fp4_weights(self, layer: "TpuRoutedExperts") -> None:
+        """Populate finite non-zero FP4 nibbles and UE8M0 scales under
+        ``--load-format dummy`` for bias-free native MXFP4 MoE layers."""
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is None:
+            return
+        load_format = vllm_config.load_config.load_format
+        load_format = getattr(load_format, "value", load_format)
+        if str(load_format).lower() != "dummy":
+            return
+        seed = zlib.crc32(str(getattr(layer, "layer_name", "experts")).encode())
+        seed += 1234 + int(self.moe.ep_rank) * 104729 + int(self.moe.tp_rank)
+        generator = torch.Generator(device="cpu").manual_seed(seed)
+        for packed_param, scale_param in (
+            (layer.w13_weight, layer.w13_weight_scale),
+            (layer.w2_weight, layer.w2_weight_scale),
+        ):
+            vals = torch.randint(
+                0,
+                256,
+                packed_param.shape,
+                dtype=torch.uint8,
+                device="cpu",
+                generator=generator,
+            )
+            vals.bitwise_and_(0x88).bitwise_or_(0x11)
+            packed_param.data.copy_(vals.to(packed_param.device))
+            fan_in = packed_param.shape[-1] * 2
+            scale_code = max(0, min(254, 127 - round(0.5 * math.log2(max(1, fan_in)))))
+            scale_param.data.fill_(scale_code)
+
+    def _process_native_fp4_weights(
+        self, layer: "TpuRoutedExperts", activation_str: str
+    ) -> None:
+        """Keep bias-free MXFP4 weights in native FP4 K-major layout for gmm_v2.
+
+        Mirrors ``VllmCompressedTensorsW4ANMxfp4MoEMethod``: decodes UE8M0
+        scales to FP32 and either preserves lossless native block-32 scales
+        or requantizes to ``MOE_REQUANTIZE_BLOCK_SIZE`` via JAX.
+        """
+        self._initialize_dummy_native_fp4_weights(layer)
+        w13_packed = layer.w13_weight.data
+        w2_packed = layer.w2_weight.data
+        w13_scale = e8m0_to_fp32_bits(layer.w13_weight_scale.data)
+        w2_scale = e8m0_to_fp32_bits(layer.w2_weight_scale.data)
+
+        requant_block = envs.MOE_REQUANTIZE_BLOCK_SIZE
+        if requant_block is not None:
+            requant_block = int(requant_block)
+            hidden = w13_packed.shape[-1] * 2
+            inter = w2_packed.shape[-1] * 2
+            if hidden % requant_block != 0 or inter % requant_block != 0:
+                raise ValueError(
+                    f"MXFP4 requantization needs hidden ({hidden}) and inter "
+                    f"({inter}) divisible by block ({requant_block})."
+                )
+            w13_weight, w13_scale_4d = requant_load_kmajor_fp4(
+                fresh_buffer(w13_packed), w13_scale, requant_block
+            )
+            w2_weight, w2_scale_4d = requant_load_kmajor_fp4(
+                fresh_buffer(w2_packed), w2_scale, requant_block
+            )
+            mode = f"native FP4 requant block-{requant_block}"
+        else:
+            w13_scale_4d = fresh_buffer(w13_scale.movedim(-1, 1).unsqueeze(-2))
+            w2_scale_4d = fresh_buffer(w2_scale.movedim(-1, 1).unsqueeze(-2))
+            w13_weight = load_kmajor_fp4(fresh_buffer(w13_packed))
+            w2_weight = load_kmajor_fp4(fresh_buffer(w2_packed))
+            mode = "native FP4 block-32"
+
+        layer.w13_weight = torch.nn.Parameter(w13_weight, requires_grad=False)
+        layer.w2_weight = torch.nn.Parameter(w2_weight, requires_grad=False)
+        layer.w13_weight_scale = torch.nn.Parameter(w13_scale_4d, requires_grad=False)
+        layer.w2_weight_scale = torch.nn.Parameter(w2_scale_4d, requires_grad=False)
+
+        if layer.w13_weight.device.type == "tpu":
+            synchronize_tensors(
+                [
+                    layer.w13_weight,
+                    layer.w2_weight,
+                    layer.w13_weight_scale,
+                    layer.w2_weight_scale,
+                ]
+            )
+
+        logger.info_once(
+            "Bias-free MXFP4 MoE weights processed (%s): w13=%s, w2=%s",
+            mode,
+            list(layer.w13_weight.shape),
+            list(layer.w2_weight.shape),
+        )
+        use_ep = layer.moe_config.moe_parallel_config.use_ep
+        if use_ep:
+            moe_routing.validate_linear_ep_placement(layer)
+        moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
+        prebuild_fused_moe_kernel(
+            topk_weights_float32=self._tpu_topk_weights_float32,
+            topk=layer.moe_config.experts_per_token,
+            activation=activation_str,
+            use_ep=use_ep,
+        )
+
     def process_weights_after_loading(self, layer: torch.nn.Module):
         assert isinstance(layer, RoutedExperts)
         layer = cast("TpuRoutedExperts", layer)
-        assert layer.moe_config.has_bias, "MXFP4 quantization requires bias."
 
         activation_str = self._set_tpu_activation(layer)
+
+        if not layer.moe_config.has_bias:
+            self._process_native_fp4_weights(layer, activation_str)
+            return
 
         w13_weight = dequantize_mxfp4_packed(
             layer.w13_weight.data.to("cpu"),

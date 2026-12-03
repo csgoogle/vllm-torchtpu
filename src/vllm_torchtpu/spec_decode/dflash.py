@@ -242,6 +242,28 @@ class DFlashProposer:
             self._draft_tp_matches_target,
             force_share=self._force_share_target_embeddings,
         )
+        # Target embeddings may be wider than the draft's compute dtype
+        # (e.g. Ergo stores tok_embeddings in FP32 while running in BF16).
+        # Cast the shared embed_input_ids output so vLLM < PR #71117 does not
+        # feed FP32 activations into BF16 draft layers.
+        draft_dtype = self.vllm_config.model_config.dtype
+        embed_tokens = getattr(self.draft_model.model, "embed_tokens", None)
+        embed_weight = getattr(embed_tokens, "weight", None)
+        if (
+            embed_weight is not None
+            and embed_weight.dtype != draft_dtype
+            and hasattr(self.draft_model.model, "embed_input_ids")
+        ):
+            orig_embed_input_ids = self.draft_model.model.embed_input_ids
+
+            def _cast_embed_input_ids(
+                input_ids: torch.Tensor,
+                _orig=orig_embed_input_ids,
+                _dtype=draft_dtype,
+            ) -> torch.Tensor:
+                return _orig(input_ids).to(_dtype)
+
+            self.draft_model.model.embed_input_ids = _cast_embed_input_ids
         maybe_share_lm_head(
             self.draft_model,
             target_model,
@@ -780,7 +802,9 @@ class DFlashProposer:
         # matching what the runner hands the real update.
         target_hidden = self.vllm_config.model_config.get_hidden_size()
         assert self.draft_model is not None
-        dtype = self.draft_model.model.embed_tokens.weight.dtype
+        # Use the model's compute dtype rather than embed_tokens.weight.dtype:
+        # models like Ergo store FP32 embeddings while running aux states in BF16.
+        dtype = self.vllm_config.model_config.dtype
         dummy_hidden = [
             torch.zeros((num_tokens, target_hidden), dtype=dtype, device=runner.device)
             for _ in self._target_layer_ids
