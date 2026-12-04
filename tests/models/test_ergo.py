@@ -122,7 +122,7 @@ def test_ergo_residual_norm_matches_upstream_bf16_rounding() -> None:
     torch = pytest.importorskip("torch")
     from vllm_torchtpu.models.ergo.layers import ergo_residual_norm
 
-    torch.manual_seed(0)
+    torch.default_generator.manual_seed(0)
     t, h = 4, 128
     eps = 1e-12
     branch = torch.randn(t, h, dtype=torch.bfloat16)
@@ -165,7 +165,7 @@ def test_ergo_post_expert_finalize_and_ep_equivalence() -> None:
     torch = pytest.importorskip("torch")
     from vllm_torchtpu.models.ergo.layers import ergo_post_expert_finalize
 
-    torch.manual_seed(42)
+    torch.default_generator.manual_seed(42)
     tokens, topk, hidden, num_experts = 5, 4, 64, 16
     eps = 1e-12
     rows = torch.randn(tokens, topk, hidden, dtype=torch.bfloat16)
@@ -224,7 +224,7 @@ def test_ergo_cpu_reference_relu2_mxfp8_and_requant() -> None:
     )
     from vllm_torchtpu.models.ergo.layers import selected_ergo_expert_outputs_cpu
 
-    torch.manual_seed(7)
+    torch.default_generator.manual_seed(7)
     # Verify UE8M0 bit decoding edge cases.
     u8 = torch.tensor([0, 126, 127, 128, 254], dtype=torch.uint8)
     decoded = e8m0_to_fp32_bits(u8)
@@ -311,3 +311,1840 @@ def test_ergo_weights_mapper_and_transpose_in_out() -> None:
     assert out["layers.1.feed_forward.shared_up_proj"].shape == (16, 8)
     assert out["layers.1.feed_forward.shared_down_proj"].shape == (8, 16)
     assert out["layers.1.attention.wo.weight"].shape == (8, 8)
+
+
+def test_pack_unpack_ergo_dp_moe_inputs() -> None:
+    torch = pytest.importorskip("torch")
+    from vllm_torchtpu.models.ergo.layers import (
+        pack_ergo_dp_moe_inputs,
+        unpack_ergo_dp_moe_inputs,
+    )
+
+    torch.default_generator.manual_seed(123)
+    dp_size, t_local, hidden, top_k = 4, 7, 256, 8
+    xs = [torch.randn(t_local, hidden, dtype=torch.bfloat16) for _ in range(dp_size)]
+    ws = [torch.rand(t_local, top_k, dtype=torch.float32) * 2.5 for _ in range(dp_size)]
+    # Zero out a padded token row to verify exact zero preservation.
+    ws[2][-1].zero_()
+    ws[0][0, 0] = 1e-5
+    ids_list = [
+        torch.randint(0, 256, (t_local, top_k), dtype=torch.int32)
+        for _ in range(dp_size)
+    ]
+    # Also exercise wider signed 16-bit IDs (up to 32767 and -1).
+    ids_list[1][0, 0] = 0
+    ids_list[1][0, 1] = 255
+    ids_list[1][0, 2] = 256
+    ids_list[1][0, 3] = 32767
+    ids_list[1][0, 4] = -1
+
+    packed_ranks = [
+        pack_ergo_dp_moe_inputs(x, w, i) for x, w, i in zip(xs, ws, ids_list)
+    ]
+    # Simulate DP all_gather along dim=0.
+    gathered = torch.cat(packed_ranks, dim=0)
+    assert gathered.dtype == torch.bfloat16
+    assert gathered.shape == (dp_size * t_local, hidden + 5 * top_k)
+
+    got_x, got_w, got_ids = unpack_ergo_dp_moe_inputs(gathered, hidden, top_k)
+    ref_x = torch.cat(xs, dim=0)
+    ref_w = torch.cat(ws, dim=0)
+    ref_ids = torch.cat(ids_list, dim=0)
+
+    assert torch.equal(got_x, ref_x)
+    assert torch.equal(got_ids, ref_ids)
+    assert torch.equal(got_w[2 * t_local + t_local - 1], torch.zeros(top_k))
+    torch.testing.assert_close(got_w, ref_w, atol=1e-6, rtol=1e-6)
+
+
+def test_ergo_bf16_combine_and_packed_tp_all_reduce_equivalence() -> None:
+    torch = pytest.importorskip("torch")
+
+    torch.default_generator.manual_seed(99)
+    dp_size, tp_size, t_local, hidden = 4, 8, 6, 128
+    t_global = dp_size * t_local
+
+    # Per-(dp, tp) routed partial outputs [T_global, H] and shared partials [T_local, H].
+    routed_partials = torch.randn(
+        dp_size, tp_size, t_global, hidden, dtype=torch.bfloat16
+    )
+    shared_partials = torch.randn(
+        dp_size, tp_size, t_local, hidden, dtype=torch.bfloat16
+    )
+
+    # Baseline: FP32 DP reduce_scatter + separate FP32 routed TP AR + separate BF16 shared TP AR.
+    base_routed_dp = routed_partials.float().sum(dim=0)  # [tp, t_global, H]
+    base_routed_dp = base_routed_dp.reshape(tp_size, dp_size, t_local, hidden)
+    base_routed = base_routed_dp.sum(dim=0).to(torch.bfloat16)  # [dp, t_local, H]
+    base_shared = shared_partials.sum(dim=1)  # [dp, t_local, H]
+
+    # N2.3: BF16 DP reduce_scatter + packed cat([routed, shared], dim=0) single TP AR.
+    rs_bf16 = routed_partials.sum(dim=0).reshape(tp_size, dp_size, t_local, hidden)
+    packed_out = []
+    for d in range(dp_size):
+        per_tp = [
+            torch.cat([rs_bf16[r, d], shared_partials[d, r]], dim=0)
+            for r in range(tp_size)
+        ]
+        reduced = torch.stack(per_tp, dim=0).sum(dim=0)
+        r_out, s_out = reduced.split(t_local, dim=0)
+        packed_out.append((r_out, s_out))
+    got_routed = torch.stack([p[0] for p in packed_out], dim=0)
+    got_shared = torch.stack([p[1] for p in packed_out], dim=0)
+
+    assert torch.equal(got_shared, base_shared)
+    cos = torch.nn.functional.cosine_similarity(
+        got_routed.float().flatten(), base_routed.float().flatten(), dim=0
+    )
+    assert float(cos) > 0.9999
+
+
+def test_expert_major_rms_norm_parity_ep1_ep32_empty_and_padded() -> None:
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    torch = pytest.importorskip("torch")
+    from vllm_torchtpu.layers.core.fused_moe_gmm import (
+        _expert_major_rms_norm_jax,
+        _prefix_relu2,
+        prepare_routed_gmm_inputs,
+    )
+    from vllm_torchtpu.models.ergo.layers import ergo_post_expert_finalize
+
+    def _run_sorted_expert_pipeline(
+        x_jnp,
+        w1_jnp,
+        w2_jnp,
+        scale_jnp,
+        weights_jnp,
+        ids_jnp,
+        *,
+        experts_start: int | None,
+        skip_padded_tokens: bool,
+        eps: float,
+    ):
+        num_tokens, topk = ids_jnp.shape
+        local_e = w1_jnp.shape[0]
+        if experts_start is not None:
+            local_ids = ids_jnp - experts_start
+            valid = (local_ids >= 0) & (local_ids < local_e)
+            w_masked = jnp.where(valid, weights_jnp, 0.0)
+            ids_masked = jnp.where(valid, local_ids, -1)
+            use_ep = True
+        else:
+            w_masked = weights_jnp
+            ids_masked = ids_jnp
+            use_ep = False
+
+        (
+            x_sorted,
+            group_sizes,
+            argsort_revert,
+            topk_weights_flat,
+            valid_mask,
+            _,
+        ) = prepare_routed_gmm_inputs(
+            x_jnp,
+            ids_masked,
+            w_masked,
+            local_num_experts=local_e,
+            topk=topk,
+            use_ep=use_ep,
+            use_sparse_core=False,
+            skip_padded_tokens=skip_padded_tokens,
+        )
+        # Simulate grouped GEMM1 -> ReLU^2 -> grouped GEMM2 on valid prefix,
+        # injecting NaNs in the uninitialized tail rows past valid_count.
+        m = x_sorted.shape[0]
+        group_ends = jnp.cumsum(group_sizes, dtype=jnp.int32)
+        valid_count = int(group_ends[-1])
+        row_idx = jnp.arange(m, dtype=jnp.int32)
+        e_of_row = jnp.clip(
+            jnp.searchsorted(group_ends, row_idx, side="right"), 0, local_e - 1
+        )
+
+        # Row-wise matmul matching gmm1 / gmm2 for valid prefix, NaN tail.
+        gmm1 = jnp.einsum("mh,mhi->mi", x_sorted.astype(jnp.float32), w1_jnp[e_of_row].astype(jnp.float32)).astype(jnp.bfloat16)
+        if valid_count < m:
+            gmm1 = gmm1.at[valid_count:].set(jnp.nan)
+        act = _prefix_relu2(gmm1, group_sizes)
+        gmm2 = jnp.einsum("mi,mih->mh", act.astype(jnp.float32), w2_jnp[e_of_row].astype(jnp.float32)).astype(jnp.bfloat16)
+        if valid_count < m:
+            gmm2 = gmm2.at[valid_count:].set(jnp.nan)
+
+        normed = _expert_major_rms_norm_jax(gmm2, scale_jnp, group_sizes, eps)
+        token_hidden = normed[argsort_revert].reshape((num_tokens, topk, -1))
+        token_hidden = token_hidden * topk_weights_flat.reshape((num_tokens, topk, 1))
+        token_hidden = jnp.where(
+            valid_mask.reshape((num_tokens, topk, 1)), token_hidden, 0.0
+        )
+        return token_hidden.sum(axis=1).astype(jnp.bfloat16)
+
+    torch.default_generator.manual_seed(2026)
+    eps = 1e-12
+
+    # Case 1: EP=1 small decode (T=1, T=4) and prefill (T=32) + padded tokens.
+    for num_tokens, pad_tail in [(1, 0), (4, 1), (32, 5)]:
+        num_experts, topk, hidden, inter = 16, 4, 64, 32
+        x_t = torch.randn(num_tokens, hidden, dtype=torch.bfloat16)
+        w1_t = torch.randn(num_experts, hidden, inter, dtype=torch.bfloat16) * 0.1
+        w2_t = torch.randn(num_experts, inter, hidden, dtype=torch.bfloat16) * 0.1
+        scales_t = torch.randn(num_experts, hidden, dtype=torch.float32)
+        ids_t = torch.randint(0, num_experts, (num_tokens, topk), dtype=torch.int32)
+        # Force some empty experts (never selected).
+        ids_t = torch.where(ids_t == 3, torch.zeros_like(ids_t), ids_t)
+        weights_t = torch.rand(num_tokens, topk, dtype=torch.float32) + 0.05
+        if pad_tail > 0:
+            weights_t[-pad_tail:].zero_()
+
+        # Reference: return_rows + ergo_post_expert_finalize.
+        up_ref = torch.einsum(
+            "th,tkhi->tki", x_t.float(), w1_t[ids_t.long()].float()
+        ).to(torch.bfloat16)
+        act_ref = torch.relu(up_ref.float()).square().to(torch.bfloat16)
+        rows_ref = torch.einsum(
+            "tki,tkih->tkh", act_ref.float(), w2_t[ids_t.long()].float()
+        ).to(torch.bfloat16)
+        ref_out = ergo_post_expert_finalize(
+            rows_ref, scales_t, weights_t, ids_t, eps, round_routes=True, out_dtype=torch.bfloat16
+        )
+
+        got_jnp = _run_sorted_expert_pipeline(
+            jnp.asarray(x_t.float().numpy(), dtype=jnp.bfloat16),
+            jnp.asarray(w1_t.float().numpy(), dtype=jnp.bfloat16),
+            jnp.asarray(w2_t.float().numpy(), dtype=jnp.bfloat16),
+            jnp.asarray(scales_t.numpy(), dtype=jnp.float32),
+            jnp.asarray(weights_t.numpy(), dtype=jnp.float32),
+            jnp.asarray(ids_t.numpy(), dtype=jnp.int32),
+            experts_start=None,
+            skip_padded_tokens=pad_tail > 0,
+            eps=eps,
+        )
+        got_t = torch.from_numpy(
+            jax.device_get(got_jnp.astype(jnp.float32)).copy()
+        ).to(torch.bfloat16)
+        assert torch.isfinite(got_t).all()
+        if pad_tail > 0:
+            assert torch.equal(got_t[-pad_tail:], torch.zeros_like(got_t[-pad_tail:]))
+        torch.testing.assert_close(got_t, ref_out, atol=2e-2, rtol=2e-2)
+
+    # Case 2: EP=32 (256 experts, 8 local experts/rank, topk=8) with empty ranks & experts.
+    ep_size, local_e, topk, num_tokens, hidden, inter = 32, 8, 8, 12, 64, 32
+    num_experts = ep_size * local_e
+    x_t = torch.randn(num_tokens, hidden, dtype=torch.bfloat16)
+    w1_t = torch.randn(num_experts, hidden, inter, dtype=torch.bfloat16) * 0.1
+    w2_t = torch.randn(num_experts, inter, hidden, dtype=torch.bfloat16) * 0.1
+    scales_t = torch.randn(num_experts, hidden, dtype=torch.float32)
+    # Route only into a subset of experts so several EP ranks have valid_count == 0.
+    ids_t = torch.randint(0, 128, (num_tokens, topk), dtype=torch.int32)
+    weights_t = torch.rand(num_tokens, topk, dtype=torch.float32) + 0.05
+    weights_t[-2:].zero_()  # padded tail tokens
+
+    up_ref = torch.einsum(
+        "th,tkhi->tki", x_t.float(), w1_t[ids_t.long()].float()
+    ).to(torch.bfloat16)
+    act_ref = torch.relu(up_ref.float()).square().to(torch.bfloat16)
+    rows_ref = torch.einsum(
+        "tki,tkih->tkh", act_ref.float(), w2_t[ids_t.long()].float()
+    ).to(torch.bfloat16)
+    ref_ep = ergo_post_expert_finalize(
+        rows_ref, scales_t, weights_t, ids_t, eps, round_routes=True, out_dtype=torch.float32
+    )
+
+    x_jnp = jnp.asarray(x_t.float().numpy(), dtype=jnp.bfloat16)
+    w_jnp = jnp.asarray(weights_t.numpy(), dtype=jnp.float32)
+    ids_jnp = jnp.asarray(ids_t.numpy(), dtype=jnp.int32)
+    ep_sum = jnp.zeros((num_tokens, hidden), dtype=jnp.float32)
+    for rank in range(ep_size):
+        start = rank * local_e
+        partial = _run_sorted_expert_pipeline(
+            x_jnp,
+            jnp.asarray(w1_t[start : start + local_e].float().numpy(), dtype=jnp.bfloat16),
+            jnp.asarray(w2_t[start : start + local_e].float().numpy(), dtype=jnp.bfloat16),
+            jnp.asarray(scales_t[start : start + local_e].numpy(), dtype=jnp.float32),
+            w_jnp,
+            ids_jnp,
+            experts_start=start,
+            skip_padded_tokens=True,
+            eps=eps,
+        )
+        ep_sum = ep_sum + partial.astype(jnp.float32)
+
+    got_ep = torch.from_numpy(jax.device_get(ep_sum).copy())
+    assert torch.isfinite(got_ep).all()
+    assert torch.equal(got_ep[-2:], torch.zeros_like(got_ep[-2:]))
+    cos = torch.nn.functional.cosine_similarity(
+        got_ep[:-2].flatten(), ref_ep[:-2].flatten(), dim=0
+    )
+    assert float(cos) > 0.9999
+
+
+def test_expert_major_rms_norm_pallas_body_and_tpu7x_lowering() -> None:
+    import functools
+
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.experimental import pallas as pl
+    from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+
+    from vllm_torchtpu.layers.core.fused_moe_gmm import (
+        _expert_major_rms_norm_jax,
+        _prefix_relu2,
+        _prefix_relu2_pipeline_body,
+        _rms_norm_pipeline_body,
+        expert_major_rms_norm,
+    )
+
+    # 1. Execute Pallas kernel bodies directly via interpret=True on CPU and
+    #    prove bit-exact parity with pure-JAX reference across edge cases.
+    key = jax.random.PRNGKey(7)
+    cases = [
+        ("all_empty", 32, 256, [0, 0, 0, 0], 16, 128),
+        ("single_expert_multi_block", 64, 256, [48, 0, 0, 0], 16, 128),
+        ("mixed_empty_and_partial", 64, 256, [0, 5, 0, 0, 13, 0, 1, 0], 16, 128),
+        ("exact_boundaries", 64, 256, [16, 16, 0, 16], 16, 128),
+        ("ergo_8x8192", 128, 8192, [0, 19, 64, 0, 1, 11, 0, 7], 64, 1024),
+    ]
+    for name, m, h, gs, block_m, h_tile in cases:
+        k1, k2, key = jax.random.split(key, 3)
+        gs_arr = jnp.array(gs, dtype=jnp.int32)
+        vc = int(gs_arr.sum())
+        num_blocks = max(1, (vc + block_m - 1) // block_m)
+        x = jax.random.normal(k1, (m, h), dtype=jnp.bfloat16)
+        if vc < m:
+            x = x.at[vc:].set(jnp.nan)
+        scale = jax.random.normal(k2, (len(gs), h), dtype=jnp.float32)
+        group_bounds = jnp.concatenate(
+            [jnp.zeros((1,), dtype=jnp.int32), jnp.cumsum(gs_arr, dtype=jnp.int32)]
+        )
+        scale_3d = scale[:, None, :]
+
+        def _norm_step(gb_ref, sc_ref, x_ref, y_ref):
+            _rms_norm_pipeline_body(
+                x_ref,
+                y_ref,
+                group_bounds_ref=gb_ref,
+                scale_vmem_ref=sc_ref,
+                num_experts=len(gs),
+                hidden_size=h,
+                block_m=block_m,
+                h_tile=h_tile,
+                eps=1e-12,
+            )
+
+        got = pl.pallas_call(
+            _norm_step,
+            out_shape=jax.ShapeDtypeStruct((num_blocks * block_m, h), jnp.bfloat16),
+            grid=(num_blocks,),
+            in_specs=[
+                pl.BlockSpec(group_bounds.shape, lambda _: (0,)),
+                pl.BlockSpec(scale_3d.shape, lambda _: (0, 0, 0)),
+                pl.BlockSpec((block_m, h), lambda b: (b, 0)),
+            ],
+            out_specs=pl.BlockSpec((block_m, h), lambda b: (b, 0)),
+            interpret=True,
+        )(group_bounds, scale_3d, x[: num_blocks * block_m])
+
+        ref = _expert_major_rms_norm_jax(x, scale, gs_arr, 1e-12)
+        if vc > 0:
+            assert jnp.all(jnp.isfinite(got[:vc])), f"{name}: non-finite in prefix"
+            # Allow at most 1 BF16 ULP from FP32 tiled-vs-flat sum-of-squares order.
+            got_bits = jax.lax.bitcast_convert_type(got[:vc], jnp.uint16).astype(jnp.int32)
+            ref_bits = jax.lax.bitcast_convert_type(ref[:vc], jnp.uint16).astype(jnp.int32)
+            assert int(jnp.max(jnp.abs(got_bits - ref_bits))) <= 1, (
+                f"{name}: >1 BF16 ULP mismatch vs JAX ref"
+            )
+
+        # Also verify _prefix_relu2_pipeline_body via interpret=True.
+        def _relu2_step(x_ref, y_ref):
+            _prefix_relu2_pipeline_body(x_ref, y_ref, hidden_size=h, h_tile=h_tile)
+
+        got_r2 = pl.pallas_call(
+            _relu2_step,
+            out_shape=jax.ShapeDtypeStruct((num_blocks * block_m, h), jnp.bfloat16),
+            grid=(num_blocks,),
+            in_specs=[pl.BlockSpec((block_m, h), lambda b: (b, 0))],
+            out_specs=pl.BlockSpec((block_m, h), lambda b: (b, 0)),
+            interpret=True,
+        )(x[: num_blocks * block_m])
+        if vc > 0:
+            ref_r2 = jnp.square(jax.nn.relu(x[:vc].astype(jnp.float32))).astype(
+                jnp.bfloat16
+            )
+            assert jnp.array_equal(got_r2[:vc], ref_r2), f"{name}: relu2 mismatch"
+
+    # 2. Verify Mosaic TPU7x lowering for decode & prefill Ergo shapes.
+    mesh = AbstractMesh(
+        (1,),
+        ("x",),
+        abstract_device=AbstractDevice("TPU7x", num_cores=2, platform="tpu"),
+    )
+    norm_jit = jax.jit(functools.partial(expert_major_rms_norm, eps=1e-12))
+    relu2_jit = jax.jit(_prefix_relu2)
+    with use_abstract_mesh(mesh):
+        for m in (16, 32, 2048, 262144):
+            x_s = jax.ShapeDtypeStruct((m, 8192), jnp.bfloat16)
+            sc_s = jax.ShapeDtypeStruct((8, 8192), jnp.float32)
+            gs_s = jax.ShapeDtypeStruct((8,), jnp.int32)
+            hlo = norm_jit.trace(x_s, sc_s, gs_s).lower(lowering_platforms=("tpu",)).as_text()
+            assert "ergo_expert_major_rms_norm" in hlo
+
+            r_s = jax.ShapeDtypeStruct((m, 4096), jnp.bfloat16)
+            hlo_r2 = relu2_jit.trace(r_s, gs_s).lower(lowering_platforms=("tpu",)).as_text()
+            assert "ergo_prefix_relu2" in hlo_r2
+
+
+def test_ergo_quantize_on_load_prefixes_non_expert_only(monkeypatch) -> None:
+    pytest.importorskip("torch")
+    from vllm_torchtpu.layers.adapter.quantization.configs import (
+        should_quantize_on_load,
+    )
+
+    monkeypatch.setenv(
+        "QUANTIZE_ON_LOAD_PREFIXES",
+        "wqkv,wo,shared_up_proj,shared_down_proj,feed_forward.up,feed_forward.down",
+    )
+    should_match = [
+        "model.layers.0.attention.wqkv",
+        "model.layers.0.attention.wo",
+        "model.layers.0.feed_forward.up",
+        "model.layers.0.feed_forward.down",
+        "model.layers.1.attention.wqkv",
+        "model.layers.1.attention.wo",
+        "model.layers.1.feed_forward.shared_up_proj",
+        "model.layers.1.feed_forward.shared_down_proj",
+    ]
+    should_skip = [
+        "model.embed_tokens",
+        "lm_head",
+        "model.layers.1.feed_forward.gate",
+        "model.layers.1.feed_forward.experts",
+    ]
+    for p in should_match:
+        assert should_quantize_on_load(p), f"Expected FP8 quantize-on-load for {p}"
+    for p in should_skip:
+        assert not should_quantize_on_load(p), f"Must NOT quantize-on-load {p}"
+
+
+def test_gmm_v2_compact_ue8m0_scale_tpu7x_lowering_and_decode() -> None:
+    import functools
+
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    torch = pytest.importorskip("torch")
+    from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+
+    from vllm_torchtpu.kernels.megablox.gmm_v2 import gmm_v2
+    from vllm_torchtpu.layers.core.quantization import e8m0_to_fp32_bits
+
+    # Verify all 256 UE8M0 byte values decode identically to e8m0_to_fp32_bits.
+    u8_t = torch.arange(256, dtype=torch.uint8)
+    ref_f32 = e8m0_to_fp32_bits(u8_t)
+
+    u8_j = jnp.arange(256, dtype=jnp.uint8)
+    u32_j = u8_j.astype(jnp.uint32)
+    bits_j = jnp.where(
+        u32_j == 0,
+        jnp.uint32(1 << 22),
+        jax.lax.shift_left(u32_j, jnp.uint32(23)),
+    )
+    got_f32 = torch.from_numpy(
+        jax.device_get(jax.lax.bitcast_convert_type(bits_j, jnp.float32)).copy()
+    )
+    assert torch.equal(got_f32.view(torch.int32), ref_f32.view(torch.int32))
+
+    # Verify TPU7x Mosaic lowering for Ergo w13 & w2 compact 3D uint8 UE8M0 scales.
+    mesh = AbstractMesh(
+        (1,),
+        ("x",),
+        abstract_device=AbstractDevice("TPU7x", num_cores=2, platform="tpu"),
+    )
+    fn = jax.jit(
+        functools.partial(
+            gmm_v2,
+            rhs_bias=None,
+            zero_initialize=False,
+            fuse_act=None,
+            preferred_element_type=jnp.bfloat16,
+            maybe_quantize_lhs=True,
+        )
+    )
+    with use_abstract_mesh(mesh):
+        for k, n in ((8192, 4096), (4096, 8192)):
+            for m in (8, 32, 2048, 262144):
+                lhs = jax.ShapeDtypeStruct((m, k), jnp.bfloat16)
+                rhs = jax.ShapeDtypeStruct((8, k, n), jnp.float8_e4m3fn)
+                rhs_scale = jax.ShapeDtypeStruct((8, k // 32, n), jnp.uint8)
+                gs = jax.ShapeDtypeStruct((8,), jnp.int32)
+                go = jax.ShapeDtypeStruct((), jnp.int32)
+                hlo = fn.trace(
+                    lhs=lhs, rhs=rhs, group_sizes=gs, rhs_scale=rhs_scale, group_offset=go
+                ).lower(lowering_platforms=("tpu",)).as_text()
+                assert "gmm_v2" in hlo or len(hlo) > 10000
+
+    # Also verify bit-exact fused relu2_no_mul VMEM epilogue + TPU7x Mosaic lowering.
+    from vllm_torchtpu.kernels.megablox.gmm_v2 import apply_act_fn
+
+    acc = jax.random.normal(jax.random.PRNGKey(1), (64, 256), dtype=jnp.float32) * 3.0
+    got_r2 = apply_act_fn(acc, "relu2_no_mul").astype(jnp.bfloat16)
+    ref_r2 = jnp.square(
+        jax.nn.relu(acc.astype(jnp.bfloat16).astype(jnp.float32))
+    ).astype(jnp.bfloat16)
+    assert jnp.array_equal(got_r2, ref_r2)
+
+    fn_relu2 = jax.jit(
+        functools.partial(
+            gmm_v2,
+            rhs_bias=None,
+            zero_initialize=False,
+            fuse_act="relu2_no_mul",
+            preferred_element_type=jnp.bfloat16,
+            maybe_quantize_lhs=True,
+        )
+    )
+    with use_abstract_mesh(mesh):
+        for m in (8, 32, 2048, 262144):
+            lhs = jax.ShapeDtypeStruct((m, 8192), jnp.bfloat16)
+            rhs = jax.ShapeDtypeStruct((8, 8192, 4096), jnp.float8_e4m3fn)
+            rhs_scale = jax.ShapeDtypeStruct((8, 256, 4096), jnp.uint8)
+            gs = jax.ShapeDtypeStruct((8,), jnp.int32)
+            go = jax.ShapeDtypeStruct((), jnp.int32)
+            hlo = fn_relu2.trace(
+                lhs=lhs, rhs=rhs, group_sizes=gs, rhs_scale=rhs_scale, group_offset=go
+            ).lower(lowering_platforms=("tpu",)).as_text()
+            assert "act_relu2_no_mul" in hlo
+
+
+def test_fp8_online_quant_replaces_oversized_storage() -> None:
+    """Online BF16->FP8 linear quantization must not alias into 2x BF16 storage."""
+    import torch
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+        VllmFp8Config,
+        VllmFp8LinearMethodTPU,
+    )
+
+    cfg = VllmFp8Config(
+        is_checkpoint_fp8_serialized=False,
+        activation_scheme="dynamic",
+    )
+    method = VllmFp8LinearMethodTPU(cfg, linear_config=None, prefix="test.linear")
+
+    class _DummyLinear(torch.nn.Module):
+        pass
+
+    layer = _DummyLinear()
+    sentinel_loader = lambda p, w: None  # noqa: E731
+    param = torch.nn.Parameter(
+        torch.randn(128, 256, dtype=torch.bfloat16), requires_grad=False
+    )
+    param.weight_loader = sentinel_loader  # type: ignore[attr-defined]
+    layer.register_parameter("weight", param)
+
+    method.process_weights_after_loading(layer)
+
+    assert layer.weight.dtype == torch.float8_e4m3fn
+    assert tuple(layer.weight.shape) == (256, 128)
+    assert layer.weight._base is None
+    assert layer.weight.untyped_storage().nbytes() == layer.weight.nbytes
+    assert getattr(layer.weight, "weight_loader", None) is sentinel_loader
+    assert layer.weight_scale.dtype == torch.float32
+    assert layer.weight_scale._base is None
+    assert layer.weight_scale.untyped_storage().nbytes() == layer.weight_scale.nbytes
+
+
+def test_sparse_core_ragged_kernels_guard_zero_grid_tpu7x_lowering() -> None:
+    """SparseCore ragged_gather_v2 & ragged_gather_reduce_v3 must guard grid=(0,)."""
+    import inspect
+
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+
+    from vllm_torchtpu.kernels.sparse_core import (
+        ragged_gather_reduce_v3,
+        ragged_gather_v2,
+    )
+
+    assert "@pl.when(num_blocks > 0)" in inspect.getsource(
+        ragged_gather_v2.main_kernel_v2
+    )
+    assert "@pl.when(num_route_chunks > 0)" in inspect.getsource(
+        ragged_gather_reduce_v3._main_kernel
+    )
+
+    mesh = AbstractMesh(
+        (1,),
+        ("x",),
+        abstract_device=AbstractDevice("TPU7x", num_cores=2, platform="tpu"),
+    )
+    with use_abstract_mesh(mesh):
+        for num_tokens in (64, 128, 2048):
+            m = num_tokens * 8
+            x_in = jax.ShapeDtypeStruct((num_tokens, 8192), jnp.bfloat16)
+            idx = jax.ShapeDtypeStruct((m,), jnp.int32)
+            start = jax.ShapeDtypeStruct((1,), jnp.int32)
+            end = jax.ShapeDtypeStruct((1,), jnp.int32)
+            hlo_g = (
+                ragged_gather_v2.ragged_gather_v2.trace(x_in, idx, start, end)
+                .lower(lowering_platforms=("tpu",))
+                .as_text()
+            )
+            assert "sc_ragged_gather_v2" in hlo_g
+
+        # v3 triggers when 2 * M * H * 2B >= 0.6 * 64MB -> M >= 1229 (e.g. 2048 tokens)
+        m_v3 = 2048 * 8
+        x_v3 = jax.ShapeDtypeStruct((m_v3, 8192), jnp.bfloat16)
+        idx_v3 = jax.ShapeDtypeStruct((m_v3,), jnp.int32)
+        w_v3 = jax.ShapeDtypeStruct((m_v3,), jnp.float32)
+        mask_v3 = jax.ShapeDtypeStruct((m_v3,), jnp.bool_)
+        hlo_r = (
+            ragged_gather_reduce_v3.ragged_gather_reduce.trace(
+                x_v3, idx_v3, w_v3, mask_v3, reduce_group_size=8
+            )
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
+        )
+        assert "sc_ragged_gather_reduce_v3" in hlo_r
+
+
+def test_pack_unpack_ergo_dp_moe_inputs_fp8() -> None:
+    """Block-128 FP8 DP all-gather packing cuts wire bytes ~49% with exact routing."""
+    import torch
+    from vllm_torchtpu.models.ergo.layers import (
+        pack_ergo_dp_moe_inputs,
+        pack_ergo_dp_moe_inputs_fp8,
+        unpack_ergo_dp_moe_inputs_fp8,
+    )
+
+    torch.default_generator.manual_seed(17)
+    t_local, hidden, top_k = 32, 8192, 8
+    x = torch.randn(t_local, hidden, dtype=torch.bfloat16)
+    # Inject 50x outlier channels in two blocks to verify block-128 isolation.
+    x[:, 7] *= 50.0
+    x[:, 4099] *= -40.0
+    weights = torch.rand(t_local, top_k, dtype=torch.float32) * 2.5
+    weights[-3:].zero_()
+    ids = torch.randint(0, 256, (t_local, top_k), dtype=torch.int32)
+    ids[-1, 0] = -1
+
+    bf16_packed = pack_ergo_dp_moe_inputs(x, weights, ids)
+    x_i8, meta_bf16 = pack_ergo_dp_moe_inputs_fp8(x, weights, ids, block_size=128)
+    fp8_bytes = x_i8.nbytes + meta_bf16.nbytes
+    assert fp8_bytes < bf16_packed.nbytes * 0.52
+
+    # Simulate DP=4 all-gather along dim 0.
+    x_out, w_out, ids_out = unpack_ergo_dp_moe_inputs_fp8(
+        x_i8.repeat(4, 1),
+        meta_bf16.repeat(4, 1),
+        hidden,
+        top_k,
+        x.dtype,
+        block_size=128,
+    )
+    assert x_out.shape == (t_local * 4, hidden)
+    assert x_out.dtype == torch.bfloat16
+    assert torch.equal(w_out[:t_local], weights)
+    assert torch.equal(ids_out[:t_local], ids)
+    cos = torch.nn.functional.cosine_similarity(
+        x_out[:t_local].float().flatten(), x.float().flatten(), dim=0
+    )
+    assert float(cos) > 0.998
+
+
+def test_gmm_v2_mxfp4_compact_ue8m0_tpu7x_lowering() -> None:
+    """MXFP4 native float4_e2m1fn + compact 3D uint8 UE8M0 lowers on TPU7x."""
+    import functools
+
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+
+    from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+        TileSizes,
+        gmm_v2,
+        make_gmm_configs,
+    )
+
+    mesh = AbstractMesh(
+        (1,),
+        ("x",),
+        abstract_device=AbstractDevice("TPU7x", num_cores=2, platform="tpu"),
+    )
+    with use_abstract_mesh(mesh):
+        # Verify discriminator: MXFP4 (block-32, no global_scale) -> e8m0=True,
+        # NVFP4 (block-16, with global_scale) -> e8m0=False.
+        lhs_s = jax.ShapeDtypeStruct((32, 8192), jnp.bfloat16)
+        rhs_s = jax.ShapeDtypeStruct((8, 8192, 4096), jnp.float4_e2m1fn)
+        gs_s = jax.ShapeDtypeStruct((8,), jnp.int32)
+        go_s = jax.ShapeDtypeStruct((1,), jnp.int32)
+        mxfp4_scale = jax.ShapeDtypeStruct((8, 256, 4096), jnp.uint8)
+        nvfp4_scale = jax.ShapeDtypeStruct((8, 512, 4096), jnp.uint8)
+        nvfp4_gscale = jax.ShapeDtypeStruct((8, 1, 4096), jnp.float32)
+        tiles = TileSizes(tile_m=32, tile_k=1024, tile_n=1024, bucket_base=32)
+
+        cfg_mx = make_gmm_configs(
+            lhs_s,
+            rhs_s,
+            mxfp4_scale,
+            None,
+            gs_s,
+            go_s,
+            tile_info=tiles,
+            vmem_limit_bytes=32 * 1024 * 1024,
+            out_dtype=jnp.bfloat16,
+            acc_dtype=jnp.float32,
+            maybe_quantize_lhs=False,
+            zero_initialize=False,
+        )
+        assert cfg_mx.rhs_cfgs.has_compact_scale is True
+        assert cfg_mx.rhs_cfgs.compact_scale_is_e8m0 is True
+
+        cfg_nv = make_gmm_configs(
+            lhs_s,
+            rhs_s,
+            nvfp4_scale,
+            None,
+            gs_s,
+            go_s,
+            tile_info=tiles,
+            vmem_limit_bytes=32 * 1024 * 1024,
+            out_dtype=jnp.bfloat16,
+            acc_dtype=jnp.float32,
+            maybe_quantize_lhs=False,
+            zero_initialize=False,
+            rhs_global_scale=nvfp4_gscale,
+        )
+        assert cfg_nv.rhs_cfgs.has_compact_scale is True
+        assert cfg_nv.rhs_cfgs.compact_scale_is_e8m0 is False
+
+        # Verify TPU7x Mosaic lowering for Ergo MXFP4 w13 (fused relu2_no_mul) & w2.
+        for k, n, act in ((8192, 4096, "relu2_no_mul"), (4096, 8192, None)):
+            fn = jax.jit(
+                functools.partial(
+                    gmm_v2,
+                    rhs_bias=None,
+                    zero_initialize=False,
+                    fuse_act=act,
+                    preferred_element_type=jnp.bfloat16,
+                    maybe_quantize_lhs=False,
+                )
+            )
+            for m in (8, 32, 2048, 262144):
+                lhs = jax.ShapeDtypeStruct((m, k), jnp.bfloat16)
+                rhs = jax.ShapeDtypeStruct((8, k, n), jnp.float4_e2m1fn)
+                rhs_scale = jax.ShapeDtypeStruct((8, k // 32, n), jnp.uint8)
+                gs = jax.ShapeDtypeStruct((8,), jnp.int32)
+                go = jax.ShapeDtypeStruct((), jnp.int32)
+                hlo = fn.trace(
+                    lhs=lhs,
+                    rhs=rhs,
+                    group_sizes=gs,
+                    rhs_scale=rhs_scale,
+                    group_offset=go,
+                ).lower(lowering_platforms=("tpu",)).as_text()
+                assert "gmm_v2" in hlo or len(hlo) > 10000
+                if act is not None:
+                    assert f"act_{act}" in hlo
+
+
+def test_ergo_non_ep_tp_packed_rows_shared_ar_equivalence() -> None:
+    """Non-EP TP=32 packed [rows_flat, shared] AR is bit-exact with separate ARs."""
+    import torch
+
+    torch.default_generator.manual_seed(23)
+    tp, tokens, top_k, hidden = 4, 8, 8, 128
+    rows_partials = [
+        torch.randn(tokens, top_k, hidden, dtype=torch.bfloat16) for _ in range(tp)
+    ]
+    shared_partials = [
+        torch.randn(tokens, hidden, dtype=torch.bfloat16) for _ in range(tp)
+    ]
+
+    # Reference: separate TP all-reduce on rows and shared.
+    ref_rows = torch.stack(rows_partials, dim=0).sum(dim=0)
+    ref_shared = torch.stack(shared_partials, dim=0).sum(dim=0)
+
+    # Packed: single TP all-reduce on cat([rows_flat, shared], dim=0).
+    packed_partials = [
+        torch.cat([r.reshape(-1, hidden), s], dim=0).contiguous()
+        for r, s in zip(rows_partials, shared_partials)
+    ]
+    packed_sum = torch.stack(packed_partials, dim=0).sum(dim=0)
+    got_rows_flat, got_shared = packed_sum.split([tokens * top_k, tokens], dim=0)
+    got_rows = got_rows_flat.reshape(tokens, top_k, hidden)
+
+    assert torch.equal(got_rows, ref_rows)
+    assert torch.equal(got_shared, ref_shared)
+
+
+def test_ergo_small_batch_vmem_moe_parity_and_tpu7x_lowering() -> None:
+    """Ergo small-batch VMEM MoE matches reference and lowers on TPU7x for MXFP8 & MXFP4."""
+    import functools
+
+    import torch
+
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+
+    from vllm_torchtpu.layers.core.fused_moe_gmm import ergo_small_batch_vmem_moe
+    from vllm_torchtpu.layers.core.quantization import e8m0_to_fp32_bits
+    from vllm_torchtpu.models.ergo.layers import (
+        ergo_post_expert_finalize,
+        selected_ergo_expert_outputs_cpu,
+    )
+
+    # 1. Numerical parity via interpret=True on CPU (including empty experts,
+    #    non-local -1 IDs, padded zero-weight tail tokens, and inter=2048 so
+    #    n_blocks=2 exercises cross-expert double-buffered prefetching).
+    torch.default_generator.manual_seed(31)
+    t_tokens, h, inter, e_local, top_k = 9, 1024, 2048, 4, 4
+    eps = 1e-12
+    x_t = torch.randn(t_tokens, h, dtype=torch.bfloat16) * 0.5
+    w1_fp8_t = (torch.randn(e_local, h, inter) * 0.2).to(torch.float8_e4m3fn)
+    w2_fp8_t = (torch.randn(e_local, inter, h) * 0.2).to(torch.float8_e4m3fn)
+    s1_u8_t = torch.randint(122, 129, (e_local, h // 32, inter), dtype=torch.uint8)
+    s2_u8_t = torch.randint(122, 129, (e_local, inter // 32, h), dtype=torch.uint8)
+    norm_s_t = torch.randn(e_local, h, dtype=torch.float32) * 0.3 + 1.0
+
+    # Mix local [0, e_local) and non-local (-1) IDs; expert 2 unused; last 2 padded.
+    ids_t = torch.tensor(
+        [
+            [0, -1, 3, -1],
+            [-1, -1, -1, -1],
+            [1, 0, -1, 3],
+            [3, -1, -1, 1],
+            [0, 1, -1, -1],
+            [-1, 3, -1, -1],
+            [1, -1, 0, -1],
+            [0, 1, 3, -1],
+            [0, 1, 3, -1],
+        ],
+        dtype=torch.int32,
+    )
+    w_t = torch.rand(t_tokens, top_k, dtype=torch.float32)
+    w_t = w_t * (ids_t >= 0).float()
+    w_t[-2:].zero_()
+
+    # CPU reference using selected_ergo_expert_outputs_cpu + ergo_post_expert_finalize.
+    owned = ids_t >= 0
+    safe_ids = ids_t.clamp(0, e_local - 1)
+    rows_ref = selected_ergo_expert_outputs_cpu(
+        x_t, safe_ids, w1_fp8_t, w2_fp8_t, s1_u8_t, s2_u8_t
+    ).masked_fill(~owned[..., None], 0)
+    ref_out = ergo_post_expert_finalize(
+        rows_ref, norm_s_t, w_t, ids_t, eps, round_routes=True, out_dtype=torch.bfloat16
+    )
+
+    got_j = ergo_small_batch_vmem_moe(
+        jnp.asarray(x_t.float().numpy(), dtype=jnp.bfloat16),
+        jnp.asarray(w1_fp8_t.float().numpy(), dtype=jnp.float8_e4m3fn),
+        jnp.asarray(w2_fp8_t.float().numpy(), dtype=jnp.float8_e4m3fn),
+        jnp.asarray(s1_u8_t.numpy(), dtype=jnp.uint8),
+        jnp.asarray(s2_u8_t.numpy(), dtype=jnp.uint8),
+        jnp.asarray(w_t.numpy(), dtype=jnp.float32),
+        jnp.asarray(ids_t.numpy(), dtype=jnp.int32),
+        jnp.asarray(norm_s_t.numpy(), dtype=jnp.float32),
+        eps,
+        interpret=True,
+    )
+    got_t = torch.from_numpy(jax.device_get(got_j.astype(jnp.float32)).copy()).to(
+        torch.bfloat16
+    )
+    assert torch.isfinite(got_t).all()
+    assert torch.equal(got_t[-2:], torch.zeros_like(got_t[-2:]))
+    assert torch.equal(got_t[1], torch.zeros_like(got_t[1]))
+    cos = float(
+        torch.nn.functional.cosine_similarity(
+            got_t[:-2].float().flatten(), ref_out[:-2].float().flatten(), dim=0
+        )
+    )
+    assert cos > 0.9999
+
+    # 2. Verify TPU7x Mosaic lowering for full Ergo shapes (H=8192, I=4096, E=8)
+    #    on BOTH MXFP8 (float8_e4m3fn) and MXFP4 (float4_e2m1fn) for T=1, 8, 9, 16.
+    mesh = AbstractMesh(
+        (1,),
+        ("x",),
+        abstract_device=AbstractDevice("TPU7x", num_cores=2, platform="tpu"),
+    )
+    fn = jax.jit(functools.partial(ergo_small_batch_vmem_moe, eps=1e-12))
+    with use_abstract_mesh(mesh):
+        for w_dtype in (jnp.float8_e4m3fn, jnp.float4_e2m1fn):
+            for t in (1, 8, 9, 16):
+                hlo = (
+                    fn.trace(
+                        jax.ShapeDtypeStruct((t, 8192), jnp.bfloat16),
+                        jax.ShapeDtypeStruct((8, 8192, 4096), w_dtype),
+                        jax.ShapeDtypeStruct((8, 4096, 8192), w_dtype),
+                        jax.ShapeDtypeStruct((8, 256, 4096), jnp.uint8),
+                        jax.ShapeDtypeStruct((8, 128, 8192), jnp.uint8),
+                        jax.ShapeDtypeStruct((t, 8), jnp.float32),
+                        jax.ShapeDtypeStruct((t, 8), jnp.int32),
+                        jax.ShapeDtypeStruct((8, 8192), jnp.float32),
+                    )
+                    .lower(lowering_platforms=("tpu",))
+                    .as_text()
+                )
+                assert "ergo_small_batch_vmem_moe_e8_h8192_i4096" in hlo
+
+
+def test_ergo_expert_placement_strided_and_json_parity(tmp_path) -> None:
+    """Strided & JSON ERGO_EXPERT_PLACEMENT match linear EP output identically."""
+    import json
+
+    import torch
+
+    from vllm_torchtpu.models.ergo.layers import (
+        ergo_post_expert_finalize,
+        resolve_ergo_expert_placement,
+        selected_ergo_expert_outputs_cpu,
+    )
+
+    torch.default_generator.manual_seed(41)
+    num_experts, ep_size, local_n = 16, 4, 4
+    tokens, hidden, inter, top_k = 6, 64, 32, 4
+    eps = 1e-12
+
+    x = torch.randn(tokens, hidden, dtype=torch.bfloat16)
+    gate_w = torch.randn(num_experts, hidden, dtype=torch.bfloat16) * 0.5
+    router_bias = torch.randn(num_experts, dtype=torch.float32) * 0.1
+    w1 = torch.randn(num_experts, hidden, inter, dtype=torch.bfloat16) * 0.2
+    w2 = torch.randn(num_experts, inter, hidden, dtype=torch.bfloat16) * 0.2
+    norm_s = torch.randn(num_experts, hidden, dtype=torch.float32) * 0.3 + 1.0
+
+    def _run_ep(slot_order: tuple[int, ...] | None) -> torch.Tensor:
+        if slot_order is None:
+            perm = list(range(num_experts))
+        else:
+            perm = list(slot_order)
+        perm_t = torch.tensor(perm, dtype=torch.long)
+        gw = gate_w.index_select(0, perm_t)
+        rb = router_bias.index_select(0, perm_t)
+
+        logits = torch.matmul(x.float(), gw.float().t())
+        scores = torch.sigmoid(logits)
+        _, top_ids = torch.topk(scores + rb, k=top_k, dim=-1)
+        top_w = scores.gather(1, top_ids)
+        top_w = top_w / top_w.sum(dim=-1, keepdim=True) * 2.0
+
+        total = torch.zeros(tokens, hidden, dtype=torch.float32)
+        for r in range(ep_size):
+            start = r * local_n
+            local_orig = perm_t[start : start + local_n]
+            local_ids = top_ids - start
+            owned = (local_ids >= 0) & (local_ids < local_n)
+            rows = selected_ergo_expert_outputs_cpu(
+                x,
+                local_ids.clamp(0, local_n - 1),
+                w1.index_select(0, local_orig),
+                w2.index_select(0, local_orig),
+            ).masked_fill(~owned[..., None], 0)
+            total += ergo_post_expert_finalize(
+                rows,
+                norm_s.index_select(0, local_orig),
+                top_w,
+                top_ids.to(torch.int32),
+                eps,
+                experts_start=start,
+                round_routes=True,
+                out_dtype=torch.float32,
+            )
+        return total
+
+    ref = _run_ep(None)
+
+    strided = resolve_ergo_expert_placement(num_experts, ep_size, 1, spec="strided")
+    assert strided is not None and len(strided) == num_experts
+    assert set(strided) == set(range(num_experts))
+    # Rank 0 gets [0, 4, 8, 12]
+    assert strided[:local_n] == (0, 4, 8, 12)
+    got_strided = _run_ep(strided)
+    assert torch.allclose(got_strided, ref, atol=1e-5, rtol=1e-5)
+
+    # Custom JSON placement table
+    ranks_table = [
+        [15, 2, 9, 4],
+        [1, 14, 7, 10],
+        [13, 0, 11, 6],
+        [3, 12, 5, 8],
+    ]
+    json_path = tmp_path / "placement.json"
+    json_path.write_text(
+        json.dumps({"experts": num_experts, "shards": ep_size, "layers": {"3": ranks_table}})
+    )
+    assert resolve_ergo_expert_placement(num_experts, ep_size, 1, spec=str(json_path)) is None
+    custom = resolve_ergo_expert_placement(num_experts, ep_size, 3, spec=str(json_path))
+    assert custom == tuple(e for r in ranks_table for e in r)
+    got_custom = _run_ep(custom)
+    assert torch.allclose(got_custom, ref, atol=1e-5, rtol=1e-5)
+
+
+def test_ergo_direct_tp_ar_spec_and_fold_geometry() -> None:
+    """Row-folded direct TP AR supports Ergo H=8192 at TP=8 & TP=32 on TPU7x."""
+    jax = pytest.importorskip("jax")
+    from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+
+    from vllm_torchtpu.kernels.experimental.moe_tp_decode import all_reduce
+
+    mesh = AbstractMesh(
+        (1,),
+        ("x",),
+        abstract_device=AbstractDevice("TPU7x", num_cores=2, platform="tpu"),
+    )
+    with use_abstract_mesh(mesh):
+        for n_ranks, expected_fold_rows in ((8, 2), (32, 8)):
+            for m in (16, 32):
+                spec = all_reduce.make_spec(n_ranks, m, 8192)
+                assert spec.fold is True
+                assert spec.fold_rows == expected_fold_rows
+                assert spec.chunk == 8192 // n_ranks
+                assert all_reduce.standalone(spec) is not None
+
+
+def test_ergo_ep_ragged_a2a_moe_tpu7x_lowering_and_parity() -> None:
+    """Lossless EP ragged_all_to_all MoE lowers cleanly on 32-rank TPU7x mesh."""
+    import functools
+
+    import torch
+
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.sharding import AbstractDevice, AbstractMesh, PartitionSpec as P
+
+    from vllm_torchtpu.layers.core.fused_moe_gmm import ergo_ep_ragged_a2a_moe_body
+    from vllm_torchtpu.models.ergo.layers import (
+        ergo_post_expert_finalize,
+        selected_ergo_expert_outputs_cpu,
+    )
+
+    # 1. Exact numeric parity on ep_size=1 CPU (exercises routing, ragged_all_to_all,
+    #    counting sort, GMM1(relu2)+GMM2+RMSNorm, combine, and padded tail tokens).
+    torch.default_generator.manual_seed(53)
+    t_sp, h, inter, local_e, top_k = 6, 128, 128, 4, 2
+    eps = 1e-12
+    x_t = torch.randn(t_sp, h, dtype=torch.bfloat16) * 0.5
+    w1_t = torch.randn(local_e, h, inter, dtype=torch.bfloat16) * 0.2
+    w2_t = torch.randn(local_e, inter, h, dtype=torch.bfloat16) * 0.2
+    norm_s_t = torch.randn(local_e, h, dtype=torch.float32) * 0.3 + 1.0
+    ids_t = torch.tensor(
+        [[0, 2], [1, 3], [2, 0], [3, 1], [0, 1], [2, 3]], dtype=torch.int32
+    )
+    w_t = torch.rand(t_sp, top_k, dtype=torch.float32) + 0.1
+    w_t[-2:].zero_()  # padded tail tokens
+
+    rows_ref = selected_ergo_expert_outputs_cpu(x_t, ids_t, w1_t, w2_t)
+    ref = ergo_post_expert_finalize(
+        rows_ref, norm_s_t, w_t, ids_t, eps, round_routes=True, out_dtype=torch.bfloat16
+    )
+
+    cpu_mesh = jax.sharding.Mesh(jax.devices()[:1], ("d",))
+    spec = P("d")
+
+    def _cpu_single_rank_ragged_a2a(
+        operand,
+        output,
+        input_offsets,
+        send_sizes,
+        output_offsets,
+        recv_sizes,
+        *,
+        axis_name,
+    ):
+        # XLA:CPU ThunkEmitter does not implement ragged-all-to-all; emulate
+        # exact single-rank (ep_size=1) scatter semantics for CPU parity test.
+        out_idx = jnp.arange(output.shape[0], dtype=jnp.int32)
+        in_off = input_offsets[0]
+        out_off = output_offsets[0]
+        sz = recv_sizes[0]
+        rel = out_idx - out_off
+        mask = (rel >= 0) & (rel < sz)
+        src_idx = jnp.clip(in_off + rel, 0, operand.shape[0] - 1)
+        gathered = operand[src_idx]
+        mask_b = mask.reshape((output.shape[0],) + (1,) * (output.ndim - 1))
+        return jnp.where(mask_b, gathered, output)
+
+    def _run_1(x, w, ids, w1, w2, ns):
+        return ergo_ep_ragged_a2a_moe_body(
+            x,
+            w,
+            ids,
+            w1,
+            w2,
+            None,
+            None,
+            ns,
+            axis_name="d",
+            ep_size=1,
+            ep_to_mesh=(0,),
+            eps=eps,
+            cap_factor=4,
+            use_sparse_core=False,
+        )
+
+    import vllm_torchtpu.layers.core.fused_moe_gmm as fm_mod
+
+    def _cpu_gmm_wrapper(
+        lhs,
+        rhs,
+        rhs_scale,
+        rhs_bias,
+        group_sizes,
+        group_offset=None,
+        *,
+        fuse_act=None,
+        **kwargs,
+    ):
+        # Pure-JAX reference grouped matmul for CPU execution parity.
+        m_tot = lhs.shape[0]
+        n_out = rhs.shape[2]
+        out = jnp.zeros((m_tot, n_out), dtype=jnp.bfloat16)
+        offset = 0
+        for e in range(rhs.shape[0]):
+            sz = group_sizes[e]
+            idx = jnp.arange(m_tot, dtype=jnp.int32)
+            mask = (idx >= offset) & (idx < offset + sz)
+            prod = jnp.matmul(
+                lhs.astype(jnp.float32), rhs[e].astype(jnp.float32)
+            ).astype(jnp.bfloat16)
+            if fuse_act == "relu2_no_mul":
+                prod = jnp.square(jax.nn.relu(prod.astype(jnp.float32))).astype(
+                    jnp.bfloat16
+                )
+            out = jnp.where(mask[:, None], prod, out)
+            offset = offset + sz
+        return out
+
+    orig_ra2a = jax.lax.ragged_all_to_all
+    orig_gmm = fm_mod.gmm_wrapper
+    jax.lax.ragged_all_to_all = _cpu_single_rank_ragged_a2a
+    fm_mod.gmm_wrapper = _cpu_gmm_wrapper
+    try:
+        got_j = jax.shard_map(
+            _run_1, mesh=cpu_mesh, in_specs=(spec,) * 6, out_specs=spec, check_vma=False
+        )(
+            jnp.asarray(x_t.float().numpy(), dtype=jnp.bfloat16),
+            jnp.asarray(w_t.numpy(), dtype=jnp.float32),
+            jnp.asarray(ids_t.numpy(), dtype=jnp.int32),
+            jnp.asarray(w1_t.float().numpy(), dtype=jnp.bfloat16),
+            jnp.asarray(w2_t.float().numpy(), dtype=jnp.bfloat16),
+            jnp.asarray(norm_s_t.numpy(), dtype=jnp.float32),
+        )
+    finally:
+        jax.lax.ragged_all_to_all = orig_ra2a
+        fm_mod.gmm_wrapper = orig_gmm
+    got_t = torch.from_numpy(jax.device_get(got_j.astype(jnp.float32)).copy()).to(
+        torch.bfloat16
+    )
+    assert torch.isfinite(got_t).all()
+    assert torch.equal(got_t[-2:], torch.zeros_like(got_t[-2:]))
+    cos = float(
+        torch.nn.functional.cosine_similarity(
+            got_t[:-2].float().flatten(), ref[:-2].float().flatten(), dim=0
+        )
+    )
+    assert cos > 0.9999
+
+    # 2. Verify 32-rank TPU7x HLO lowering for DP=16 x TP=2 prefill (t_sp=512)
+    #    with non-identity ep_to_mesh ordering and MXFP4 compact uint8 scales.
+    mesh32 = AbstractMesh(
+        (32,),
+        ("d",),
+        abstract_device=AbstractDevice("TPU7x", num_cores=2, platform="tpu"),
+    )
+    non_id_map = tuple((i * 7) % 32 for i in range(32))
+    fn32 = jax.jit(
+        jax.shard_map(
+            functools.partial(
+                ergo_ep_ragged_a2a_moe_body,
+                axis_name="d",
+                ep_size=32,
+                ep_to_mesh=non_id_map,
+                eps=1e-12,
+                cap_factor=8,
+            ),
+            mesh=mesh32,
+            in_specs=(spec,) * 8,
+            out_specs=spec,
+            check_vma=False,
+        )
+    )
+    sh32 = jax.sharding.NamedSharding(mesh32, spec)
+    with jax.sharding.use_abstract_mesh(mesh32):
+        hlo = (
+            fn32.trace(
+                jax.ShapeDtypeStruct((32 * 512, 8192), jnp.bfloat16, sharding=sh32),
+                jax.ShapeDtypeStruct((32 * 512, 8), jnp.float32, sharding=sh32),
+                jax.ShapeDtypeStruct((32 * 512, 8), jnp.int32, sharding=sh32),
+                jax.ShapeDtypeStruct((32 * 8, 8192, 4096), jnp.float4_e2m1fn, sharding=sh32),
+                jax.ShapeDtypeStruct((32 * 8, 4096, 8192), jnp.float4_e2m1fn, sharding=sh32),
+                jax.ShapeDtypeStruct((32 * 8, 256, 4096), jnp.uint8, sharding=sh32),
+                jax.ShapeDtypeStruct((32 * 8, 128, 8192), jnp.uint8, sharding=sh32),
+                jax.ShapeDtypeStruct((32 * 8, 8192), jnp.float32, sharding=sh32),
+            )
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
+        )
+        assert "ragged_all_to_all" in hlo or "ragged-all-to-all" in hlo
+
+
+def test_ergo_ep_ragged_a2a_multirank_asymmetric_and_fp8() -> None:
+    """Multi-rank asymmetric routing (non-identity mesh, empty rank, padding) + FP8 modes."""
+    import functools
+
+    import torch
+
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.sharding import AbstractDevice, AbstractMesh, PartitionSpec as P
+
+    import vllm_torchtpu.layers.core.fused_moe_gmm as fm_mod
+    from vllm_torchtpu.layers.core.fused_moe_gmm import ergo_ep_ragged_a2a_moe_body
+    from vllm_torchtpu.models.ergo.layers import (
+        ergo_post_expert_finalize,
+        selected_ergo_expert_outputs_cpu,
+    )
+
+    torch.default_generator.manual_seed(71)
+    ep_size, local_e, t_sp, top_k, h, inter = 4, 2, 6, 2, 128, 128
+    e_tot = ep_size * local_e
+    eps = 1e-12
+    # Non-identity mesh_idx -> ep_rank mapping.
+    order = (1, 3, 0, 2)
+    ep_to_mesh = [0] * ep_size
+    for m_idx, ep_r in enumerate(order):
+        ep_to_mesh[ep_r] = m_idx
+    ep_to_mesh_t = tuple(ep_to_mesh)
+
+    w1_global = torch.randn(e_tot, h, inter, dtype=torch.bfloat16) * 0.2
+    w2_global = torch.randn(e_tot, inter, h, dtype=torch.bfloat16) * 0.2
+    ns_global = torch.randn(e_tot, h, dtype=torch.float32) * 0.2 + 1.0
+
+    # Shard weights by mesh rank (mesh m holds EP rank order[m]).
+    w1_m = torch.stack(
+        [w1_global[r * local_e : (r + 1) * local_e] for r in order], dim=0
+    )
+    w2_m = torch.stack(
+        [w2_global[r * local_e : (r + 1) * local_e] for r in order], dim=0
+    )
+    ns_m = torch.stack(
+        [ns_global[r * local_e : (r + 1) * local_e] for r in order], dim=0
+    )
+
+    x_m = torch.randn(ep_size, t_sp, h, dtype=torch.bfloat16) * 0.5
+    ids_m = torch.randint(0, e_tot, (ep_size, t_sp, top_k), dtype=torch.int32)
+    w_m = torch.rand(ep_size, t_sp, top_k, dtype=torch.float32) + 0.1
+    # Heavy asymmetry that catches any combine_output_offsets mismatch:
+    # mesh 0 routes all tokens to EP 3, mesh 2 is completely idle, mesh 1 padded tail,
+    # mesh 3 has an invalid -1 expert id.
+    ids_m[0] = 6 + torch.randint(0, 2, (t_sp, top_k), dtype=torch.int32)
+    w_m[2].zero_()
+    w_m[1, -3:].zero_()
+    ids_m[3, 0, 1] = -1
+
+    refs = []
+    for m_idx in range(ep_size):
+        safe_ids = ids_m[m_idx].clamp(0, e_tot - 1)
+        valid = (ids_m[m_idx] >= 0) & (ids_m[m_idx] < e_tot)
+        rows = selected_ergo_expert_outputs_cpu(
+            x_m[m_idx], safe_ids, w1_global, w2_global
+        )
+        rows = rows.masked_fill(~valid[..., None], 0)
+        refs.append(
+            ergo_post_expert_finalize(
+                rows,
+                ns_global,
+                w_m[m_idx].masked_fill(~valid, 0.0),
+                safe_ids,
+                eps,
+                round_routes=True,
+                out_dtype=torch.bfloat16,
+            )
+        )
+    ref_m = torch.stack(refs, dim=0)
+
+    def _vmap_ragged_a2a(
+        operand,
+        output,
+        input_offsets,
+        send_sizes,
+        output_offsets,
+        recv_sizes,
+        *,
+        axis_name,
+    ):
+        # Exact multi-rank jax.lax.ragged_all_to_all semantics under jax.vmap.
+        dst = jax.lax.axis_index(axis_name)
+        all_op = jax.lax.all_gather(operand, axis_name=axis_name, axis=0)
+        all_io = jax.lax.all_gather(input_offsets, axis_name=axis_name, axis=0)
+        all_ss = jax.lax.all_gather(send_sizes, axis_name=axis_name, axis=0)
+        all_oo = jax.lax.all_gather(output_offsets, axis_name=axis_name, axis=0)
+        out_idx = jnp.arange(output.shape[0], dtype=jnp.int32)
+        res = output
+        for src in range(ep_size):
+            io = all_io[src, dst]
+            sz = all_ss[src, dst]
+            oo = all_oo[src, dst]
+            rel = out_idx - oo
+            mask = (rel >= 0) & (rel < sz)
+            src_idx = jnp.clip(io + rel, 0, operand.shape[0] - 1)
+            gathered = all_op[src][src_idx]
+            mask_b = mask.reshape((output.shape[0],) + (1,) * (output.ndim - 1))
+            res = jnp.where(mask_b, gathered, res)
+        return res
+
+    def _cpu_gmm_wrapper(
+        lhs,
+        rhs,
+        rhs_scale,
+        rhs_bias,
+        group_sizes,
+        group_offset=None,
+        *,
+        fuse_act=None,
+        **kwargs,
+    ):
+        m_tot = lhs.shape[0]
+        n_out = rhs.shape[-1]
+        out = jnp.zeros((m_tot, n_out), dtype=jnp.bfloat16)
+        offset = 0
+        for e in range(rhs.shape[0]):
+            sz = group_sizes[e]
+            idx = jnp.arange(m_tot, dtype=jnp.int32)
+            mask = (idx >= offset) & (idx < offset + sz)
+            prod = jnp.matmul(
+                lhs.astype(jnp.float32), rhs[e].astype(jnp.float32)
+            ).astype(jnp.bfloat16)
+            if fuse_act == "relu2_no_mul":
+                prod = jnp.square(jax.nn.relu(prod.astype(jnp.float32))).astype(
+                    jnp.bfloat16
+                )
+            out = jnp.where(mask[:, None], prod, out)
+            offset = offset + sz
+        return out
+
+    orig_ra2a = jax.lax.ragged_all_to_all
+    orig_gmm = fm_mod.gmm_wrapper
+    jax.lax.ragged_all_to_all = _vmap_ragged_a2a
+    fm_mod.gmm_wrapper = _cpu_gmm_wrapper
+    try:
+        for fp8_mode, min_cos in ((0, 0.9999), (1, 0.995), (2, 0.990)):
+            fn = jax.vmap(
+                lambda x, w, ids, w1, w2, ns, _m=fp8_mode: ergo_ep_ragged_a2a_moe_body(
+                    x,
+                    w,
+                    ids,
+                    w1,
+                    w2,
+                    None,
+                    None,
+                    ns,
+                    axis_name="d",
+                    ep_size=ep_size,
+                    ep_to_mesh=ep_to_mesh_t,
+                    eps=eps,
+                    cap_factor=4,
+                    use_sparse_core=False,
+                    fp8_mode=_m,
+                    fp8_block_size=64,
+                ),
+                axis_name="d",
+            )
+            got_j = fn(
+                jnp.asarray(x_m.float().numpy(), dtype=jnp.bfloat16),
+                jnp.asarray(w_m.numpy(), dtype=jnp.float32),
+                jnp.asarray(ids_m.numpy(), dtype=jnp.int32),
+                jnp.asarray(w1_m.float().numpy(), dtype=jnp.bfloat16),
+                jnp.asarray(w2_m.float().numpy(), dtype=jnp.bfloat16),
+                jnp.asarray(ns_m.numpy(), dtype=jnp.float32),
+            )
+            got_t = torch.from_numpy(
+                jax.device_get(got_j.astype(jnp.float32)).copy()
+            ).to(torch.bfloat16)
+            assert torch.isfinite(got_t).all()
+            assert torch.equal(got_t[2], torch.zeros_like(got_t[2]))
+            assert torch.equal(got_t[1, -3:], torch.zeros_like(got_t[1, -3:]))
+            cos = float(
+                torch.nn.functional.cosine_similarity(
+                    got_t.float().flatten(), ref_m.float().flatten(), dim=0
+                )
+            )
+            assert cos > min_cos, f"fp8_mode={fp8_mode} cos={cos:.6f} <= {min_cos}"
+    finally:
+        jax.lax.ragged_all_to_all = orig_ra2a
+        fm_mod.gmm_wrapper = orig_gmm
+
+    # Verify 32-rank TPU7x HLO lowering for fp8_mode=1 and fp8_mode=2.
+    mesh32 = AbstractMesh(
+        (32,),
+        ("d",),
+        abstract_device=AbstractDevice("TPU7x", num_cores=2, platform="tpu"),
+    )
+    spec = P("d")
+    sh32 = jax.sharding.NamedSharding(mesh32, spec)
+    non_id_map = tuple((i * 7) % 32 for i in range(32))
+    for fp8_mode in (1, 2):
+        fn32 = jax.jit(
+            jax.shard_map(
+                functools.partial(
+                    ergo_ep_ragged_a2a_moe_body,
+                    axis_name="d",
+                    ep_size=32,
+                    ep_to_mesh=non_id_map,
+                    eps=1e-12,
+                    cap_factor=8,
+                    fp8_mode=fp8_mode,
+                ),
+                mesh=mesh32,
+                in_specs=(spec,) * 8,
+                out_specs=spec,
+                check_vma=False,
+            )
+        )
+        with jax.sharding.use_abstract_mesh(mesh32):
+            hlo = (
+                fn32.trace(
+                    jax.ShapeDtypeStruct((32 * 512, 8192), jnp.bfloat16, sharding=sh32),
+                    jax.ShapeDtypeStruct((32 * 512, 8), jnp.float32, sharding=sh32),
+                    jax.ShapeDtypeStruct((32 * 512, 8), jnp.int32, sharding=sh32),
+                    jax.ShapeDtypeStruct(
+                        (32 * 8, 8192, 4096), jnp.float4_e2m1fn, sharding=sh32
+                    ),
+                    jax.ShapeDtypeStruct(
+                        (32 * 8, 4096, 8192), jnp.float4_e2m1fn, sharding=sh32
+                    ),
+                    jax.ShapeDtypeStruct((32 * 8, 256, 4096), jnp.uint8, sharding=sh32),
+                    jax.ShapeDtypeStruct((32 * 8, 128, 8192), jnp.uint8, sharding=sh32),
+                    jax.ShapeDtypeStruct((32 * 8, 8192), jnp.float32, sharding=sh32),
+                )
+                .lower(lowering_platforms=("tpu",))
+                .as_text()
+            )
+            assert "ragged_all_to_all" in hlo or "ragged-all-to-all" in hlo
+
+
+def test_ergo_orthogonal_replica_tables_and_assignment() -> None:
+    """Orthogonal replica shifts form bijections and 2-pass assignment partitions exactly."""
+    import random
+
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+
+    from vllm_torchtpu.layers.core.fused_moe_gmm import (
+        assign_replicated_experts_jax,
+        build_ergo_replica_owners,
+        build_ergo_replica_shifts,
+    )
+
+    for e_tot, ep, r_cnt in (
+        (256, 32, 2),
+        (256, 32, 3),
+        (256, 64, 2),
+        (256, 64, 3),
+        (16, 4, 2),
+        (12, 4, 3),
+    ):
+        n_prim = e_tot // ep
+        shifts = build_ergo_replica_shifts(e_tot, ep, r_cnt)
+        owners = build_ergo_replica_owners(e_tot, ep, r_cnt)
+        assert len(shifts) == r_cnt and all(len(row) == n_prim for row in shifts)
+        assert shifts[0] == (0,) * n_prim
+        for e in range(e_tot):
+            assert len(set(owners[e])) == r_cnt
+            assert owners[e][0] == e // n_prim
+        # Every rank holds n_prim * r_cnt distinct global experts matching the inverse formula.
+        for r in range(ep):
+            expected = [
+                ((r - shifts[k][j]) % ep) * n_prim + j
+                for k in range(r_cnt)
+                for j in range(n_prim)
+            ]
+            assert len(set(expected)) == n_prim * r_cnt
+            for k in range(r_cnt):
+                for j in range(n_prim):
+                    e = expected[k * n_prim + j]
+                    assert owners[e][k] == r
+        # Zero 2-cycles for R=2 on EP=32 and EP=64 (no pair of experts shares the same 2 ranks).
+        if r_cnt == 2 and ep in (32, 64):
+            edge_sets = [frozenset(owners[e]) for e in range(e_tot)]
+            assert len(set(edge_sets)) == e_tot
+
+    # Exact partition invariant + load-balance check on EP=32, R=2 (act=39 & empty).
+    ep, e_tot, r_cnt = 32, 256, 2
+    n_prim = e_tot // ep
+    shifts = build_ergo_replica_shifts(e_tot, ep, r_cnt)
+    owners = jnp.asarray(build_ergo_replica_owners(e_tot, ep, r_cnt), dtype=jnp.int32)
+    assign_all = jax.jit(
+        jax.vmap(
+            lambda r, ga: assign_replicated_experts_jax(
+                ga, owners, r, ep_size=ep, n_prim=n_prim
+            ),
+            in_axes=(0, None),
+        )
+    )
+    ranks = jnp.arange(ep, dtype=jnp.int32)
+
+    # Empty batch -> zero assigned slots on every rank.
+    la_zero = jax.device_get(assign_all(ranks, jnp.zeros((e_tot,), dtype=jnp.int32)))
+    assert int(la_zero.sum()) == 0
+
+    # Skewed batch where primary ranks 0..4 hold 30 of 39 active experts!
+    rng = random.Random(19)
+    act_list = list(range(30)) + sorted(rng.sample(range(30, e_tot), 9))
+    ga = jnp.zeros((e_tot,), dtype=jnp.int32).at[jnp.asarray(act_list)].set(1)
+    la = jax.device_get(assign_all(ranks, ga))
+    seen_counts = [0] * e_tot
+    for r in range(ep):
+        for k in range(r_cnt):
+            for j in range(n_prim):
+                if la[r, k * n_prim + j]:
+                    e = ((r - shifts[k][j]) % ep) * n_prim + j
+                    seen_counts[e] += 1
+    for e in range(e_tot):
+        assert seen_counts[e] == (1 if e in act_list else 0)
+    assert int(la.sum(axis=1).max()) <= 3  # primary baseline had max_load = 8!
+
+
+def test_ergo_replicated_vmem_moe_interpret_parity() -> None:
+    """In-kernel 2-pass SMEM replicated VMEM MoE matches R=1 across all EP ranks."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+
+    from vllm_torchtpu.layers.core.fused_moe_gmm import (
+        build_ergo_replica_shifts,
+        ergo_small_batch_vmem_moe,
+    )
+
+    ep, n_prim, h, inter, t_tok, top_k = 4, 2, 128, 128, 9, 2
+    e_tot = ep * n_prim
+    key = jax.random.PRNGKey(101)
+    k1, k2, k3, k4, k5, k6 = jax.random.split(key, 6)
+    x = (jax.random.normal(k1, (t_tok, h)) * 0.5).astype(jnp.bfloat16)
+    w1 = jax.random.normal(k2, (e_tot, h, inter)).astype(jnp.float8_e4m3fn)
+    w2 = jax.random.normal(k3, (e_tot, inter, h)).astype(jnp.float8_e4m3fn)
+    s1 = jax.random.randint(k4, (e_tot, h // 32, inter), 124, 129, dtype=jnp.uint8)
+    s2 = jax.random.randint(k5, (e_tot, inter // 32, h), 124, 129, dtype=jnp.uint8)
+    ns = (jax.random.normal(k6, (e_tot, h)) * 0.2 + 1.0).astype(jnp.float32)
+
+    # Skewed ids + padded tail tokens + invalid id.
+    ids = jnp.array(
+        [[0, 1], [0, 2], [1, 3], [0, 1], [4, 5], [1, 7], [6, 0], [2, 3], [-1, 0]],
+        dtype=jnp.int32,
+    )
+    weights = jnp.array(
+        [
+            [0.6, 0.4],
+            [0.7, 0.3],
+            [0.5, 0.5],
+            [0.8, 0.2],
+            [0.4, 0.6],
+            [0.3, 0.7],
+            [0.9, 0.1],
+            [0.0, 0.0],  # padded token
+            [0.5, 0.5],  # slot 0 invalid -1
+        ],
+        dtype=jnp.float32,
+    )
+
+    # R=1 reference summed across all EP ranks (in fp32 for exact cross-rank comparison).
+    ref_sum = jnp.zeros((t_tok, h), dtype=jnp.float32)
+    for r in range(ep):
+        sl = slice(r * n_prim, (r + 1) * n_prim)
+        local_ids = ids - r * n_prim
+        part = ergo_small_batch_vmem_moe(
+            x, w1[sl], w2[sl], s1[sl], s2[sl], weights, local_ids, ns[sl], 1e-12,
+            interpret=True,
+        )
+        ref_sum = ref_sum + part.astype(jnp.float32)
+
+    for r_cnt in (2, 3):  # R=3 has E_local=6 (tests norm_scale_2d sublane padding to 8!)
+        shifts = build_ergo_replica_shifts(e_tot, ep, r_cnt)
+        got_sum = jnp.zeros((t_tok, h), dtype=jnp.float32)
+        for r in range(ep):
+            idx = jnp.asarray(
+                [
+                    ((r - shifts[k][j]) % ep) * n_prim + j
+                    for k in range(r_cnt)
+                    for j in range(n_prim)
+                ],
+                dtype=jnp.int32,
+            )
+            part = ergo_small_batch_vmem_moe(
+                x,
+                w1[idx],
+                w2[idx],
+                s1[idx],
+                s2[idx],
+                weights,
+                ids,
+                ns[idx],
+                1e-12,
+                interpret=True,
+                ep_num_replicas=r_cnt,
+                ep_size=ep,
+                my_ep_rank=jnp.int32(r),
+            )
+            got_sum = got_sum + part.astype(jnp.float32)
+        assert bool(jnp.all(jnp.isfinite(got_sum)))
+        assert float(jnp.max(jnp.abs(got_sum[7]))) == 0.0
+        rel = float(
+            jnp.linalg.norm(got_sum - ref_sum)
+            / jnp.maximum(jnp.linalg.norm(ref_sum), 1e-6)
+        )
+        assert rel < 1e-2, f"R={r_cnt} rel_diff={rel:.4e}"
+
+    # All-padded empty batch under R=2 returns exact zeros.
+    zero_w = jnp.zeros_like(weights)
+    shifts2 = build_ergo_replica_shifts(e_tot, ep, 2)
+    idx0 = jnp.asarray(
+        [((0 - shifts2[k][j]) % ep) * n_prim + j for k in range(2) for j in range(n_prim)],
+        dtype=jnp.int32,
+    )
+    out_zero = ergo_small_batch_vmem_moe(
+        x, w1[idx0], w2[idx0], s1[idx0], s2[idx0], zero_w, ids, ns[idx0], 1e-12,
+        interpret=True, ep_num_replicas=2, ep_size=ep, my_ep_rank=jnp.int32(0),
+    )
+    assert float(jnp.max(jnp.abs(out_zero))) == 0.0
+
+
+def test_ergo_ep_ragged_a2a_replicated_hot_expert_split() -> None:
+    """R=2 orthogonal replicated RAGGED_A2A matches R=1 with 50/50 hot-expert split."""
+    import torch
+
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+
+    import vllm_torchtpu.layers.core.fused_moe_gmm as fm_mod
+    from vllm_torchtpu.layers.core.fused_moe_gmm import (
+        build_ergo_replica_shifts,
+        ergo_ep_ragged_a2a_moe_body,
+    )
+    from vllm_torchtpu.models.ergo.layers import (
+        ergo_post_expert_finalize,
+        selected_ergo_expert_outputs_cpu,
+    )
+
+    torch.default_generator.manual_seed(97)
+    ep_size, n_prim, r_cnt, t_sp, top_k, h, inter = 4, 2, 2, 8, 2, 128, 128
+    e_tot = ep_size * n_prim
+    order = (2, 0, 3, 1)  # non-identity mesh_idx -> ep_rank
+    ep_to_mesh = [0] * ep_size
+    for m_idx, ep_r in enumerate(order):
+        ep_to_mesh[ep_r] = m_idx
+    ep_to_mesh_t = tuple(ep_to_mesh)
+    shifts = build_ergo_replica_shifts(e_tot, ep_size, r_cnt)
+
+    w1_g = torch.randn(e_tot, h, inter, dtype=torch.bfloat16) * 0.2
+    w2_g = torch.randn(e_tot, inter, h, dtype=torch.bfloat16) * 0.2
+    ns_g = torch.randn(e_tot, h, dtype=torch.float32) * 0.2 + 1.0
+
+    # Replicated local weight shards per mesh rank (mesh m -> ep rank order[m]).
+    def _rep_shard(g: torch.Tensor) -> torch.Tensor:
+        shards = []
+        for ep_r in order:
+            idx = [
+                ((ep_r - shifts[k][j]) % ep_size) * n_prim + j
+                for k in range(r_cnt)
+                for j in range(n_prim)
+            ]
+            shards.append(g[idx])
+        return torch.stack(shards, dim=0)
+
+    w1_m, w2_m, ns_m = _rep_shard(w1_g), _rep_shard(w2_g), _rep_shard(ns_g)
+    x_m = torch.randn(ep_size, t_sp, h, dtype=torch.bfloat16) * 0.5
+    # Extreme 100% hot-expert skew: every single rank routes ALL tokens to experts 0 and 1!
+    ids_m = torch.tensor([[[0, 1]] * t_sp] * ep_size, dtype=torch.int32)
+    w_m = torch.rand(ep_size, t_sp, top_k, dtype=torch.float32) + 0.1
+    w_m[3, -2:].zero_()  # padded tail
+
+    refs = []
+    for m_idx in range(ep_size):
+        rows = selected_ergo_expert_outputs_cpu(x_m[m_idx], ids_m[m_idx], w1_g, w2_g)
+        refs.append(
+            ergo_post_expert_finalize(
+                rows, ns_g, w_m[m_idx], ids_m[m_idx], 1e-12,
+                round_routes=True, out_dtype=torch.bfloat16,
+            )
+        )
+    ref_m = torch.stack(refs, dim=0)
+
+    def _vmap_ra2a(op, out, io, ss, oo, rs, *, axis_name):
+        dst = jax.lax.axis_index(axis_name)
+        all_op = jax.lax.all_gather(op, axis_name=axis_name, axis=0)
+        all_io = jax.lax.all_gather(io, axis_name=axis_name, axis=0)
+        all_ss = jax.lax.all_gather(ss, axis_name=axis_name, axis=0)
+        all_oo = jax.lax.all_gather(oo, axis_name=axis_name, axis=0)
+        out_idx = jnp.arange(out.shape[0], dtype=jnp.int32)
+        res = out
+        for src in range(ep_size):
+            rel = out_idx - all_oo[src, dst]
+            mask = (rel >= 0) & (rel < all_ss[src, dst])
+            src_idx = jnp.clip(all_io[src, dst] + rel, 0, op.shape[0] - 1)
+            mask_b = mask.reshape((out.shape[0],) + (1,) * (out.ndim - 1))
+            res = jnp.where(mask_b, all_op[src][src_idx], res)
+        return res
+
+    def _cpu_gmm(lhs, rhs, rs, rb, gs, go=None, *, fuse_act=None, **kw):
+        m_tot, n_out = lhs.shape[0], rhs.shape[-1]
+        out = jnp.zeros((m_tot, n_out), dtype=jnp.bfloat16)
+        off = 0
+        for e in range(rhs.shape[0]):
+            sz = gs[e]
+            idx = jnp.arange(m_tot, dtype=jnp.int32)
+            mask = (idx >= off) & (idx < off + sz)
+            prod = jnp.matmul(lhs.astype(jnp.float32), rhs[e].astype(jnp.float32)).astype(jnp.bfloat16)
+            if fuse_act == "relu2_no_mul":
+                prod = jnp.square(jax.nn.relu(prod.astype(jnp.float32))).astype(jnp.bfloat16)
+            out = jnp.where(mask[:, None], prod, out)
+            off = off + sz
+        return out
+
+    orig_ra2a, orig_gmm = jax.lax.ragged_all_to_all, fm_mod.gmm_wrapper
+    jax.lax.ragged_all_to_all, fm_mod.gmm_wrapper = _vmap_ra2a, _cpu_gmm
+    try:
+        ep_ranks = jnp.asarray(order, dtype=jnp.int32)
+        got_j = jax.vmap(
+            lambda x, w, ids, w1, w2, ns, er: ergo_ep_ragged_a2a_moe_body(
+                x, w, ids, w1, w2, None, None, ns,
+                axis_name="d", ep_size=ep_size, ep_to_mesh=ep_to_mesh_t,
+                eps=1e-12, cap_factor=2,  # R=1 would OVERFLOW cap_factor=2 under 100% skew!
+                use_sparse_core=False, ep_num_replicas=r_cnt, my_ep_rank=er,
+            ),
+            axis_name="d",
+        )(
+            jnp.asarray(x_m.float().numpy(), dtype=jnp.bfloat16),
+            jnp.asarray(w_m.numpy(), dtype=jnp.float32),
+            jnp.asarray(ids_m.numpy(), dtype=jnp.int32),
+            jnp.asarray(w1_m.float().numpy(), dtype=jnp.bfloat16),
+            jnp.asarray(w2_m.float().numpy(), dtype=jnp.bfloat16),
+            jnp.asarray(ns_m.numpy(), dtype=jnp.float32),
+            ep_ranks,
+        )
+    finally:
+        jax.lax.ragged_all_to_all, fm_mod.gmm_wrapper = orig_ra2a, orig_gmm
+
+    got_t = torch.from_numpy(jax.device_get(got_j.astype(jnp.float32)).copy()).to(torch.bfloat16)
+    assert torch.isfinite(got_t).all()
+    assert torch.equal(got_t[3, -2:], torch.zeros_like(got_t[3, -2:]))
+    cos = float(torch.nn.functional.cosine_similarity(got_t.float().flatten(), ref_m.float().flatten(), dim=0))
+    assert cos > 0.9999, f"R=2 RAGGED_A2A cos={cos:.6f}"
+
+
+def test_ergo_prefix_fp8_block_and_single_ag_metadata_parity() -> None:
+    """Prefix FP8 block quant/dequant and 4->1 metadata all_gather match exactly."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+
+    from vllm_torchtpu.layers.core.fused_moe_gmm import (
+        _dequantize_prefix_fp8_block,
+        _dequantize_rows_fp8_block,
+        _quantize_prefix_fp8_block,
+        _quantize_rows_fp8_block,
+    )
+
+    key = jax.random.PRNGKey(123)
+    m, h, bs = 1024, 512, 128
+    x = jax.random.normal(key, (m, h), dtype=jnp.bfloat16) * 2.0
+    q_ref, s_ref = _quantize_rows_fp8_block(x, block_size=bs)
+    d_ref = _dequantize_rows_fp8_block(q_ref, s_ref, jnp.bfloat16, block_size=bs)
+
+    for vc in (0, 1, 13, 255, 256, 257, 700, 1024):
+        # Poison tail rows >= vc with NaN/Inf to verify valid rows are unaffected.
+        mask = jnp.arange(m)[:, None] < vc
+        x_poison = jnp.where(mask, x, jnp.bfloat16(jnp.nan))
+        q_got, s_got = _quantize_prefix_fp8_block(x_poison, jnp.int32(vc), block_size=bs, block_m=256)
+        assert bool(jnp.array_equal(q_got[:vc], q_ref[:vc])), f"quant q mismatch vc={vc}"
+        assert bool(jnp.array_equal(s_got[:vc], s_ref[:vc])), f"quant s mismatch vc={vc}"
+        d_got = _dequantize_prefix_fp8_block(
+            q_ref, s_ref, jnp.int32(vc), jnp.bfloat16, block_size=bs, block_m=256
+        )
+        assert bool(jnp.array_equal(d_got[:vc], d_ref[:vc])), f"dequant mismatch vc={vc}"
+
+    # Verify 1-shot all_gather([ep, ep]) metadata matches 4 sequential all_to_all calls,
+    # including severe overflow clamping across EP=16.
+    ep, cap = 16, 40
+    send_mat = jax.random.randint(key, (ep, ep), 0, 9, dtype=jnp.int32)
+
+    def _ref_4a2a(ss):
+        io = jnp.cumsum(ss, dtype=jnp.int32) - ss
+        rs = jax.lax.all_to_all(ss, axis_name="e", split_axis=0, concat_axis=0)
+        ro_raw = jnp.cumsum(rs, dtype=jnp.int32) - rs
+        ro = jnp.minimum(ro_raw, jnp.int32(cap))
+        srs = jnp.maximum(jnp.int32(0), jnp.minimum(rs, jnp.int32(cap) - ro))
+        oo = jax.lax.all_to_all(ro, axis_name="e", split_axis=0, concat_axis=0)
+        sss = jax.lax.all_to_all(srs, axis_name="e", split_axis=0, concat_axis=0)
+        coo = jax.lax.all_to_all(io, axis_name="e", split_axis=0, concat_axis=0)
+        return ro, srs, oo, sss, coo
+
+    def _new_1ag(ss):
+        me = jax.lax.axis_index("e")
+        a_s = jax.lax.all_gather(ss, axis_name="e", axis=0)
+        a_io = jnp.cumsum(a_s, axis=1, dtype=jnp.int32) - a_s
+        a_ro = jnp.minimum(jnp.cumsum(a_s, axis=0, dtype=jnp.int32) - a_s, jnp.int32(cap))
+        a_safe = jnp.maximum(jnp.int32(0), jnp.minimum(a_s, jnp.int32(cap) - a_ro))
+        return a_ro[:, me], a_safe[:, me], a_ro[me, :], a_safe[me, :], a_io[:, me]
+
+    r_out = jax.vmap(_ref_4a2a, axis_name="e")(send_mat)
+    n_out = jax.vmap(_new_1ag, axis_name="e")(send_mat)
+    for idx, (a, b) in enumerate(zip(r_out, n_out)):
+        assert bool(jnp.array_equal(a, b)), f"metadata tensor {idx} diverged"
+
+
+def test_ergo_mxfp4_promote_to_kmajor_fp8_bit_exact_and_w8a8_lowering() -> None:
+    """MXFP4 -> E4M3 FP8 promotion is bit-exact for UE8M0 spread <= 13 & triggers W8A8."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+
+    from vllm_torchtpu.kernels.megablox.gmm_v2 import make_gmm_configs
+    from vllm_torchtpu.layers.core.fused_moe_gmm import promote_mxfp4_to_kmajor_fp8
+
+    k1, k2 = jax.random.split(jax.random.PRNGKey(7))
+    e, n, k = 2, 128, 1024
+    w_u8 = jax.random.randint(k1, (e, n, k // 2), 0, 256, dtype=jnp.uint8)
+    # Realistic + extreme exponent spread up to 13 (Ergo real max is <= 8).
+    s_u8 = jax.random.randint(k2, (e, n, k // 32), 116, 130, dtype=jnp.uint8)
+    # Include an all-zero-exponent row (UE8M0=0 -> 2^-127).
+    s_u8 = s_u8.at[0, 0, :].set(0)
+
+    fp4 = jax.lax.bitcast_convert_type(w_u8, jnp.float4_e2m1fn).reshape(e, n, k).astype(jnp.float32)
+    s_f32 = jnp.ldexp(jnp.float32(1.0), s_u8.astype(jnp.int32) - 127)
+    ref = jnp.swapaxes((fp4.reshape(e, n, k // 32, 32) * s_f32[..., None]).reshape(e, n, k), -1, -2)
+
+    for blk in (-1, 512, 256):
+        w_fp8, sc = promote_mxfp4_to_kmajor_fp8(w_u8, s_u8, block=blk)
+        expected_nb = 1 if blk <= 0 else k // blk
+        assert w_fp8.dtype == jnp.float8_e4m3fn
+        assert w_fp8.shape == (e, k, n)
+        assert sc.dtype == jnp.float32
+        assert sc.shape == (e, expected_nb, 1, n)
+        rec = (
+            w_fp8.astype(jnp.float32).reshape(e, expected_nb, k // expected_nb, n) * sc
+        ).reshape(e, k, n)
+        assert bool(jnp.array_equal(rec, ref)), f"Not bit-exact for block={blk}"
+
+    # Verify gmm_v2 selects native W8A8 (E4M3 LHS quant + dequantize_after_matmul) on TPU7x!
+    mesh = AbstractMesh(
+        (1,), ("x",), abstract_device=AbstractDevice("TPU7x", num_cores=2, platform="tpu")
+    )
+    with use_abstract_mesh(mesh):
+        lhs = jax.ShapeDtypeStruct((2048, 8192), jnp.bfloat16)
+        rhs = jax.ShapeDtypeStruct((8, 8192, 4096), jnp.float8_e4m3fn)
+        sc_pc = jax.ShapeDtypeStruct((8, 1, 1, 4096), jnp.float32)
+        gs = jax.ShapeDtypeStruct((8,), jnp.int32)
+        go = jax.ShapeDtypeStruct((1,), jnp.int32)
+        cfg = make_gmm_configs(
+            lhs, rhs, sc_pc, None, gs, go,
+            vmem_limit_bytes=int(64 * 1024 * 1024 * 0.9),
+            out_dtype=jnp.bfloat16,
+            acc_dtype=None,
+            maybe_quantize_lhs=True,
+            zero_initialize=False,
+            fuse_act="relu2_no_mul",
+            tile_info=__import__(
+                "vllm_torchtpu.kernels.megablox.gmm_v2", fromlist=["calculate_tiling"]
+            ).calculate_tiling,
+        )
+        assert cfg.rhs_cfgs.should_dequantize_after_matmul is True
+        assert cfg.lhs_cfgs.quant_dtype == jnp.float8_e4m3fn
+
+

@@ -277,7 +277,9 @@ def _main_kernel(
                     generic_column_loop
                 )
 
-        route_pipeline(x_32b_hbm_ref)
+        @pl.when(num_route_chunks > 0)
+        def _run_route_pipeline():
+            route_pipeline(x_32b_hbm_ref)
 
         # Convert pairs of FP32 destination rows to row-packed BF16 and write
         # four complete, tile-aligned 16-row output tiles.

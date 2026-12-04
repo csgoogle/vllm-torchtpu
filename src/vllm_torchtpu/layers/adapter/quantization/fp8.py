@@ -1698,6 +1698,23 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         weight = fresh_buffer(weight)
         weight_scale = fresh_buffer(weight_scale)
 
+        # When online FP8 shrinks a BF16 parameter (2B -> 1B) or changes dtype/
+        # size, upstream `replace_parameter` otherwise aliases `new_tensor` into
+        # the front of the oversized old storage via `_in_own_storage`, leaking
+        # half the HBM and forcing TorchTPU to emit per-step eager
+        # `tt_jit_execute_as_strided` programs (+4-6 ms/step). Mark the old
+        # parameter as a requantization source so `replace_parameter` binds a
+        # fresh exact-sized Parameter while preserving `weight_loader`.
+        for param_name, new_val in (
+            ("weight", weight),
+            ("weight_scale", weight_scale),
+        ):
+            old_param = getattr(layer, param_name, None)
+            if isinstance(old_param, torch.nn.Parameter) and (
+                old_param.dtype != new_val.dtype or old_param.nbytes > new_val.nbytes
+            ):
+                setattr(old_param, "requantization_source", True)
+
         replace_parameter(
             layer, "weight", torch.nn.Parameter(weight, requires_grad=False)
         )

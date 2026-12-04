@@ -21,6 +21,13 @@ expressed as pure PyTorch ops for XLA fusion on TPU.
 
 from __future__ import annotations
 
+import faulthandler
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import jax
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -29,6 +36,7 @@ from vllm_torchtpu.layers.core.quantization import (
     dequantize_mxfp4_packed,
     dequantize_tensor,
     e8m0_to_fp32_bits,
+    quantize_tensor,
 )
 
 
@@ -185,6 +193,90 @@ def ergo_post_expert_finalize(
     return acc if out_dtype is None else acc.to(out_dtype)
 
 
+def pack_ergo_dp_moe_inputs(
+    x: torch.Tensor,
+    weights: torch.Tensor,
+    ids: torch.Tensor,
+) -> torch.Tensor:
+    """Pack ``(x, fp32 weights, int32 ids)`` into one ``bfloat16`` tensor for a
+    single DP ``all_gather``.
+
+    Uses exact 3-part BF16 residual expansion for FP32 weights (full 24-bit
+    mantissa accuracy) and byte-valued BF16 lanes for signed 16-bit expert IDs,
+    avoiding bitcasts and NaN/subnormal bit patterns across XLA collectives.
+    """
+    w_f32 = weights.float()
+    w0 = w_f32.to(torch.bfloat16)
+    rem1 = w_f32 - w0.float()
+    w1 = rem1.to(torch.bfloat16)
+    w2 = (rem1 - w1.float()).to(torch.bfloat16)
+    ids_i32 = ids.to(torch.int32)
+    id_lo = (ids_i32 & 255).to(torch.bfloat16)
+    id_hi = ((ids_i32 >> 8) & 255).to(torch.bfloat16)
+    return torch.cat([x, w0, w1, w2, id_lo, id_hi], dim=-1).contiguous()
+
+
+def unpack_ergo_dp_moe_inputs(
+    packed: torch.Tensor,
+    hidden_size: int,
+    top_k: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Inverse of ``pack_ergo_dp_moe_inputs`` after DP ``all_gather``."""
+    x = packed[:, :hidden_size].contiguous()
+    w0 = packed[:, hidden_size : hidden_size + top_k].float()
+    w1 = packed[:, hidden_size + top_k : hidden_size + 2 * top_k].float()
+    w2 = packed[:, hidden_size + 2 * top_k : hidden_size + 3 * top_k].float()
+    weights = w0 + w1 + w2
+    id_lo = packed[:, hidden_size + 3 * top_k : hidden_size + 4 * top_k].to(torch.int32)
+    id_hi = packed[:, hidden_size + 4 * top_k : hidden_size + 5 * top_k].to(torch.int32)
+    ids = ((id_hi * 256 + id_lo) << 16) >> 16
+    return x, weights, ids
+
+
+def pack_ergo_dp_moe_inputs_fp8(
+    x: torch.Tensor,
+    weights: torch.Tensor,
+    ids: torch.Tensor,
+    block_size: int = 128,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize ``x`` to block-wise FP8 (as ``int8``) and pack scales + routing.
+
+    Reduces DP ``all_gather`` wire volume by ~49% (8,400 vs 16,464 B/tok at
+    ``H=8192, top_k=8, block_size=128``) while isolating outlier channels to
+    128-element blocks and keeping exact FP32 routing weights + int16 IDs.
+    """
+    x_fp8, x_scale = quantize_tensor(
+        x,
+        quant_dtype=torch.float8_e4m3fn,
+        axis=-1,
+        block_size=block_size,
+    )
+    meta_bf16 = pack_ergo_dp_moe_inputs(x_scale.to(torch.bfloat16), weights, ids)
+    return x_fp8.view(torch.int8), meta_bf16
+
+
+def unpack_ergo_dp_moe_inputs_fp8(
+    x_i8: torch.Tensor,
+    meta_bf16: torch.Tensor,
+    hidden_size: int,
+    top_k: int,
+    out_dtype: torch.dtype,
+    block_size: int = 128,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Inverse of ``pack_ergo_dp_moe_inputs_fp8`` after DP ``all_gather``."""
+    num_blocks = hidden_size // block_size
+    x_scale_bf16, weights, ids = unpack_ergo_dp_moe_inputs(
+        meta_bf16, num_blocks, top_k
+    )
+    x = dequantize_tensor(
+        x_i8.view(torch.float8_e4m3fn),
+        x_scale_bf16,
+        axis=-1,
+        out_dtype=out_dtype,
+    )
+    return x, weights, ids
+
+
 def selected_ergo_expert_outputs_cpu(
     x: torch.Tensor,
     ids: torch.Tensor,
@@ -215,6 +307,9 @@ def selected_ergo_expert_outputs_cpu(
         if s is not None:
             if s.dtype == torch.uint8:
                 s_f = e8m0_to_fp32_bits(s)
+                if w.shape[1] == in_dim:
+                    # Compact K-major layout: w [E, K, N], s [E, num_blocks, N]
+                    return dequantize_tensor(w, s_f, axis=1, out_dtype=x.dtype)
                 w_f = dequantize_tensor(w, s_f, axis=-1, out_dtype=x.dtype)
                 return w_f.transpose(1, 2).contiguous()
             # Processed K-major layout: w [E, K, N], s [E, num_blocks, 1, N]
@@ -233,3 +328,744 @@ def selected_ergo_expert_outputs_cpu(
     activated = F.relu(up.float()).square().to(x.dtype)
     rows = torch.bmm(activated, w2_mat.index_select(0, flat_ids))
     return rows.reshape(tokens, top_k, x.shape[-1])
+
+
+_ERGO_PLACEMENT_CACHE: dict[str, Any] = {}
+
+
+def resolve_ergo_expert_placement(
+    num_experts: int,
+    ep_size: int,
+    layer_id: int,
+    spec: str | None = None,
+) -> tuple[int, ...] | None:
+    """Return a global ``slot_order`` permutation of length ``num_experts``, or None.
+
+    Entry ``s = ep_rank * local_n + j`` is the original checkpoint expert ID
+    placed in local slot ``j`` on EP rank ``ep_rank``. Supports:
+    - ``""`` / ``"linear"``: returns ``None`` (contiguous default).
+    - ``"strided"`` / ``"round_robin"``: rank ``r`` holds
+      ``[r, r + ep_size, r + 2 * ep_size, ...]`` to spread contiguous hot
+      expert clusters across all EP ranks.
+    - ``<path.json>`` or ``gs://...``: static placement table in
+      ``layers/adapter/expert_placement.py`` JSON schema.
+    """
+    if ep_size <= 1 or num_experts % ep_size != 0:
+        return None
+    raw = (
+        os.environ.get("ERGO_EXPERT_PLACEMENT", "") if spec is None else spec
+    ).strip()
+    if not raw or raw.lower() == "linear":
+        return None
+    local_n = num_experts // ep_size
+    if raw.lower() in ("strided", "round_robin"):
+        return tuple(j * ep_size + r for r in range(ep_size) for j in range(local_n))
+
+    placement = _ERGO_PLACEMENT_CACHE.get(raw)
+    if placement is None:
+        from vllm_torchtpu.layers.adapter import expert_placement
+
+        if raw.startswith("gs://"):
+            import subprocess
+
+            text = subprocess.check_output(
+                ["gcloud", "storage", "cat", raw], text=True, timeout=120
+            )
+            table = json.loads(text)
+        else:
+            table = json.loads(Path(raw).read_text())
+        placement = expert_placement.parse(table, source=raw)
+        _ERGO_PLACEMENT_CACHE[raw] = placement
+
+    if placement.experts != num_experts or placement.shards != ep_size:
+        raise ValueError(
+            f"ERGO_EXPERT_PLACEMENT={raw} expects experts={placement.experts}, "
+            f"shards={placement.shards}; model has experts={num_experts}, ep_size={ep_size}."
+        )
+    if placement.ranks(layer_id) is None:
+        return None
+    return placement.slot_order(layer_id)
+
+
+class ErgoDirectTPAllReduce:
+    """Optional row-folded direct VMEM RDMA TP all-reduce for small decode batches.
+
+    Wraps ``kernels/experimental/moe_tp_decode/all_reduce.standalone`` over the
+    1-D EP/TP mesh (``DP=1``) for ``T <= max_rows`` BF16 activations, with a
+    mandatory startup self-test on exact known partials. Gated behind
+    ``ERGO_DIRECT_TP_AR=1`` (default off).
+    """
+
+    def __init__(self, hidden_size: int, max_rows: int = 32) -> None:
+        self.hidden_size = hidden_size
+        self.max_rows = max_rows
+        self.armed = False
+        self._ops: dict[int, Any] = {}
+        self._rank_tensor: torch.Tensor | None = None
+        self._tile_rows = 16
+
+    def arm(self, device: torch.device) -> bool:
+        """Build 1-D mesh ops and run exact startup self-test. Collective over TP."""
+        if self.armed or device.type != "tpu":
+            return self.armed
+        if not torch.distributed.is_initialized():
+            return False
+        from vllm.distributed import parallel_state
+
+        from vllm_torchtpu.distributed.ep_mesh import (
+            build_ep_mesh,
+            ep_mesh_index,
+            get_ep_group,
+        )
+        from vllm_torchtpu.kernels.experimental.moe_tp_decode import all_reduce
+
+        tp = parallel_state.get_tp_group()
+        ep = get_ep_group()
+        if ep is None:
+            return False
+        tp_ranks = tuple(int(r) for r in tp.ranks)
+        ep_ranks = tuple(int(r) for r in ep.ranks)
+        world = torch.distributed.get_world_size()
+        if tp_ranks != ep_ranks or len(tp_ranks) != world or len(tp_ranks) < 2:
+            return False
+
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import NamedSharding
+        from jax.sharding import PartitionSpec as P
+        from torch_tpu._internal import pallas
+
+        info = pltpu.get_tpu_info()
+        n_ranks = len(tp_ranks)
+        self._tile_rows = info.get_sublane_tiling(jnp.bfloat16)
+        buckets = sorted({self._tile_rows, max(self._tile_rows, self.max_rows)})
+        for m in buckets:
+            if not all_reduce.supported(n_ranks, m, self.hidden_size, info):
+                return False
+
+        mesh = build_ep_mesh()
+        mesh_index = ep_mesh_index()
+        assert mesh is not None and mesh_index is not None
+        axis = mesh.axis_names[0]
+        specs = (P(axis), P(axis), P())
+        rank_t = torch.tensor([[mesh_index]], dtype=torch.int32, device=device)
+
+        ops: dict[int, Any] = {}
+        calls: dict[int, Any] = {}
+        for m in buckets:
+            spec = all_reduce.make_spec(n_ranks, m, self.hidden_size)
+            call = all_reduce.standalone(spec)
+            calls[m] = call
+
+            def _make_fn(_call=call):
+                def body(x, rank, n_valid):
+                    meta = jnp.stack([n_valid.reshape(()), rank.reshape(())]).astype(
+                        jnp.int32
+                    )
+                    return _call(meta, x)
+
+                sharded = jax.shard_map(
+                    body, mesh=mesh, in_specs=specs, out_specs=P(axis), check_vma=False
+                )
+
+                def fn(x: jax.Array, rank: jax.Array, n_valid: jax.Array) -> jax.Array:
+                    return sharded(
+                        *(
+                            jax.device_put(a, NamedSharding(mesh, s))
+                            for a, s in zip((x, rank, n_valid), specs)
+                        )
+                    )
+
+                return fn
+
+            op = pallas.jax_op(
+                f"pallas::ergo_direct_tp_ar_n{n_ranks}_m{m}_h{self.hidden_size}",
+                _make_fn(),
+                mesh=mesh,
+                input_partition_specs=specs,
+                output_partition_specs=P(axis),
+            )
+            op.register_fake(lambda x, *args, **kwargs: torch.empty_like(x))
+            ops[m] = (spec, op)
+
+        # Collective startup self-test on exact integer partials (fail-loud on mismatch).
+        failures: list[tuple[int, int]] = []
+        faulthandler.dump_traceback_later(300, exit=True)
+        try:
+            for m, (spec, op) in ops.items():
+                x_all = all_reduce.selftest_inputs(spec)
+                mine = torch.from_numpy(x_all[mesh_index]).to(torch.bfloat16).to(device)
+                for nv in all_reduce.selftest_row_counts(spec):
+                    nv_t = torch.tensor([nv], dtype=torch.int32, device=device)
+                    out = op(mine, rank_t, nv_t).to(torch.float32).cpu().numpy()
+                    if not all_reduce.selftest_ok(spec, x_all, out, nv):
+                        failures.append((m, nv))
+        finally:
+            faulthandler.cancel_dump_traceback_later()
+
+        seen = [None] * tp.world_size
+        torch.distributed.all_gather_object(
+            seen, {"rank": mesh_index, "failures": failures}, group=tp.cpu_group
+        )
+        if any(s["failures"] for s in seen):
+            raise RuntimeError(f"ErgoDirectTPAllReduce selftest failed: {seen}")
+
+        # Single shape-uniform op for torch.compile: bucket dispatch, padding,
+        # and >max_rows XLA psum fallback happen inside JAX on concrete rows so
+        # Dynamo never hits ShapeSpecializationError across compile_sizes.
+        tile_rows = self._tile_rows
+        max_rows = max(buckets)
+        dispatch_specs = (P(axis), P(axis))
+
+        def _dispatch_body(x: jax.Array, rank: jax.Array) -> jax.Array:
+            rows = x.shape[0]
+            if rows > max_rows:
+                return jax.lax.psum(x, axis)
+            bucket = tile_rows if rows <= tile_rows else max_rows
+            x_in = jnp.pad(x, ((0, bucket - rows), (0, 0))) if rows < bucket else x
+            meta = jnp.stack(
+                [jnp.int32(rows), rank.reshape(()).astype(jnp.int32)]
+            )
+            out = calls[bucket](meta, x_in)
+            return out[:rows] if rows < bucket else out
+
+        sharded_dispatch = jax.shard_map(
+            _dispatch_body,
+            mesh=mesh,
+            in_specs=dispatch_specs,
+            out_specs=P(axis),
+            check_vma=False,
+        )
+
+        def _dispatch_fn(x: jax.Array, rank: jax.Array) -> jax.Array:
+            return sharded_dispatch(
+                jax.device_put(x, NamedSharding(mesh, P(axis))),
+                jax.device_put(rank, NamedSharding(mesh, P(axis))),
+            )
+
+        dispatch_op = pallas.jax_op(
+            f"pallas::ergo_direct_tp_ar_dispatch_n{n_ranks}_m{max_rows}_h{self.hidden_size}",
+            _dispatch_fn,
+            mesh=mesh,
+            input_partition_specs=dispatch_specs,
+            output_partition_specs=P(axis),
+        )
+        dispatch_op.register_fake(lambda x, rank: torch.empty_like(x))
+
+        self._ops = {m: op for m, (_, op) in ops.items()}
+        self._dispatch_op = dispatch_op
+        self._rank_tensor = rank_t
+        self.armed = True
+        return True
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        from vllm.distributed import tensor_model_parallel_all_reduce
+
+        if (
+            not self.armed
+            or x.device.type != "tpu"
+            or x.dtype != torch.bfloat16
+            or x.ndim != 2
+            or x.shape[1] != self.hidden_size
+        ):
+            return tensor_model_parallel_all_reduce(x.contiguous())
+
+        assert self._rank_tensor is not None
+        return self._dispatch_op(x.contiguous(), self._rank_tensor)
+
+
+class ErgoEPRaggedA2AMoE:
+    """Optional sequence-parallel ``EP`` ``ragged_all_to_all`` MoE bridge.
+
+    Replaces DP ``all_gather`` + DP ``reduce_scatter`` + TP ``all_reduce`` for
+    large prefill/high-concurrency buckets (``T_local >= min_tokens``), cutting
+    ``DP=16 x TP=2`` ICI bytes by 3.87x in BF16 (``fp8_mode=0``). Optional
+    ``ERGO_EP_RAGGED_A2A_FP8=1`` adds block-128 E4M3 dispatch (-24% total bytes);
+    ``=2`` adds E4M3 dispatch + combine (-48.5% total bytes). Gated behind
+    ``ERGO_EP_RAGGED_A2A=1`` (default off).
+    """
+
+    def __init__(
+        self,
+        eps: float,
+        min_tokens: int = 64,
+        cap_factor: int = 8,
+        fp8_mode: int = 0,
+        chunks: int = 1,
+        ep_num_replicas: int = 1,
+    ) -> None:
+        self.eps = float(eps)
+        self.min_tokens = min_tokens
+        self.cap_factor = cap_factor
+        self.fp8_mode = int(fp8_mode)
+        self.chunks = max(1, int(chunks))
+        self.ep_num_replicas = max(1, int(ep_num_replicas))
+        self.armed = False
+        self._op_scaled: Any = None
+        self._op_scaled_fp8: Any = None
+        self._op_unscaled: Any = None
+
+    def arm(self, device: torch.device) -> bool:
+        if self.armed or device.type != "tpu":
+            return self.armed
+        if not torch.distributed.is_initialized():
+            return False
+
+        from vllm_torchtpu.distributed.ep_mesh import (
+            EP_AXIS_NAME,
+            build_ep_mesh,
+            ep_mesh_index,
+            ep_rank_order,
+            ep_token_replica_groups,
+            get_ep_group,
+        )
+        from vllm_torchtpu.layers.core.fused_moe_gmm import (
+            ergo_ep_ragged_a2a_moe_body,
+            fused_moe_func,
+            resolve_onehot_permute_threshold,
+        )
+
+        ep = get_ep_group()
+        if ep is None or int(ep.world_size) <= 1:
+            return False
+        mesh = build_ep_mesh()
+        order = ep_rank_order()
+        mesh_index = ep_mesh_index()
+        if mesh is None or order is None or mesh_index is None:
+            return False
+        ep_size = len(order)
+        ep_to_mesh = [0] * ep_size
+        for m_idx, ep_r in enumerate(order):
+            ep_to_mesh[ep_r] = m_idx
+        ep_to_mesh_t = tuple(ep_to_mesh)
+
+        # TP groups in mesh coordinates; DP groups hold the ranks that share a
+        # TP position (one token replica per DP rank).
+        tp_groups = ep_token_replica_groups(is_sequence_parallel=False)
+        tp_size = len(tp_groups[0]) if tp_groups else 1
+        dp_size = len(tp_groups) if tp_groups else ep_size
+        tp_groups_list = [list(g) for g in tp_groups]
+        dp_groups_list = [[g[p] for g in tp_groups] for p in range(tp_size)]
+        my_tp_pos = 0
+        my_dp_pos = 0
+        for gi, group in enumerate(tp_groups):
+            if mesh_index in group:
+                my_tp_pos = group.index(mesh_index)
+                my_dp_pos = gi
+        # Per-rank scalars travel as a sharded [1, 3] input rather than
+        # lax.axis_index, which the TorchTPU SPMD partitioner rejects.
+        self._meta = torch.tensor(
+            [[my_tp_pos, my_dp_pos, int(order[mesh_index])]],
+            dtype=torch.int32,
+            device=device,
+        )
+
+        import jax.numpy as jnp
+        from jax.sharding import NamedSharding
+        from jax.sharding import PartitionSpec as P
+        from torch_tpu._internal import pallas
+
+        spec = P(EP_AXIS_NAME)
+        eps = self.eps
+        cap_factor = self.cap_factor
+        min_tokens = self.min_tokens
+        fp8_mode = self.fp8_mode
+        a2a_chunks = self.chunks
+        ep_num_replicas = self.ep_num_replicas
+        onehot_threshold = resolve_onehot_permute_threshold()
+
+        def _small_bucket(x, w, ids, w1, w2, w1_scale, w2_scale, norm_scale, meta):
+            # T_local < min_tokens: gather this rank's DP tokens, run the local
+            # experts (VMEM MoE / gmm_v2 via fused_moe_func), sum over EP.
+            t_orig, hidden = x.shape
+            if dp_size > 1:
+                x_dp, w_dp, ids_dp = (
+                    jax.lax.all_gather(
+                        a, EP_AXIS_NAME, axis=0, tiled=True,
+                        axis_index_groups=dp_groups_list,
+                    )
+                    for a in (x, w, ids)
+                )
+            else:
+                x_dp, w_dp, ids_dp = x, w, ids
+            n_prim = w1.shape[0] // ep_num_replicas
+            experts_start = meta[0, 2] * n_prim
+            part = fused_moe_func(
+                x_dp, w1, w2, w1_scale, w2_scale, None, None, w_dp, ids_dp,
+                experts_start=experts_start,
+                expert_output_norm_scale=norm_scale,
+                topk=ids.shape[1],
+                activation="relu2_no_mul",
+                use_ep=True,
+                use_sparse_core=True,
+                onehot_moe_permute_threshold=onehot_threshold,
+                topk_weights_float32=True,
+                expert_output_norm_eps=eps,
+                ep_num_replicas=ep_num_replicas,
+                ep_size=ep_size,
+            ).astype(x.dtype)
+            if dp_size > 1 and t_orig > 4:
+                reduced = jax.lax.psum_scatter(
+                    part,
+                    EP_AXIS_NAME,
+                    scatter_dimension=0,
+                    tiled=True,
+                    axis_index_groups=dp_groups_list,
+                )
+                if tp_size > 1:
+                    reduced = jax.lax.psum(
+                        reduced, EP_AXIS_NAME, axis_index_groups=tp_groups_list
+                    )
+                return reduced
+            total = jax.lax.psum(part, EP_AXIS_NAME)
+            if dp_size > 1:
+                return jax.lax.dynamic_slice(
+                    total, (meta[0, 1] * t_orig, 0), (t_orig, hidden)
+                )
+            return total
+
+        def _body_scaled(
+            x: jax.Array,
+            w: jax.Array,
+            ids: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            w1_scale: jax.Array,
+            w2_scale: jax.Array,
+            norm_scale: jax.Array,
+            meta: jax.Array,
+        ) -> jax.Array:
+            # Bucket dispatch, SP slicing, odd-T padding and the TP gather all
+            # happen here with a concrete T per compile bucket, so Dynamo
+            # traces one uniform FX graph for every compile size.
+            t_orig, hidden = x.shape
+            top_k = ids.shape[1]
+            if t_orig < min_tokens:
+                return _small_bucket(
+                    x, w, ids, w1, w2, w1_scale, w2_scale, norm_scale, meta
+                )
+            if tp_size > 1:
+                rem = (-t_orig) % tp_size
+                if rem > 0:
+                    x_pad = jnp.pad(x, ((0, rem), (0, 0)))
+                    w_pad = jnp.pad(w, ((0, rem), (0, 0)))
+                    ids_pad = jnp.pad(ids, ((0, rem), (0, 0)))
+                else:
+                    x_pad, w_pad, ids_pad = x, w, ids
+                t_sp = (t_orig + rem) // tp_size
+                start = meta[0, 0] * t_sp
+                x_sp = jax.lax.dynamic_slice(x_pad, (start, 0), (t_sp, hidden))
+                w_sp = jax.lax.dynamic_slice(w_pad, (start, 0), (t_sp, top_k))
+                ids_sp = jax.lax.dynamic_slice(ids_pad, (start, 0), (t_sp, top_k))
+            else:
+                x_sp, w_sp, ids_sp = x, w, ids
+
+            t_sp_cur = x_sp.shape[0]
+            if (
+                a2a_chunks > 1
+                and t_sp_cur >= a2a_chunks * 128
+                and t_sp_cur % a2a_chunks == 0
+            ):
+                # Multi-wave ping-pong microbatching: lets XLA overlap wave i+1
+                # async dispatch and wave i-1 combine with wave i's gmm_v2,
+                # while cutting peak recv_x activation HBM by a2a_chunks.
+                cs = t_sp_cur // a2a_chunks
+                routed_sp = jnp.concatenate(
+                    [
+                        ergo_ep_ragged_a2a_moe_body(
+                            x_sp[c * cs : (c + 1) * cs],
+                            w_sp[c * cs : (c + 1) * cs],
+                            ids_sp[c * cs : (c + 1) * cs],
+                            w1,
+                            w2,
+                            w1_scale,
+                            w2_scale,
+                            norm_scale,
+                            axis_name=EP_AXIS_NAME,
+                            ep_size=ep_size,
+                            ep_to_mesh=ep_to_mesh_t,
+                            eps=eps,
+                            cap_factor=cap_factor,
+                            fp8_mode=fp8_mode,
+                            ep_num_replicas=ep_num_replicas,
+                            my_ep_rank=meta[0, 2],
+                        )
+                        for c in range(a2a_chunks)
+                    ],
+                    axis=0,
+                )
+            else:
+                routed_sp = ergo_ep_ragged_a2a_moe_body(
+                    x_sp,
+                    w_sp,
+                    ids_sp,
+                    w1,
+                    w2,
+                    w1_scale,
+                    w2_scale,
+                    norm_scale,
+                    axis_name=EP_AXIS_NAME,
+                    ep_size=ep_size,
+                    ep_to_mesh=ep_to_mesh_t,
+                    eps=eps,
+                    cap_factor=cap_factor,
+                    fp8_mode=fp8_mode,
+                    ep_num_replicas=ep_num_replicas,
+                    my_ep_rank=meta[0, 2],
+                )
+            if tp_size > 1:
+                routed_pad = jax.lax.all_gather(
+                    routed_sp,
+                    axis_name=EP_AXIS_NAME,
+                    axis=0,
+                    tiled=True,
+                    axis_index_groups=tp_groups_list,
+                )
+                return routed_pad[:t_orig]
+            return routed_sp
+
+        in_specs = (spec,) * 9
+        sharded_scaled = jax.shard_map(
+            _body_scaled,
+            mesh=mesh,
+            in_specs=in_specs,
+            out_specs=spec,
+            check_vma=False,
+        )
+
+        def _fn_scaled(
+            x: jax.Array,
+            w: jax.Array,
+            ids: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            w1_scale: jax.Array,
+            w2_scale: jax.Array,
+            norm_scale: jax.Array,
+            meta: jax.Array,
+        ) -> jax.Array:
+            args = (x, w, ids, w1, w2, w1_scale, w2_scale, norm_scale, meta)
+            return sharded_scaled(
+                *(jax.device_put(a, NamedSharding(mesh, spec)) for a in args)
+            )
+
+        sm_tag = (
+            "_sm1"
+            if ep_num_replicas == 2
+            and ep_size % 2 == 0
+            and os.environ.get("ERGO_EP_SUBMESH_R2", "0").strip().lower()
+            not in ("", "0", "false", "no", "off")
+            else ""
+        )
+        base_name = (
+            f"pallas::ergo_ep_ragged_a2a_ep{ep_size}_tp{tp_size}_cf{cap_factor}"
+            f"_mt{min_tokens}_fp8m{fp8_mode}_ch{a2a_chunks}_r{ep_num_replicas}{sm_tag}"
+        )
+        op_scaled = pallas.jax_op(
+            base_name,
+            _fn_scaled,
+            mesh=mesh,
+            input_partition_specs=in_specs,
+            output_partition_specs=spec,
+        )
+        op_scaled.register_fake(lambda x, *args, **kwargs: torch.empty_like(x))
+        self._op_scaled = op_scaled
+        # Distinct op symbol for E4M3 FP8 weights so partial-layer promotion
+        # (ERGO_MXFP4_PROMOTE_FP8_LAYERS) can mix FP8 and FP4 layers safely.
+        op_scaled_fp8 = pallas.jax_op(
+            f"{base_name}_wfp8",
+            _fn_scaled,
+            mesh=mesh,
+            input_partition_specs=in_specs,
+            output_partition_specs=spec,
+        )
+        op_scaled_fp8.register_fake(lambda x, *args, **kwargs: torch.empty_like(x))
+        self._op_scaled_fp8 = op_scaled_fp8
+        self.armed = True
+        return True
+
+    def __call__(
+        self,
+        x_sp: torch.Tensor,
+        w_sp: torch.Tensor,
+        ids_sp: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        w1_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        norm_scale: torch.Tensor,
+    ) -> torch.Tensor:
+        if w1.dtype == torch.float8_e4m3fn and self._op_scaled_fp8 is not None:
+            return self._op_scaled_fp8(
+                x_sp, w_sp, ids_sp, w1, w2, w1_scale, w2_scale, norm_scale, self._meta
+            )
+        assert self._op_scaled is not None
+        return self._op_scaled(
+            x_sp, w_sp, ids_sp, w1, w2, w1_scale, w2_scale, norm_scale, self._meta
+        )
+
+
+def replicate_ergo_moe_weights_over_ep(
+    moe_modules: list[nn.Module],
+    num_replicas: int,
+) -> float:
+    """Replicate post-processed EP MoE weights over TPU ICI via ``jax.lax.ppermute``.
+
+    Each EP rank initially holds its ``n_prim = num_experts // ep_size`` primary
+    experts loaded via fast EP-sharded GCS streaming. After
+    ``quant_method.process_weights_after_loading`` finishes, this appends
+    ``num_replicas - 1`` orthogonal replica copies along dim 0 so rank ``r``'s
+    slot ``k * n_prim + j`` holds primary slot ``j`` from EP rank
+    ``(r - shift[k][j]) % ep_size``.
+
+    Includes a fail-loud exact ``int32`` expert-ID self-test across all EP ranks
+    before replacing any layer parameters. Processes one tensor at a time to
+    keep peak transient HBM to a single weight tensor (~280 MB on MXFP4).
+    """
+    if num_replicas <= 1 or not moe_modules:
+        return 0.0
+    import time
+
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding
+    from jax.sharding import PartitionSpec as P
+    from torch_tpu._internal import pallas
+
+    from vllm_torchtpu.distributed.ep_mesh import (
+        EP_AXIS_NAME,
+        build_ep_mesh,
+        ep_mesh_index,
+        ep_rank_order,
+        get_ep_group,
+    )
+    from vllm_torchtpu.layers.core.fused_moe_gmm import build_ergo_replica_shifts
+    from vllm_torchtpu.utils import synchronize_tensors
+
+    t0 = time.perf_counter()
+    ep = get_ep_group()
+    mesh = build_ep_mesh()
+    order = ep_rank_order()
+    mesh_index = ep_mesh_index()
+    if ep is None or mesh is None or order is None or mesh_index is None:
+        raise RuntimeError(
+            "ERGO_EXPERT_REPLICAS > 1 requires an initialized TPU EP mesh."
+        )
+    ep_size = len(order)
+    my_ep_rank = int(order[mesh_index])
+    ep_to_mesh = [0] * ep_size
+    for m_idx, ep_r in enumerate(order):
+        ep_to_mesh[ep_r] = m_idx
+
+    first_experts = moe_modules[0].experts
+    n_prim = int(first_experts.w13_weight.shape[0])
+    num_experts = n_prim * ep_size
+    shifts = build_ergo_replica_shifts(num_experts, ep_size, num_replicas)
+    device = first_experts.w13_weight.device
+    spec = P(EP_AXIS_NAME)
+
+    perms_by_kj: list[list[list[tuple[int, int]]]] = [[]]
+    for k in range(1, num_replicas):
+        row_perms: list[list[tuple[int, int]]] = []
+        for j in range(n_prim):
+            s = shifts[k][j]
+            row_perms.append(
+                [
+                    (ep_to_mesh[src], ep_to_mesh[(src + s) % ep_size])
+                    for src in range(ep_size)
+                ]
+            )
+        perms_by_kj.append(row_perms)
+
+    def _ppermute_one(arr: jax.Array, perm: list[tuple[int, int]]) -> jax.Array:
+        if jax.dtypes.itemsize_bits(arr.dtype) == 4:
+            orig_shape = arr.shape
+            orig_dtype = arr.dtype
+            packed = jax.lax.bitcast_convert_type(
+                arr.reshape(*orig_shape[:-1], orig_shape[-1] // 2, 2), jnp.uint8
+            )
+            moved = jax.lax.ppermute(packed, axis_name=EP_AXIS_NAME, perm=perm)
+            return jax.lax.bitcast_convert_type(moved, orig_dtype).reshape(orig_shape)
+        return jax.lax.ppermute(arr, axis_name=EP_AXIS_NAME, perm=perm)
+
+    op_cache: dict[str, Any] = {}
+
+    def _get_rep_op(tag: str) -> Any:
+        op = op_cache.get(tag)
+        if op is not None:
+            return op
+
+        def _body(t: jax.Array) -> jax.Array:
+            chunks = [t]
+            for k in range(1, num_replicas):
+                rep_slots = [
+                    _ppermute_one(t[j : j + 1], perms_by_kj[k][j])
+                    for j in range(n_prim)
+                ]
+                chunks.append(jnp.concatenate(rep_slots, axis=0))
+            return jnp.concatenate(chunks, axis=0)
+
+        sharded = jax.shard_map(
+            _body, mesh=mesh, in_specs=(spec,), out_specs=spec, check_vma=False
+        )
+
+        def _fn(t: jax.Array) -> jax.Array:
+            return sharded(jax.device_put(t, NamedSharding(mesh, spec)))
+
+        op = pallas.jax_op(
+            f"pallas::ergo_rep_weights_ep{ep_size}_np{n_prim}_r{num_replicas}_{tag}",
+            _fn,
+            mesh=mesh,
+            input_partition_specs=(spec,),
+            output_partition_specs=spec,
+        )
+        op.register_fake(
+            lambda t: t.new_empty((t.shape[0] * num_replicas, *t.shape[1:]))
+        )
+        op_cache[tag] = op
+        return op
+
+    # Fail-loud exact expert-ID permutation self-test across all EP ranks.
+    id_op = _get_rep_op("selftest_i32")
+    my_ids = torch.arange(
+        my_ep_rank * n_prim, (my_ep_rank + 1) * n_prim, dtype=torch.int32, device=device
+    ).unsqueeze(-1)
+    rep_ids = id_op(my_ids).squeeze(-1).cpu().tolist()
+    expected = [
+        ((my_ep_rank - shifts[k][j]) % ep_size) * n_prim + j
+        for k in range(num_replicas)
+        for j in range(n_prim)
+    ]
+    local_ok = rep_ids == expected
+    checks = [None] * ep.world_size
+    torch.distributed.all_gather_object(
+        checks, {"rank": my_ep_rank, "ok": local_ok}, group=ep.cpu_group
+    )
+    if not all(c["ok"] for c in checks):
+        raise RuntimeError(
+            f"ERGO_EXPERT_REPLICAS self-test failed on rank {my_ep_rank}: "
+            f"got {rep_ids}, expected {expected}; summary={checks}"
+        )
+
+    def _replicate_param(holder: nn.Module, attr: str, tag: str) -> torch.Tensor:
+        old_p = getattr(holder, attr)
+        op = _get_rep_op(tag)
+        new_t = op(old_p.data)
+        synchronize_tensors([new_t])
+        setattr(holder, attr, nn.Parameter(new_t, requires_grad=False))
+        del old_p
+        return new_t
+
+    for moe in moe_modules:
+        layer = moe.experts
+        if int(layer.w13_weight.shape[0]) == n_prim * num_replicas:
+            continue
+        _replicate_param(layer, "w13_weight", "w13")
+        _replicate_param(layer, "w2_weight", "w2")
+        if getattr(layer, "w13_weight_scale", None) is not None:
+            _replicate_param(layer, "w13_weight_scale", "s13")
+        if getattr(layer, "w2_weight_scale", None) is not None:
+            _replicate_param(layer, "w2_weight_scale", "s2")
+        _replicate_param(moe.expert_output_norm, "scale", "norm")
+
+    return (time.perf_counter() - t0) * 1000.0

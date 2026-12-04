@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -28,6 +29,83 @@ if TYPE_CHECKING:
     from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
 
 INVALID_TOKEN_ID = -1
+
+_COMPILED_HELPERS: dict[str, Any] = {}
+
+
+def _compile_async_spec_ops_enabled(t: torch.Tensor) -> bool:
+    """Opt-in flag ``TPU_COMPILE_ASYNC_SPEC_OPS=1`` to compile the post-draft
+    and pre-verify async spec helpers into single fused TPU XLA programs
+    (eliminates ~9 tiny eager dispatches + inter-module gaps, ~80-95 us/step)."""
+    return t.device.type == "tpu" and os.environ.get(
+        "TPU_COMPILE_ASYNC_SPEC_OPS", "0"
+    ).strip().lower() in ("1", "true", "yes")
+
+
+def _get_compiled_helper(name: str, fn: Any) -> Any:
+    cached = _COMPILED_HELPERS.get(name)
+    if cached is not None:
+        return cached
+    from vllm_torchtpu.compilation.helper_cache import helper_compile
+
+    compiled = helper_compile(name)(fn)
+    _COMPILED_HELPERS[name] = compiled
+    return compiled
+
+
+def _assemble_spec_next_tokens_impl(
+    nt: torch.Tensor, drafts: torch.Tensor
+) -> torch.Tensor:
+    # Last non-padding column per row is the bonus.
+    last_valid_col = (nt != INVALID_TOKEN_ID).sum(dim=1).clamp(min=1) - 1
+    bonus = nt.gather(1, last_valid_col.unsqueeze(1))  # [num_reqs, 1]
+    src = torch.cat([bonus.to(drafts.dtype), drafts], dim=1)  # [num_reqs, 1+K]
+    return src.reshape(-1)  # [num_reqs * (1 + K)]
+
+
+def _subtract_num_rejected_tokens_impl(
+    seq_lens: torch.Tensor,
+    positions: torch.Tensor,
+    num_rejected: torch.Tensor,
+    seq_lens_subtract_indices: torch.Tensor,
+    positions_subtract_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    zero = num_rejected.new_zeros(())
+    seq_subtract = torch.where(
+        seq_lens_subtract_indices >= 0,
+        num_rejected[seq_lens_subtract_indices.clamp(min=0)],
+        zero,
+    )
+    seq_lens = seq_lens - seq_subtract
+
+    pos_subtract = torch.where(
+        positions_subtract_indices >= 0,
+        num_rejected[positions_subtract_indices.clamp(min=0)],
+        zero,
+    )
+    if positions.ndim == 2:  # mrope (out of text-MVP scope; kept for parity)
+        pos_subtract = pos_subtract.unsqueeze(0)
+    positions = positions - pos_subtract
+    return seq_lens, positions
+
+
+def _compute_num_rejected_impl(
+    nt: torch.Tensor, num_draft: torch.Tensor
+) -> torch.Tensor:
+    num_valid = (nt != INVALID_TOKEN_ID).sum(dim=1)
+    return (num_draft - num_valid + 1).clamp(min=0).to(torch.int32)
+
+
+def _assemble_and_count_rejected_impl(
+    nt: torch.Tensor, drafts: torch.Tensor, num_draft: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Share ``num_valid`` between source assembly and rejection count."""
+    num_valid = (nt != INVALID_TOKEN_ID).sum(dim=1)
+    last_valid_col = num_valid.clamp(min=1) - 1
+    bonus = nt.gather(1, last_valid_col.unsqueeze(1))
+    src = torch.cat([bonus.to(drafts.dtype), drafts], dim=1).reshape(-1)
+    num_rejected = (num_draft - num_valid + 1).clamp(min=0).to(torch.int32)
+    return src, num_rejected
 
 
 @dataclass
@@ -286,12 +364,35 @@ def assemble_spec_next_tokens(
     if num_reqs is not None:
         next_tokens = next_tokens[:num_reqs]
         drafts = drafts[:num_reqs]
-    nt = next_tokens
-    # Last non-padding column per row is the bonus.
-    last_valid_col = (nt != INVALID_TOKEN_ID).sum(dim=1).clamp(min=1) - 1
-    bonus = nt.gather(1, last_valid_col.unsqueeze(1))  # [num_reqs, 1]
-    src = torch.cat([bonus.to(drafts.dtype), drafts], dim=1)  # [num_reqs, 1+K]
-    return src.reshape(-1)  # [num_reqs * (1 + K)]
+    if _compile_async_spec_ops_enabled(next_tokens):
+        return _get_compiled_helper(
+            "assemble_spec_next_tokens", _assemble_spec_next_tokens_impl
+        )(next_tokens, drafts)
+    return _assemble_spec_next_tokens_impl(next_tokens, drafts)
+
+
+def assemble_and_count_rejected(
+    next_tokens: torch.Tensor,
+    drafts: torch.Tensor,
+    num_draft: torch.Tensor,
+    num_reqs: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Combined ``assemble_spec_next_tokens`` + ``compute_num_rejected`` sharing
+    the ``num_valid`` reduction and compiling to a single TPU XLA program when
+    ``TPU_COMPILE_ASYNC_SPEC_OPS=1``."""
+    if num_reqs is not None:
+        next_tokens = next_tokens[:num_reqs]
+        drafts = drafts[:num_reqs]
+        num_draft = num_draft[:num_reqs]
+    else:
+        n = num_draft.shape[0]
+        next_tokens = next_tokens[:n]
+        drafts = drafts[:n]
+    if _compile_async_spec_ops_enabled(next_tokens):
+        return _get_compiled_helper(
+            "assemble_and_count_rejected", _assemble_and_count_rejected_impl
+        )(next_tokens, drafts, num_draft)
+    return _assemble_and_count_rejected_impl(next_tokens, drafts, num_draft)
 
 
 def subtract_num_rejected_tokens(
@@ -318,23 +419,23 @@ def subtract_num_rejected_tokens(
         positions_subtract_indices: ``[total_tokens]`` index into ``num_rejected``
             for each position slot, ``-1`` to leave it unchanged.
     """
-    zero = num_rejected.new_zeros(())
-    seq_subtract = torch.where(
-        seq_lens_subtract_indices >= 0,
-        num_rejected[seq_lens_subtract_indices.clamp(min=0)],
-        zero,
+    if _compile_async_spec_ops_enabled(seq_lens):
+        return _get_compiled_helper(
+            "subtract_num_rejected_tokens", _subtract_num_rejected_tokens_impl
+        )(
+            seq_lens,
+            positions,
+            num_rejected,
+            seq_lens_subtract_indices,
+            positions_subtract_indices,
+        )
+    return _subtract_num_rejected_tokens_impl(
+        seq_lens,
+        positions,
+        num_rejected,
+        seq_lens_subtract_indices,
+        positions_subtract_indices,
     )
-    seq_lens = seq_lens - seq_subtract
-
-    pos_subtract = torch.where(
-        positions_subtract_indices >= 0,
-        num_rejected[positions_subtract_indices.clamp(min=0)],
-        zero,
-    )
-    if positions.ndim == 2:  # mrope (out of text-MVP scope; kept for parity)
-        pos_subtract = pos_subtract.unsqueeze(0)
-    positions = positions - pos_subtract
-    return seq_lens, positions
 
 
 def extract_draft_token_ids(
@@ -359,5 +460,9 @@ def compute_num_rejected(
         num_draft: ``[num_reqs]`` scheduled draft count per request.
     """
     num_reqs = num_draft.shape[0]
-    num_valid = (next_tokens[:num_reqs] != INVALID_TOKEN_ID).sum(dim=1)
-    return (num_draft - num_valid + 1).clamp(min=0).to(torch.int32)
+    nt = next_tokens[:num_reqs]
+    if _compile_async_spec_ops_enabled(nt):
+        return _get_compiled_helper("compute_num_rejected", _compute_num_rejected_impl)(
+            nt, num_draft
+        )
+    return _compute_num_rejected_impl(nt, num_draft)

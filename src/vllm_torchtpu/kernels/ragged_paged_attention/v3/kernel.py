@@ -20,6 +20,7 @@ during inference.
 """
 
 import functools
+import os
 from enum import Enum
 from typing import Any, cast
 
@@ -493,11 +494,22 @@ def _ragged_paged_attention_kernel_loop(
             s = soft_cap * jnp.tanh(s / soft_cap)
 
         max_kv_len = pages_per_seq * page_size
+        # A window at least as long as any sequence masks nothing (q_span and
+        # k_span both lie in [0, max_kv_len)), so drop it. Otherwise the
+        # `k_span + sliding_window` sum must also fit the narrow index type:
+        # e.g. DSpark drafts use sliding_window=32768, which as an int16
+        # constant wraps to -32768 and silently masks every key.
+        eff_sliding_window = (
+            sliding_window
+            if sliding_window is not None and sliding_window < max_kv_len
+            else None
+        )
+        span_bound = align_to(max_kv_len, bkv_sz) + (eff_sliding_window or 0)
         int_ty = jnp.int32
         if (
             get_dtype_packing(q_dtype) != 1
             and get_tpu_version() >= 6
-            and max_kv_len <= jnp.iinfo(jnp.int16).max
+            and span_bound <= jnp.iinfo(jnp.int16).max
         ):
             int_ty = jnp.int16
         processed_q_len_int = processed_q_len.astype(int_ty)
@@ -518,8 +530,8 @@ def _ragged_paged_attention_kernel_loop(
             mask = mask_and(mask, k_span < effective_kv_len_int)
             v = jnp.where(v_span < effective_kv_len_int, v, 0.0)
 
-        if sliding_window is not None:
-            mask = mask_and(mask, q_span < k_span + sliding_window)
+        if eff_sliding_window is not None:
+            mask = mask_and(mask, q_span < k_span + eff_sliding_window)
 
         if mask is not None:
             s = jnp.where(mask, s, cast(float, mask_value))
@@ -1597,6 +1609,20 @@ def get_default_block_sizes(
 
     # The query compute block should never exceed the query fetch block.
     bq_csz = min(bq_csz, bq_sz)
+
+    # Opt-in cap on the KV fetch/compute tile size (tokens). On TPU v7x with
+    # 512 B/tok KV packing (e.g. TP=4 FP8 or TP>=8 BF16/FP8) and max_kv >= 64K,
+    # the 16 MiB heuristic picks bkv_sz=32768 (256 pages/tile), which has hit
+    # e0200 DMA halts in RPAd-sw_{1|32768} when q/kv=8 and mbt=4096. Setting
+    # TPU_RPA_MAX_BKV_SZ=16384 (or 8192) clamps bkv_sz/bkv_csz cleanly without
+    # disturbing default compile-cache keys when unset.
+    raw_max_bkv = os.environ.get("TPU_RPA_MAX_BKV_SZ", "").strip()
+    if raw_max_bkv:
+        max_bkv = int(raw_max_bkv)
+        if max_bkv > 0:
+            cap_tokens = max(page_size, (max_bkv // page_size) * page_size)
+            bkv_sz = min(bkv_sz, cap_tokens)
+            bkv_csz = min(bkv_csz, bkv_sz)
 
     return {
         "bq_sz": max(1, bq_sz),

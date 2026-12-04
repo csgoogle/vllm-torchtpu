@@ -255,6 +255,10 @@ def prepare_mp_multihost_dp_env(parallel_config, total_chips: int) -> bool:
     parallel_config._data_parallel_master_port_list = [
         dp_rpc_port + 100 + i for i in range(5)
     ]
+    # tpu_platform.py picks TORCH_TPU_DP_MASTER_PORT independently per host via
+    # portpicker before this hook runs, so multi-host DP workers disagree on
+    # MASTER_PORT unless overwritten identically from dp_rpc_port here.
+    os.environ["TORCH_TPU_DP_MASTER_PORT"] = str(dp_rpc_port + 105)
 
     if os.environ.get(_DP_DONE_SENTINEL) == str(dp_size):
         return True
@@ -303,6 +307,8 @@ def prepare_mp_multihost_dp_env(parallel_config, total_chips: int) -> bool:
 
     topology = get_tpu_multihost_topology(total_chips)
     os.environ["TORCH_TPU_TOPOLOGY"] = topology
+    os.environ["TPU_NUM_HOSTS"] = str(num_hosts)
+    os.environ["NODE_RANK"] = str(node_index)
     os.environ["TORCH_TPU_XPROF_SESSION_ID"] = xprof_session_id
     os.environ[_DP_DONE_SENTINEL] = str(dp_size)
 

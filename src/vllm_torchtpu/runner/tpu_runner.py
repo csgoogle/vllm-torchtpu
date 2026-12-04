@@ -5553,6 +5553,7 @@ class TPUModelRunner(GPUModelRunner):
             self._sampler_topk_candidates(cur_start_idx, cur_end_idx, grammar_output),
         )
         u = torch.rand_like(logits, dtype=torch.float32, generator=sampling_generator)
+        apply_topk, apply_topp = self._sampler_apply_topk_topp_flags()
         token_ids = self.sample_from_logits_func(
             logits,
             temperatures,
@@ -5561,7 +5562,9 @@ class TPUModelRunner(GPUModelRunner):
             top_p,
             all_greedy=False,
             topk_candidates=params.topk_candidates,
-            apply_topk_topp=self._sampler_applies_topk_topp(),
+            apply_topk_topp=apply_topk or apply_topp,
+            apply_topk=True if not (apply_topk or apply_topp) else apply_topk,
+            apply_topp=True if not (apply_topk or apply_topp) else apply_topp,
         )
         return token_ids, params
 
@@ -5802,15 +5805,35 @@ class TPUModelRunner(GPUModelRunner):
         temperatures = top_k = top_p = recover_u = None
         topk_candidates = 0
         apply_topk_topp = True
+        apply_topk: bool | None = None
+        apply_topp: bool | None = None
         if do_sampling:
             assert params is not None and target_logits is not None
             temperatures = params.temperatures[md.segment_ids]
             top_k = params.top_k[md.segment_ids]
             top_p = params.top_p[md.segment_ids]
             topk_candidates = params.topk_candidates
-            apply_topk_topp = self._sampler_applies_topk_topp()
+            apply_topk, apply_topp = self._sampler_apply_topk_topp_flags()
+            apply_topk_topp = apply_topk or apply_topp
             recover_u = torch.rand_like(
                 target_logits, dtype=torch.float32, generator=sampling_generator
+            )
+        draft_probs = None
+        if (
+            do_sampling
+            and not self.rejection_sampler.synthetic_mode
+            and isinstance(self.drafter, DSparkProposer)
+            and self.drafter.probabilistic_drafting
+        ):
+            assert target_logits is not None
+            draft_probs = self.drafter.gather_draft_probs_for_chunk(
+                req_ids=self.input_batch.req_ids,
+                cur_start_idx=cur_start_idx,
+                cur_end_idx=cur_end_idx,
+                draft_lengths_cpu=md.draft_lengths_cpu,
+                padded_logits_length=target_logits.shape[0],
+                draft_token_ids=draft_token_ids,
+                device=target_logits.device,
             )
         next_tokens = self.rejection_sampler(
             draft_token_ids=draft_token_ids,
@@ -5829,6 +5852,9 @@ class TPUModelRunner(GPUModelRunner):
             topk_candidates=topk_candidates,
             target_argmax=target_argmax,
             apply_topk_topp=apply_topk_topp,
+            draft_probs=draft_probs,
+            apply_topk=apply_topk,
+            apply_topp=apply_topp,
         )
         for proc in processors:
             proc.finish(next_tokens)
@@ -6552,21 +6578,24 @@ class TPUModelRunner(GPUModelRunner):
                     get_tensor_model_parallel_rank,
                     get_tensor_model_parallel_world_size,
                 )
+                from vllm.distributed.parallel_state import get_tp_group
 
                 assert self.speculative_config is not None
                 tp_size = get_tensor_model_parallel_world_size()
+                tp_rank = get_tensor_model_parallel_rank()
+                # Pin confidences to TP rank 0 over the intra-DP CPU group after
+                # D2H rather than via an on-TPU all_reduce: _run_dp_idle_pairing
+                # does not replay confidence pinning on idle EP-DP ranks (which
+                # deadlocked DP>1 + AV on step 2), and avoids 1 TPU collective/step.
                 self._adaptive_verification = AdaptiveVerificationManager(
                     self.speculative_config.num_speculative_tokens,
                     draft_block_size=self.drafter.block_size,
                     async_scheduling=bool(self.scheduler_config.async_scheduling),
                     calibrate_overhead=tp_size == 1,
+                    tp_cpu_group=get_tp_group().cpu_group if tp_size > 1 else None,
+                    tp_rank=tp_rank,
                 )
-                if tp_size > 1:
-                    self._tp_rank0_confidence_mask = torch.tensor(
-                        1.0 if get_tensor_model_parallel_rank() == 0 else 0.0,
-                        dtype=torch.float32,
-                        device=self.device,
-                    )
+                self._tp_rank0_confidence_mask = None
 
         if rope_in_graph_flag.in_graph_enabled(self.vllm_config):
             # After any draft loads, so the sweep also covers the draft model.
@@ -8005,6 +8034,39 @@ class TPUModelRunner(GPUModelRunner):
                         apply_topk_topp=apply_topk_topp,
                     )
                     synchronize_tensors(out)
+                if (
+                    not self.rejection_sampler.synthetic_mode
+                    and isinstance(self.drafter, DSparkProposer)
+                    and self.drafter.probabilistic_drafting
+                ):
+                    warm_draft_probs = torch.zeros(
+                        (num_tokens, self.vocab_size),
+                        dtype=self.drafter._draft_probs_dtype,
+                        device=self.device,
+                    )
+                    for topk_candidates, apply_topk_topp in random_sampler_variants(
+                        self._topk_candidate_blocks()
+                    ):
+                        out = self.rejection_sampler(
+                            draft_token_ids=draft_token_ids,
+                            num_draft_tokens=draft_lengths,
+                            target_logits=target_logits_ng,
+                            bonus_token_ids=bonus_token_ids,
+                            segment_ids=segment_ids,
+                            group_indices=group_indices,
+                            max_draft_tokens=k,
+                            temperatures=warm_temps,
+                            top_k=warm_top_k,
+                            top_p=warm_top_p,
+                            accept_u=warm_accept_u,
+                            recover_u=warm_recover_u,
+                            do_sampling=True,
+                            topk_candidates=topk_candidates,
+                            apply_topk_topp=apply_topk_topp,
+                            draft_probs=warm_draft_probs,
+                        )
+                        synchronize_tensors(out)
+                    del warm_draft_probs
                 logger.info(
                     "  -- padded_logits_length: %d, num_seqs: %d",
                     num_tokens,
@@ -9790,6 +9852,24 @@ class TPUModelRunner(GPUModelRunner):
             self.input_batch.no_top_k, self.input_batch.no_top_p
         )
 
+    def _sampler_apply_topk_topp_flags(self) -> tuple[bool, bool]:
+        """Per-filter ``(apply_topk, apply_topp)`` flags for the current batch.
+
+        When ``TPU_TOPK_TOPP_SPLIT_MASK=1``, skips the dead 32-step (or radix)
+        ``topk_mask`` pass whenever ``input_batch.no_top_k`` is True (and
+        similarly ``topp_mask`` when ``no_top_p`` is True), cutting pure top-p
+        workloads like ``top_p=0.99, top_k=0`` in half bit-exactly. Default off
+        to keep upstream's exact two-graph variant set unless enabled.
+        """
+        if os.environ.get("TPU_TOPK_TOPP_SPLIT_MASK", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        ):
+            return (not self.input_batch.no_top_k, not self.input_batch.no_top_p)
+        both = self._sampler_applies_topk_topp()
+        return (both, both)
+
     def _sampler_topk_candidates(
         self,
         cur_start_idx: int,
@@ -10082,6 +10162,8 @@ class TPUModelRunner(GPUModelRunner):
         all_greedy: bool = False,
         topk_candidates: int = 0,
         apply_topk_topp: bool = True,
+        apply_topk: bool = True,
+        apply_topp: bool = True,
     ) -> torch.Tensor:
         """
         Sample with xla-friendly function. This function is to be traced
@@ -10091,9 +10173,14 @@ class TPUModelRunner(GPUModelRunner):
             return torch.argmax(logits, dim=-1, keepdim=True)
         is_greedy = temperatures <= SAMPLING_EPS
         scaled_logits = self._apply_temperature(logits, temperatures)
-        if apply_topk_topp:
+        if apply_topk_topp and (apply_topk or apply_topp):
             masked_logits = apply_top_k_top_p(
-                scaled_logits, top_k, top_p, topk_candidates
+                scaled_logits,
+                top_k,
+                top_p,
+                topk_candidates,
+                apply_topk=apply_topk,
+                apply_topp=apply_topp,
             )
         else:
             # No request sets top-k/top-p: skip the two 32-step vocabulary

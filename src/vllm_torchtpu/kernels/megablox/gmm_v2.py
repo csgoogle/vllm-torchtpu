@@ -15,6 +15,7 @@
 import dataclasses
 import functools
 import math
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import Any, cast
@@ -97,15 +98,22 @@ def deinterleave_lane(val: jax.Array) -> tuple[jax.Array, jax.Array]:
     return lhs, rhs
 
 
+def _is_gated_act(fuse_act: str | None) -> bool:
+    """True for gated activations (2*N rhs split into gate+up), False for None or unary activations."""
+    return fuse_act is not None and fuse_act != "relu2_no_mul"
+
+
 def apply_act_fn(acc: jax.Array, fuse_act: str | None):
     """Applies a fused activation function to the accumulator.
 
     This function is used when an activation function is fused with the matrix
-    multiplication. The input accumulator `acc` is expected to contain
-    concatenated results for both the 'gate' and 'up' projections.
+    multiplication. For gated activations, the input accumulator `acc` contains
+    concatenated results for both the 'gate' and 'up' projections (last dim
+    2 * tile_n). For unary activations such as ``"relu2_no_mul"``, the last
+    dim is ``tile_n``.
 
     Args:
-        acc: The accumulator array, with the last dimension being 2 * tile_n.
+        acc: The accumulator array.
         fuse_act: The name of the activation function to apply.
 
     Returns:
@@ -117,6 +125,10 @@ def apply_act_fn(acc: jax.Array, fuse_act: str | None):
 
     if fuse_act is None:
         return acc
+    if fuse_act == "relu2_no_mul":
+        # Match Ergo's exact BF16 up_proj rounding -> FP32 ReLU^2 boundary.
+        up = acc.astype(jnp.bfloat16).astype(jnp.float32)
+        return jnp.square(jax.nn.relu(up)).astype(acc.dtype)
 
     acc_gate, acc_up = deinterleave_lane(acc)
     match fuse_act:
@@ -149,6 +161,71 @@ def _get_lhs_sublane_size(dtype: jnp.dtype, size_m: int) -> int:
     size_lhs_sublane = pltpu.get_tpu_info().get_sublane_tiling(dtype)
     size_lhs_sublane = min(size_lhs_sublane, size_m)
     return size_lhs_sublane
+
+
+# Opt-in lossless-HBM dynamic block-wise E4M3 W4A8 path for block-32 MXFP4/MXFP8
+# on compute-bound tiles (bucket_m >= MIN_M). Keeps exact block-32 weights in HBM
+# and dynamically scales each [DYN_K, 128] tile into E4M3 for 2x FP8 MXU FLOPs.
+_ERGO_GMM_FP4_DYN_FP8 = os.environ.get(
+    "ERGO_GMM_FP4_DYN_FP8", "0"
+).strip().lower() not in ("0", "false", "no", "off")
+_ERGO_GMM_FP4_DYN_FP8_MIN_M = int(os.environ.get("ERGO_GMM_FP4_DYN_FP8_MIN_M", "64"))
+_ERGO_GMM_FP4_DYN_FP8_BLOCK = int(os.environ.get("ERGO_GMM_FP4_DYN_FP8_BLOCK", "128"))
+# Streamed sub-tile UE8M0 weight dequant inside the (N, K) loop eliminates the
+# full [tile_k, tile_n] VMEM dequant buffer (16-32 MB -> 0.5-2 MB), unlocking
+# larger tile_n (2048/4096) and overlapping VPU dequant with MXU matmul + DMA.
+_ERGO_GMM_STREAM_DEQUANT = os.environ.get(
+    "ERGO_GMM_STREAM_DEQUANT", "1"
+).strip().lower() not in ("0", "false", "no", "off")
+
+
+def _stream_dequant_config(
+    size_m: int,
+    size_group: int,
+    size_k: int,
+    tile_k: int,
+    tile_n: int,
+    rhs_qbs: int | None,
+    mxu_size: int,
+    *,
+    lhs_should_quantize: bool,
+    rhs_dequant_before_matmul: bool,
+    has_compact_scale: bool,
+    fuse_act_factor: int = 1,
+) -> tuple[int, int, int] | None:
+    """Return ``(deq_k, deq_n, max_tile_n)`` for streamed UE8M0 sub-tile dequant, or None."""
+    if (
+        not _ERGO_GMM_STREAM_DEQUANT
+        or _ERGO_GMM_FP4_DYN_FP8
+        or lhs_should_quantize
+        or not rhs_dequant_before_matmul
+        or not has_compact_scale
+        or fuse_act_factor != 1
+        or rhs_qbs is None
+        or size_group <= 1
+    ):
+        return None
+    min_dk = rhs_qbs * 32  # uint8 compact scale sublane tiling (32 on v6e/v7x)
+    if tile_k < min_dk or tile_k % min_dk != 0 or size_k % tile_k != 0:
+        return None
+    avg_g = size_m / size_group
+    if avg_g <= 32:
+        # Keep each triple-buffered weight tile <= ~8 MB (tn=2048 for K=8192,
+        # tn=4096 for K=4096) so calculate_tiling retains all 4 partial-M
+        # buckets (avoiding hot-expert weight reloads under skewed MoE routing).
+        pref_k, pref_n, max_tn = 2048, 512, (2048 if tile_k >= 8192 else 4096)
+    elif avg_g >= 128:
+        pref_k, pref_n, max_tn = 1024, 256, 2048
+    else:
+        # Mid-regime (avg_g ~ 64): single full-K matmul avoids extra fp32 acc adds.
+        return None
+    deq_k = min(tile_k, max(min_dk, pref_k))
+    if tile_k % deq_k != 0:
+        deq_k = min_dk
+    deq_n = min(tile_n, max(mxu_size, pref_n))
+    if tile_n % deq_n != 0:
+        deq_n = mxu_size
+    return deq_k, deq_n, max_tn
 
 
 def compact_scale_tile_fits(tile_k: int, quant_block_size: int, size_k: int) -> bool:
@@ -221,6 +298,19 @@ class WeightsRef(RhsRef):
                     scale, (scale.shape[0], replicate_size, scale.shape[-1])
                 )
             return scale
+        if self.scale.dtype == jnp.uint8:
+            # Compact UE8M0 block scales (MXFP8/MXFP4): decode exponent bytes in
+            # VMEM using packed uint16 (BF16 shares FP32's top 16 bits, so this
+            # is bit-identical to uint32->fp32->bf16 across all 256 byte values,
+            # including subnormal 0 -> 0x0040 = 2^-127, at 2x VPU throughput).
+            # Keep shape [num_blocks, 1, tile_n] (~1 MB) for inline broadcast.
+            u16 = self.scale[...].astype(jnp.uint16)
+            bits = jnp.where(
+                u16 == 0,
+                jnp.uint16(1 << 6),
+                lax.shift_left(u16, jnp.uint16(7)),
+            )
+            return lax.bitcast_convert_type(bits, jnp.bfloat16)[:, None, :]
         if replicate_size is not None:
             # Perform zero-stride load for efficient broadcasting across sublanes.
             return self.scale[:, pl.ds(0, replicate_size, 0), :]
@@ -287,6 +377,13 @@ class Dimensions:
     size_group: int
     size_lhs_group: int
     size_lhs_sublane: int
+    expected_m: int | None = None
+
+    @property
+    def eff_m(self) -> int:
+        if self.expected_m is None:
+            return self.size_m
+        return max(1, min(self.expected_m, self.size_m))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -298,6 +395,7 @@ class InputConfigs:
     has_scale: bool = False
     has_global_scale: bool = False
     has_compact_scale: bool = False
+    compact_scale_is_e8m0: bool = False
 
     @property
     def should_unpack(self) -> bool:
@@ -342,10 +440,9 @@ class GmmConfigs:
 
     @property
     def out_size_n(self) -> int:
-        if self.fuse_act is None:
-            return self.dims.size_n
-        else:
+        if _is_gated_act(self.fuse_act):
             return self.dims.size_n // 2
+        return self.dims.size_n
 
 
 TileFn = Callable[[Dimensions, InputConfigs, InputConfigs, int, str | None], TileSizes]
@@ -432,6 +529,7 @@ def generate_block_specs(
         rhs_scale_block_spec = pl.BlockSpec(
             scale_shape,
             index_map.rhs_scale_index_map,
+            pipeline_mode=pl.Buffered(buffer_count=3),
         )
     if cfgs.rhs_cfgs.has_global_scale:
         rhs_global_scale_spec = pl.BlockSpec(
@@ -505,14 +603,40 @@ def inner_kernel(
 
         # Step 1: Input pre-processing.
         tiled_lhs = tiled_lhs_ref.reshape(-1, cfgs.tiles.tile_k)[:bucket_m]
-        tiled_rhs = tiled_rhs_ref.get_weight()
+        valid_k = cfgs.dims.size_k % cfgs.tiles.tile_k
+        rhs_qbs = cfgs.rhs_cfgs.quant_block_size
+        stream_cfg = (
+            _stream_dequant_config(
+                cfgs.dims.eff_m,
+                cfgs.dims.size_group,
+                cfgs.dims.size_k,
+                cfgs.tiles.tile_k,
+                cfgs.tiles.tile_n,
+                rhs_qbs,
+                mxu_size,
+                lhs_should_quantize=cfgs.lhs_cfgs.should_quantize,
+                rhs_dequant_before_matmul=cfgs.rhs_cfgs.should_dequantize_before_matmul,
+                has_compact_scale=(
+                    cfgs.rhs_cfgs.has_compact_scale
+                    and isinstance(tiled_rhs_ref, WeightsRef)
+                    and tiled_rhs_ref.scale is not None
+                    and tiled_rhs_ref.scale.dtype == jnp.uint8
+                ),
+            )
+            if not (is_last_k_step and valid_k != 0)
+            else None
+        )
+        if stream_cfg is None:
+            tiled_rhs = tiled_rhs_ref.get_weight()
+            rhs_tile_n = tiled_rhs.shape[1]
+        else:
+            tiled_rhs = None
+            rhs_tile_n = cfgs.tiles.tile_n
 
         # This should only be taken in the case where we don't requantize
         # the scales and thus we need to dequantize inside VMEM to avoid small
         # contracting dimmensions
-        rhs_tile_n = tiled_rhs.shape[1]
-        rhs_qbs = cfgs.rhs_cfgs.quant_block_size
-        if cfgs.rhs_cfgs.should_dequantize_before_matmul:
+        if cfgs.rhs_cfgs.should_dequantize_before_matmul and stream_cfg is None:
             tiled_rhs_scale = tiled_rhs_ref.get_scale(replicate_size=rhs_qbs).astype(
                 cfgs.lhs_cfgs.dtype
             )
@@ -524,14 +648,89 @@ def inner_kernel(
             tiled_rhs = tiled_rhs_dequant.reshape(cfgs.tiles.tile_k, rhs_tile_n)
             rhs_qbs = cfgs.tiles.tile_k
 
-        valid_k = cfgs.dims.size_k % cfgs.tiles.tile_k
-        if is_last_k_step and valid_k != 0:
+        if stream_cfg is None and is_last_k_step and valid_k != 0:
             mask_rhs = lax.broadcasted_iota(jnp.int32, tiled_rhs.shape, 0) < valid_k
             tiled_rhs = jnp.where(mask_rhs, tiled_rhs, 0)
 
         # Step 2: Matmul.
         acc_list = []
-        if not cfgs.lhs_cfgs.should_quantize:
+        use_dyn_fp8 = (
+            _ERGO_GMM_FP4_DYN_FP8
+            and not cfgs.lhs_cfgs.should_quantize
+            and cfgs.rhs_cfgs.should_dequantize_before_matmul
+            and bucket_m >= _ERGO_GMM_FP4_DYN_FP8_MIN_M
+            and tpu_info.fp8_ops_per_second > 0
+            and cfgs.tiles.tile_k % _ERGO_GMM_FP4_DYN_FP8_BLOCK == 0
+        )
+        if use_dyn_fp8:
+            # Lossless-HBM block-32 -> dynamic block-K E4M3 x E4M3 (2x FP8 MXU).
+            fp8_dt = jnp.float8_e4m3fn
+            fp8_max = float(jnp.finfo(fp8_dt).max)
+            inv_fp8_max = 1.0 / fp8_max
+            dyn_k = _ERGO_GMM_FP4_DYN_FP8_BLOCK
+            lhs_q_list = []
+            lhs_s_list = []
+            for start_k in range(0, cfgs.tiles.tile_k, dyn_k):
+                blk_l = tiled_lhs[:, start_k : start_k + dyn_k]
+                l_amax = jnp.max(jnp.abs(blk_l), axis=1, keepdims=True)
+                l_s = (l_amax * inv_fp8_max).astype(jnp.float32)
+                l_inv = jnp.where(l_amax == 0, 0.0, fp8_max / l_amax.astype(jnp.float32))
+                lhs_q_list.append((blk_l.astype(jnp.float32) * l_inv).astype(fp8_dt))
+                lhs_s_list.append(l_s)
+            for start_n in range(0, rhs_tile_n, mxu_size):
+                end_n = min(rhs_tile_n, start_n + mxu_size)
+                col_size = end_n - start_n
+                acc_n = jnp.zeros((bucket_m, col_size), dtype=acc_ref.dtype)
+                for ki, start_k in enumerate(range(0, cfgs.tiles.tile_k, dyn_k)):
+                    blk_r = tiled_rhs[start_k : start_k + dyn_k, start_n:end_n]
+                    r_amax = jnp.max(jnp.abs(blk_r), axis=0, keepdims=True)
+                    r_s = (r_amax * inv_fp8_max).astype(jnp.float32)
+                    r_inv = jnp.where(
+                        r_amax == 0, 0.0, fp8_max / r_amax.astype(jnp.float32)
+                    )
+                    blk_r_q = (blk_r.astype(jnp.float32) * r_inv).astype(fp8_dt)
+                    blk_acc = jnp.matmul(
+                        lhs_q_list[ki], blk_r_q, preferred_element_type=jnp.float32
+                    )
+                    blk_acc = blk_acc * (lhs_s_list[ki] * r_s)
+                    acc_n += blk_acc.astype(acc_ref.dtype)
+                acc_list.append(acc_n)
+        elif stream_cfg is not None:
+            deq_k, deq_n, _ = stream_cfg
+            k_blks = deq_k // cast(int, rhs_qbs)
+            w_ref = cast(WeightsRef, tiled_rhs_ref).weight
+            s_ref = cast(WeightsRef, tiled_rhs_ref).scale
+            lhs_dt = cfgs.lhs_cfgs.dtype
+            for start_n in range(0, rhs_tile_n, deq_n):
+                end_n = min(rhs_tile_n, start_n + deq_n)
+                col_size = end_n - start_n
+                acc_n = jnp.zeros((bucket_m, col_size), dtype=acc_ref.dtype)
+                for start_k in range(0, cfgs.tiles.tile_k, deq_k):
+                    end_k = start_k + deq_k
+                    kb0 = start_k // cast(int, rhs_qbs)
+                    kb1 = end_k // cast(int, rhs_qbs)
+                    u16 = s_ref[kb0:kb1, start_n:end_n].astype(jnp.uint16)
+                    bits = jnp.where(
+                        u16 == 0,
+                        jnp.uint16(1 << 6),
+                        lax.shift_left(u16, jnp.uint16(7)),
+                    )
+                    s_blk = lax.bitcast_convert_type(bits, jnp.bfloat16).astype(lhs_dt)[
+                        :, None, :
+                    ]
+                    w_blk = (
+                        w_ref[start_k:end_k, start_n:end_n]
+                        .astype(lhs_dt)
+                        .reshape(k_blks, cast(int, rhs_qbs), col_size)
+                        * s_blk
+                    ).reshape(deq_k, col_size)
+                    acc_n += jnp.matmul(
+                        tiled_lhs[:, start_k:end_k],
+                        w_blk,
+                        preferred_element_type=jnp.float32,
+                    ).astype(acc_ref.dtype)
+                acc_list.append(acc_n)
+        elif not cfgs.lhs_cfgs.should_quantize:
             # Unquantized matmul path.
             for start_n in range(0, rhs_tile_n, mxu_size):
                 end_n = min(rhs_tile_n, start_n + mxu_size)
@@ -715,7 +914,7 @@ def inner_kernel(
     branches = []
     for bucket_idx in range(cfgs.tiles.tile_m // cfgs.tiles.bucket_base):
         branches.append(functools.partial(run_matmul_step, bucket_idx=bucket_idx))
-    bucket_idx = m_end_local // cfgs.tiles.bucket_base
+    bucket_idx = jnp.maximum(m_end_local - 1, 0) // cfgs.tiles.bucket_base
     lax.switch(bucket_idx, branches)
 
 
@@ -938,8 +1137,9 @@ def kernel_main(
         rhs_ref = dataclasses.replace(rhs_ref, weight=rhs_weight)
     if cfgs.rhs_cfgs.has_compact_scale:
         assert rhs_ref.scale is not None
-        rhs_scale = rhs_ref.scale.bitcast(jnp.float8_e4m3fn)
-        rhs_ref = dataclasses.replace(rhs_ref, scale=rhs_scale)
+        if not cfgs.rhs_cfgs.compact_scale_is_e8m0:
+            rhs_scale = rhs_ref.scale.bitcast(jnp.float8_e4m3fn)
+            rhs_ref = dataclasses.replace(rhs_ref, scale=rhs_scale)
 
     # Fill metadata buffer and return number of group & m interations.
     num_gm = fill_metadata(
@@ -961,7 +1161,7 @@ def kernel_main(
 
     (lhs_spec, rhs_spec), out_spec = generate_block_specs(metadata_ref, cfgs)
 
-    if cfgs.fuse_act is not None:
+    if _is_gated_act(cfgs.fuse_act):
         rhs_up_ref = jax.tree.map(lambda x: x.at[..., cfgs.out_size_n :], rhs_ref)
         rhs_ref = FusedWeightsRef(gate=rhs_ref, up=rhs_up_ref)
 
@@ -1013,6 +1213,22 @@ def calculate_tiling(
     tile_m = bf16_bf16_tile_m // rhs_mod
     if lhs_cfgs.should_quantize:
         tile_m *= 2
+    # For sub-MXU weight-dequant decode (small average tokens per expert m/E),
+    # padding every expert to 64 rows wastes MXU/LHS bandwidth and starves
+    # tile_n. Using bucket_base=16 (m/E<=16) or 32 (m/E<=32) lifts HBM BW by
+    # 1.29-1.34x while keeping partial-M buckets for skewed hot experts.
+    min_small_tm = max(16, dims.size_lhs_sublane)
+    if (
+        rhs_cfgs.should_dequantize_before_matmul
+        and not lhs_cfgs.should_quantize
+        and dims.size_group > 1
+        and dims.size_m >= min_small_tm
+    ):
+        avg_g = dims.eff_m / dims.size_group
+        if avg_g <= 16:
+            tile_m = min(tile_m, min_small_tm)
+        elif avg_g <= 32:
+            tile_m = min(tile_m, max(32, min_small_tm))
     tile_m = min(tile_m, dims.size_m)
 
     # To avoid stalling MXU, we add some buffer room where tile_n cannot go
@@ -1022,8 +1238,8 @@ def calculate_tiling(
 
     size_n_per_rhs = dims.size_n
     fuse_act_factor = 1
-    if fuse_act is not None:
-        # When computing activation function, rhs is concatenated along dim n.
+    if _is_gated_act(fuse_act):
+        # When computing a gated activation function, rhs is concatenated along dim n.
         fuse_act_factor = 2
         size_n_per_rhs //= fuse_act_factor
         tile_n_limit //= fuse_act_factor
@@ -1064,8 +1280,40 @@ def calculate_tiling(
         # FP32 per-channel inputs of shape [1, tn]: the bias and the global scale.
         num_per_channel = int(rhs_cfgs.has_bias) + int(rhs_cfgs.has_global_scale)
         rhs_per_channel_vmem = num_per_channel * tn * 4
+        # Sub-MXU block quantization (e.g. MXFP4/MXFP8 block-32) materializes an
+        # unpacked [tk, tn] tile in lhs dtype inside _matmul before the N loop.
+        # Counting it avoids full-matrix [K, N] tiles that spill VMEM and trap
+        # tile_m at 64.
+        rhs_dequant_vmem = 0
+        if rhs_cfgs.should_dequantize_before_matmul:
+            scfg = _stream_dequant_config(
+                dims.eff_m,
+                dims.size_group,
+                dims.size_k,
+                tk,
+                tn,
+                rhs_cfgs.quant_block_size,
+                pltpu.get_tpu_info().mxu_column_size,
+                lhs_should_quantize=lhs_cfgs.should_quantize,
+                rhs_dequant_before_matmul=rhs_cfgs.should_dequantize_before_matmul,
+                has_compact_scale=(
+                    rhs_cfgs.has_compact_scale and rhs_cfgs.compact_scale_is_e8m0
+                ),
+                fuse_act_factor=fuse_act_factor,
+            )
+            if scfg is not None:
+                dk_est, dn_est, _ = scfg
+                rhs_dequant_vmem = 2 * dk_est * dn_est * lhs_tile_bytes
+            else:
+                rhs_dequant_vmem = tk * tn * lhs_tile_bytes
+                if _ERGO_GMM_FP4_DYN_FP8 and not lhs_cfgs.should_quantize:
+                    lhs_vmem += tm * tk
+                    rhs_dequant_vmem += tk * tn
         rhs_vmem = fuse_act_factor * (
-            3 * rhs_weight_vmem + 2 * rhs_scale_vmem + 2 * rhs_per_channel_vmem
+            3 * rhs_weight_vmem
+            + 3 * rhs_scale_vmem
+            + 2 * rhs_per_channel_vmem
+            + rhs_dequant_vmem
         )
 
         # 3. Accumulator
@@ -1089,6 +1337,46 @@ def calculate_tiling(
     ):
         num_n_tiles += 1
         tile_n = align_to(size_n_per_rhs, num_n_tiles * num_lanes) // num_n_tiles
+
+    # When dequantizing sub-MXU weights in VMEM, nudge num_n_tiles up to the
+    # next exact num_lanes-aligned divisor so we avoid padded tail columns and
+    # leave VMEM headroom for larger partial-M buckets (e.g. 256/512 vs 64).
+    if (
+        rhs_cfgs.should_dequantize_before_matmul
+        and tile_n > tile_n_limit
+        and size_n_per_rhs % tile_n != 0
+    ):
+        for cand_tiles in range(num_n_tiles + 1, num_n_tiles * 2 + 1):
+            if size_n_per_rhs % cand_tiles == 0:
+                cand_n = size_n_per_rhs // cand_tiles
+                if cand_n >= tile_n_limit and cand_n % num_lanes == 0:
+                    num_n_tiles = cand_tiles
+                    tile_n = cand_n
+                    break
+
+    scfg_tn = _stream_dequant_config(
+        dims.eff_m,
+        dims.size_group,
+        dims.size_k,
+        tile_k,
+        tile_n,
+        rhs_cfgs.quant_block_size,
+        pltpu.get_tpu_info().mxu_column_size,
+        lhs_should_quantize=lhs_cfgs.should_quantize,
+        rhs_dequant_before_matmul=rhs_cfgs.should_dequantize_before_matmul,
+        has_compact_scale=(
+            rhs_cfgs.has_compact_scale and rhs_cfgs.compact_scale_is_e8m0
+        ),
+        fuse_act_factor=fuse_act_factor,
+    )
+    if (
+        scfg_tn is not None
+        and tile_n > scfg_tn[2]
+        and size_n_per_rhs % scfg_tn[2] == 0
+        and scfg_tn[2] >= tile_n_limit
+    ):
+        num_n_tiles = size_n_per_rhs // scfg_tn[2]
+        tile_n = scfg_tn[2]
 
     # If decreasing tile_n is no longer possible, we decrease tile_k instead.
     if tile_n < tile_n_limit:
@@ -1135,6 +1423,28 @@ def calculate_tiling(
     # Partial-M buckets are only correct with a single K step (see
     # run_matmul_step), so a split K keeps one bucket.
     max_num_buckets = 4 if pl.cdiv(dims.size_k, tile_k) == 1 else 1
+    if (
+        rhs_cfgs.should_dequantize_before_matmul
+        and max_num_buckets > 1
+        and tile_m == 64
+        and dims.eff_m >= max(512, dims.size_group * 512)
+        and _gmm_vmem_estimate(128, tile_n, tile_k) <= vmem_limit_bytes
+    ):
+        tile_m = 128
+    # For native W8A8 large-m prefill (m/E >= 512), halving tile_n (e.g.
+    # 2048->1024) unlocks tile_m=512 (4x weight reuse -> +12.6% TF/core).
+    if (
+        lhs_cfgs.should_quantize
+        and rhs_cfgs.should_dequantize_after_matmul
+        and max_num_buckets > 1
+        and tile_m == 128
+        and dims.eff_m >= max(512, dims.size_group * 512)
+        and tile_n >= tile_n_limit * 2
+        and tile_n % (num_lanes * 2) == 0
+        and _gmm_vmem_estimate(256, tile_n, tile_k) > vmem_limit_bytes
+        and _gmm_vmem_estimate(512, tile_n // 2, tile_k) <= vmem_limit_bytes
+    ):
+        tile_n //= 2
     bucket_base = tile_m
     for _ in range(1, max_num_buckets):
         new_tile_m = tile_m + bucket_base
@@ -1158,6 +1468,7 @@ def validate_inputs(
     group_offset: jax.Array,
     fuse_act: str | None = None,
     packing_factor: int = 1,
+    expected_m: int | None = None,
 ) -> Dimensions:
     """Validates the inputs for the GMM kernel."""
 
@@ -1182,7 +1493,7 @@ def validate_inputs(
     assert group_offset.shape == (1,)
 
     size_lhs_sublane = _get_lhs_sublane_size(lhs.dtype, size_m)
-    if fuse_act is not None:
+    if _is_gated_act(fuse_act):
         num_lanes = pltpu.get_tpu_info().num_lanes
         if size_n % (2 * num_lanes) != 0:
             raise ValueError(
@@ -1197,6 +1508,7 @@ def validate_inputs(
         size_group=size_group,
         size_lhs_group=size_lhs_group,
         size_lhs_sublane=size_lhs_sublane,
+        expected_m=expected_m,
     )
 
 
@@ -1264,6 +1576,7 @@ def make_gmm_configs(
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
     rhs_global_scale: jax.Array | None = None,
+    expected_m: int | None = None,
 ):
     """Fills the GMM config for the GMM kernel."""
 
@@ -1278,6 +1591,7 @@ def make_gmm_configs(
         group_offset,
         fuse_act,
         packing_factor,
+        expected_m=expected_m,
     )
 
     if rhs_scale is not None:
@@ -1289,6 +1603,11 @@ def make_gmm_configs(
         has_scale = False
         block_size = dims.size_k
 
+    has_compact_scale = (
+        rhs_scale is not None
+        and rhs_scale.ndim == 3
+        and rhs_scale.dtype == jnp.uint8
+    )
     rhs_cfgs = InputConfigs(
         quant_dtype=rhs_quant_dtype,
         quant_block_size=block_size,
@@ -1296,10 +1615,12 @@ def make_gmm_configs(
         has_bias=rhs_bias is not None,
         has_scale=has_scale,
         has_global_scale=rhs_global_scale is not None,
-        has_compact_scale=(
-            rhs_scale is not None
-            and rhs_scale.ndim == 3
-            and rhs_scale.dtype == jnp.uint8
+        has_compact_scale=has_compact_scale,
+        compact_scale_is_e8m0=(
+            has_compact_scale
+            and rhs_global_scale is None
+            and block_size == 32
+            and rhs_quant_dtype in (jnp.float8_e4m3fn, jnp.float4_e2m1fn)
         ),
     )
 
@@ -1382,6 +1703,7 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
         "zero_initialize",
         "fuse_act",
         "rhs_quant_dtype",
+        "expected_m",
     ]
 )
 def gmm_v2(
@@ -1402,6 +1724,7 @@ def gmm_v2(
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
     rhs_global_scale: jax.Array | None = None,
+    expected_m: int | None = None,
 ) -> jax.Array:
     """GMM kernel implemented with emit_pipeline.
 
@@ -1474,6 +1797,7 @@ def gmm_v2(
         fuse_act=fuse_act,
         rhs_quant_dtype=rhs_quant_dtype,
         rhs_global_scale=rhs_global_scale,
+        expected_m=expected_m,
     )
     dims = cfgs.dims
     tiles = cfgs.tiles
@@ -1525,7 +1849,7 @@ def gmm_v2(
 
     # Initialize scratch shapes.
     max_num_gm = dims.size_group + pl.cdiv(dims.size_m, tiles.tile_m) - 1
-    acc_cols = 2 * tiles.tile_n if cfgs.fuse_act is not None else tiles.tile_n
+    acc_cols = 2 * tiles.tile_n if _is_gated_act(cfgs.fuse_act) else tiles.tile_n
     scratch_shapes = [
         # partial_out_ref
         pltpu.VMEM((dims.size_lhs_sublane, tiles.tile_n), cfgs.out_dtype),

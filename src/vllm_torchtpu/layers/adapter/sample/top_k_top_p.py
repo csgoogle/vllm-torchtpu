@@ -18,11 +18,51 @@ distributions.
 """
 
 from collections.abc import Callable, Sequence
+import os
 
 import torch
 
 MASKED_LOGIT_VALUE = -1e12
 SAMPLING_EPS = 1e-5
+_VALID_RADIX_BITS = frozenset({1, 2, 3, 4})
+_ONE_F32_BITS = 0x3F800000
+_MAX_F32_BITS = 0x7F7FFFFF
+
+
+def _radix_bits() -> int:
+    """Radix width (bits resolved per reduction pass) for top-k/top-p search.
+
+    Controlled by ``TPU_TOPK_TOPP_RADIX_BITS`` (1, 2, 3, or 4; default 1 keeps
+    the original 32-step binary search). ``3`` resolves 3 bits/pass (7 masked
+    reductions fused over one HBM load -> 10 passes for top-p, 11 for top-k);
+    ``4`` resolves 4 bits/pass (8 passes each). All modes are IEEE-754 float32
+    bit-exact with ``1``.
+    """
+    raw = os.environ.get("TPU_TOPK_TOPP_RADIX_BITS", "1").strip()
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"TPU_TOPK_TOPP_RADIX_BITS={raw!r}: expected one of "
+            f"{sorted(_VALID_RADIX_BITS)}."
+        ) from exc
+    if val not in _VALID_RADIX_BITS:
+        raise ValueError(
+            f"TPU_TOPK_TOPP_RADIX_BITS={val}: expected one of "
+            f"{sorted(_VALID_RADIX_BITS)}."
+        )
+    return val
+
+
+def _radix_schedule(num_bits: int, radix: int) -> list[tuple[int, int]]:
+    """Descending ``(shift, width)`` pairs partitioning ``[num_bits-1 .. 0]``."""
+    out: list[tuple[int, int]] = []
+    rem = num_bits
+    while rem > 0:
+        w = min(radix, rem)
+        rem -= w
+        out.append((rem, w))
+    return out
 # 128 matches the native TPU (8, 128) vector tile / 128-element lane width
 # and evenly divides standard padded vocabs (e.g. 248,320 = 1,940 * 128;
 # 152,064 = 1,188 * 128; 128,256 = 1,002 * 128), ensuring per-block amax
@@ -69,6 +109,84 @@ def _int32_bsearch(
         midpoint = current_bits | bit
         current_bits = current_bits | torch.where(predicate(midpoint), zero, bit_t)
     return current_bits
+
+
+def _int32_radix_bsearch(
+    batch_shape: Sequence[int],
+    predicate: Callable[[torch.Tensor], torch.Tensor],
+    device: torch.device,
+    radix: int,
+) -> torch.Tensor:
+    """Bit-exact multi-bit radix equivalent of ``_int32_bsearch``.
+
+    Evaluates ``(2^w - 1)`` candidate midpoints per iteration in parallel so
+    XLA can multi-output-fuse all comparisons against a single HBM read of the
+    logits tensor. Uses bitwise OR on cleared low bits to stay overflow-free in
+    signed ``int32``.
+    """
+    if radix == 1:
+        return _int32_bsearch(batch_shape, predicate, device)
+    current_bits = torch.zeros(batch_shape, dtype=torch.int32, device=device)
+    zero = torch.zeros_like(current_bits)
+    sign_bit = torch.full_like(current_bits, -(1 << 31))
+    current_bits = current_bits | torch.where(predicate(current_bits), sign_bit, zero)
+
+    for shift, width in _radix_schedule(31, radix):
+        num_cands = (1 << width) - 1
+        # Evaluate all candidates from the same `current_bits` so XLA sees
+        # independent reductions sharing the identical [batch, vocab] input.
+        ok_flags = [
+            (~predicate(current_bits | (m << shift))).to(torch.int32)
+            for m in range(1, num_cands + 1)
+        ]
+        best_digit = ok_flags[0]
+        for flag in ok_flags[1:]:
+            best_digit = best_digit + flag
+        current_bits = current_bits | (best_digit << shift)
+    return current_bits
+
+
+def _prob_radix_bsearch(
+    probs: torch.Tensor,
+    p: torch.Tensor,
+    zero_val: torch.Tensor,
+    radix: int,
+) -> torch.Tensor:
+    """Bit-exact float32 radix search for ``topp_mask`` over ``[0.0, 1.0]``.
+
+    ``probs`` is a softmax output in ``[0, 1]``, whose IEEE-754 ``int32`` bit
+    patterns lie monotonically in ``[0, 0x3F800000]`` (30 bits, never negative
+    and never NaN/Inf). Resolves ``radix`` bits per pass so XLA reads ``probs``
+    ``ceil(30 / radix)`` times instead of 32 (e.g. 10 for ``radix=3``, 8 for
+    ``radix=4``).
+    """
+    batch_shape = probs.shape[:-1]
+    device = probs.device
+    current_bits = torch.zeros(batch_shape, dtype=torch.int32, device=device)
+    for shift, width in _radix_schedule(30, radix):
+        max_m = min((1 << width) - 1, _ONE_F32_BITS >> shift)
+        if max_m <= 0:
+            continue
+        ok_flags = []
+        for m in range(1, max_m + 1):
+            cand_bits = current_bits | (m << shift)
+            in_range = cand_bits <= _ONE_F32_BITS
+            safe_bits = cand_bits.clamp(max=_ONE_F32_BITS)
+            threshold = safe_bits.view(torch.float32).unsqueeze(-1)
+            mass = torch.sum(
+                torch.where(probs >= threshold, probs, zero_val),
+                dim=-1,
+            )
+            ok_flags.append((in_range & (mass >= p)).to(torch.int32))
+        best_digit = ok_flags[0]
+        for flag in ok_flags[1:]:
+            best_digit = best_digit + flag
+        current_bits = current_bits | (best_digit << shift)
+    # Match _float32_bsearch on degenerate p <= 0 (where mass >= p for all
+    # finite float32, returning FLT_MAX so probs >= FLT_MAX masks everything).
+    max_f32 = torch.full_like(current_bits, _MAX_F32_BITS)
+    result_bits = torch.where(p <= 0.0, max_f32, current_bits)
+    return result_bits.view(torch.float32)
 
 
 def _monotonic_int32_to_float32_bit_pattern(x: torch.Tensor) -> torch.Tensor:
@@ -159,7 +277,8 @@ def _float32_bsearch(
 
     # We search over bit patterns, which requires bit shifting and ordering of
     # bit patterns. This is natively supported on int32 but not on float32.
-    result = _int32_bsearch(batch_shape, int32_predicate, device)
+    radix = _radix_bits()
+    result = _int32_radix_bsearch(batch_shape, int32_predicate, device, radix)
     return _monotonic_int32_to_float32(result)
 
 
@@ -233,15 +352,19 @@ def topp_mask(
     zero_val = torch.zeros_like(probs)
     replace_tensor = torch.full_like(logits, replace_val)
 
-    def predicate(threshold: torch.Tensor) -> torch.Tensor:
-        threshold = threshold.unsqueeze(-1)
-        probability_mass = torch.sum(
-            torch.where(probs >= threshold, probs, zero_val),
-            dim=-1,
-        )
-        return probability_mass < p
+    radix = _radix_bits()
+    if radix > 1:
+        threshold = _prob_radix_bsearch(probs, p, zero_val, radix)
+    else:
+        def predicate(threshold: torch.Tensor) -> torch.Tensor:
+            threshold = threshold.unsqueeze(-1)
+            probability_mass = torch.sum(
+                torch.where(probs >= threshold, probs, zero_val),
+                dim=-1,
+            )
+            return probability_mass < p
 
-    threshold = _float32_bsearch(logits.shape[:-1], predicate, logits.device)
+        threshold = _float32_bsearch(logits.shape[:-1], predicate, logits.device)
     threshold = threshold.unsqueeze(-1)
     return torch.where(probs >= threshold, logits, replace_tensor)
 
@@ -251,16 +374,21 @@ def apply_top_k_top_p(
     top_k: torch.Tensor,
     top_p: torch.Tensor,
     topk_candidates: int = 0,
+    apply_topk: bool = True,
+    apply_topp: bool = True,
 ) -> torch.Tensor:
     if topk_candidates > 0:
         return apply_top_k_top_p_candidates(logits, top_k, top_p, topk_candidates)
-    should_apply_topk = (top_k > 0).expand(-1, logits.shape[-1])
-    topk_masked = topk_mask(logits, top_k, MASKED_LOGIT_VALUE)
-    masked_logits = torch.where(should_apply_topk, topk_masked, logits)
-
-    should_apply_topp = (top_p < 1.0).expand(-1, masked_logits.shape[-1])
-    topp_masked = topp_mask(masked_logits, top_p, MASKED_LOGIT_VALUE)
-    return torch.where(should_apply_topp, topp_masked, masked_logits)
+    masked_logits = logits
+    if apply_topk:
+        should_apply_topk = (top_k > 0).expand(-1, masked_logits.shape[-1])
+        topk_masked = topk_mask(masked_logits, top_k, MASKED_LOGIT_VALUE)
+        masked_logits = torch.where(should_apply_topk, topk_masked, masked_logits)
+    if apply_topp:
+        should_apply_topp = (top_p < 1.0).expand(-1, masked_logits.shape[-1])
+        topp_masked = topp_mask(masked_logits, top_p, MASKED_LOGIT_VALUE)
+        masked_logits = torch.where(should_apply_topp, topp_masked, masked_logits)
+    return masked_logits
 
 
 def apply_top_k_top_p_candidates(

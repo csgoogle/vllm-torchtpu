@@ -35,6 +35,7 @@ rank re-admits its best trimmed drafts into the padding (``expand``).
 from __future__ import annotations
 
 import dataclasses
+import os
 import time
 from collections import deque
 from collections.abc import Iterable, Sequence
@@ -60,6 +61,45 @@ _OVERHEAD_EMA = 0.05
 # a stall (a compile, a host hiccup), and one this many times shorter was the
 # host catching up after one; neither is a step to calibrate against.
 _STALL_FACTOR = 4.0
+
+
+def parse_max_k_by_reqs(raw: str) -> tuple[tuple[int, int], ...]:
+    """Parse ``TPU_AV_MAX_K_BY_REQS`` (e.g. ``'32:6,64:4,128:3,256:2'``) into
+    ascending ``(min_reqs, max_k)`` thresholds."""
+    raw = raw.strip()
+    if not raw:
+        return ()
+    entries: list[tuple[int, int]] = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            raise ValueError(
+                f"TPU_AV_MAX_K_BY_REQS={raw!r}: expected 'min_reqs:max_k' pairs."
+            )
+        r_s, k_s = item.split(":", 1)
+        r, k = int(r_s.strip()), int(k_s.strip())
+        if r < 1 or k < 0:
+            raise ValueError(
+                f"TPU_AV_MAX_K_BY_REQS={raw!r}: min_reqs must be >=1 and max_k >=0."
+            )
+        entries.append((r, k))
+    entries.sort(key=lambda pair: pair[0])
+    return tuple(entries)
+
+
+def resolve_max_k(
+    num_reqs: int, schedule: Sequence[tuple[int, int]], default_k: int
+) -> int:
+    """Largest threshold ``min_reqs <= num_reqs`` determines the per-req K cap."""
+    cap = default_k
+    for min_reqs, max_k in schedule:
+        if num_reqs >= min_reqs:
+            cap = min(default_k, max_k)
+        else:
+            break
+    return cap
 
 
 def validate_adaptive_verification_config(vllm_config: VllmConfig) -> None:
@@ -293,15 +333,35 @@ class _PendingConfidences:
     chunks_cpu: list[torch.Tensor]
     real_lens: list[int]
     ready_event: torch.Event | None
+    num_cols: int = 0
 
-    def wait(self) -> Iterable[tuple[str, np.ndarray]]:
+    def wait(
+        self,
+        tp_cpu_group: object | None = None,
+        tp_rank: int = 0,
+    ) -> Iterable[tuple[str, np.ndarray]]:
         if self.ready_event is not None:
             self.ready_event.synchronize()
-        rows = np.concatenate(
-            # numpy has no bfloat16; the head returns the model's dtype.
-            [t[:n].float().numpy() for t, n in zip(self.chunks_cpu, self.real_lens)]
-        )
-        return zip(self.req_ids, rows)
+        if not self.req_ids:
+            return ()
+        if tp_cpu_group is not None and tp_rank != 0:
+            rows_t = torch.zeros(
+                (len(self.req_ids), self.num_cols), dtype=torch.float32
+            )
+        else:
+            rows_t = torch.cat(
+                # numpy has no bfloat16; the head returns the model's dtype.
+                [t[:n].float() for t, n in zip(self.chunks_cpu, self.real_lens)],
+                dim=0,
+            ).contiguous()
+        if tp_cpu_group is not None:
+            # Pin to TP rank 0 over the intra-DP CPU group instead of an on-TPU
+            # all_reduce: avoids emitting an unpaired TPU collective on busy vs
+            # idle EP-DP ranks (deadlock at DP>1) and saves 1 TPU collective/step.
+            torch.distributed.all_reduce(
+                rows_t, op=torch.distributed.ReduceOp.SUM, group=tp_cpu_group
+            )
+        return zip(self.req_ids, rows_t.numpy())
 
 
 class AdaptiveVerificationManager:
@@ -314,9 +374,13 @@ class AdaptiveVerificationManager:
         draft_block_size: int,
         async_scheduling: bool,
         calibrate_overhead: bool,
+        tp_cpu_group: object | None = None,
+        tp_rank: int = 0,
     ):
         self.num_speculative_tokens = num_speculative_tokens
         self.draft_block_size = draft_block_size
+        self._tp_cpu_group = tp_cpu_group
+        self._tp_rank = int(tp_rank)
         # Copies a decision may not read yet: under async scheduling the
         # newest copy holds the confidences of drafts still being proposed.
         self._confidence_lag = 1 if async_scheduling else 0
@@ -340,7 +404,34 @@ class AdaptiveVerificationManager:
         # alike, and their clocks differ, so only an engine without TP peers
         # calibrates.
         self.calibrate_overhead = calibrate_overhead
-        self.overhead_ms = 0.0
+        raw_overhead = os.environ.get("TPU_AV_OVERHEAD_MS", "").strip()
+        self.overhead_ms = float(raw_overhead) if raw_overhead else 0.0
+        raw_min_surv = os.environ.get("TPU_AV_MIN_SURVIVAL", "").strip()
+        self.min_survival = float(raw_min_surv) if raw_min_surv else 0.0
+        if not (0.0 <= self.min_survival <= 1.0):
+            raise ValueError(
+                f"TPU_AV_MIN_SURVIVAL={raw_min_surv!r}: expected value in [0, 1]."
+            )
+        self.max_k_by_reqs = parse_max_k_by_reqs(
+            os.environ.get("TPU_AV_MAX_K_BY_REQS", "")
+        )
+        self.trim_mixed_steps = os.environ.get(
+            "TPU_AV_TRIM_MIXED", "0"
+        ).strip().lower() in ("1", "true", "yes")
+        if (
+            self.overhead_ms != 0.0
+            or self.min_survival > 0.0
+            or self.max_k_by_reqs
+            or self.trim_mixed_steps
+        ):
+            logger.info(
+                "Adaptive verification tuning: overhead_ms=%+.2f, "
+                "min_survival=%.3f, max_k_by_reqs=%s, trim_mixed=%s.",
+                self.overhead_ms,
+                self.min_survival,
+                list(self.max_k_by_reqs),
+                self.trim_mixed_steps,
+            )
         self._clock = time.monotonic
         # (start time, request count, real tokens) of the last decided step.
         self._last_step: tuple[float, int, int] | None = None
@@ -360,14 +451,21 @@ class AdaptiveVerificationManager:
         row ``i`` of the concatenated real rows belongs to ``req_ids[i]``."""
         assert chunks, "a proposal has at least one draft chunk"
         assert sum(real_lens) == len(req_ids), (real_lens, len(req_ids))
-        chunks_cpu = [t.to("cpu", non_blocking=True) for t in chunks]
-        ready_event = None
-        if chunks[0].device.type != "cpu":
-            # pyrefly: ignore[missing-attribute]
-            ready_event = torch.tpu.Event()
-            ready_event.record()
+        num_cols = int(chunks[0].shape[-1])
+        if self._tp_cpu_group is not None and self._tp_rank != 0:
+            chunks_cpu: list[torch.Tensor] = []
+            ready_event = None
+        else:
+            chunks_cpu = [t.to("cpu", non_blocking=True) for t in chunks]
+            ready_event = None
+            if chunks[0].device.type != "cpu":
+                # pyrefly: ignore[missing-attribute]
+                ready_event = torch.tpu.Event()
+                ready_event.record()
         self._pending.append(
-            _PendingConfidences(list(req_ids), chunks_cpu, real_lens, ready_event)
+            _PendingConfidences(
+                list(req_ids), chunks_cpu, real_lens, ready_event, num_cols=num_cols
+            )
         )
 
     def reset(self) -> None:
@@ -379,7 +477,11 @@ class AdaptiveVerificationManager:
 
     def _drain(self, keep: int) -> None:
         while len(self._pending) > keep:
-            self._confidences.update(self._pending.popleft().wait())
+            self._confidences.update(
+                self._pending.popleft().wait(
+                    tp_cpu_group=self._tp_cpu_group, tp_rank=self._tp_rank
+                )
+            )
 
     def trim(self, scheduler_output: SchedulerOutput) -> SchedulerOutput:
         """``scheduler_output`` with the drafts outside this step's budget
@@ -396,22 +498,32 @@ class AdaptiveVerificationManager:
             r: c for r, c in self._confidences.items() if r in num_scheduled
         }
         spec_tokens = scheduler_output.scheduled_spec_decode_tokens
+        has_policy_cap = self.min_survival > 0.0 or bool(self.max_k_by_reqs)
         if (
             not spec_tokens
             or scheduler_output.has_structured_output_requests
-            or (self.cost_table is None and self.forced_budget is None)
+            or (
+                self.cost_table is None
+                and self.forced_budget is None
+                and not has_policy_cap
+            )
         ):
             return scheduler_output
-        # Decode-only steps: every request is a verify window or one token.
-        if any(
+        # Decode-only by default: every request is a verify window or one token.
+        # Opt-in TPU_AV_TRIM_MIXED=1 trims decode requests' drafts even when a
+        # chunked prefill rides along in the same step (prefill tokens untouched).
+        is_mixed = any(
             n != 1 + len(spec_tokens.get(req_id, ()))
             for req_id, n in num_scheduled.items()
-        ):
+        )
+        if is_mixed and not self.trim_mixed_steps:
             return scheduler_output
-        if (
+        over_cost_max = (
             self.cost_table is not None
             and scheduler_output.total_num_scheduled_tokens > self.cost_table.max_tokens
-        ) or (self.max_num_reqs is not None and len(num_scheduled) > self.max_num_reqs):
+        )
+        over_req_max = self.max_num_reqs is not None and len(num_scheduled) > self.max_num_reqs
+        if over_req_max or (over_cost_max and not has_policy_cap):
             return scheduler_output
 
         req_ids = list(spec_tokens)
@@ -421,24 +533,38 @@ class AdaptiveVerificationManager:
         confidences = np.stack(
             [self._confidences.get(r, self._default_confidences) for r in req_ids]
         )
-        survival = survival_probabilities(confidences, num_drafts)
-        total_drafts = int(num_drafts.sum())
         num_reqs = len(num_scheduled)
+        effective_drafts = num_drafts
+        if self.max_k_by_reqs:
+            k_cap = resolve_max_k(
+                num_reqs, self.max_k_by_reqs, self.num_speculative_tokens
+            )
+            effective_drafts = np.minimum(num_drafts, k_cap)
+        survival = survival_probabilities(confidences, effective_drafts)
+        if self.min_survival > 0.0:
+            survival = np.where(survival >= self.min_survival, survival, -np.inf)
+        total_drafts = int(num_drafts.sum())
+        eligible_drafts = int(np.isfinite(survival).sum())
+        num_non_draft_tokens = (
+            int(scheduler_output.total_num_scheduled_tokens) - total_drafts
+        )
         if self.forced_budget is not None:
-            budget = min(self.forced_budget, total_drafts)
-        else:
-            assert self.cost_table is not None
-            if self.calibrate_overhead and last_step is not None:
+            budget = min(self.forced_budget, eligible_drafts)
+        elif self.cost_table is not None and not over_cost_max:
+            if self.calibrate_overhead and not is_mixed and last_step is not None:
                 self._calibrate(now, *last_step)
             budget = choose_draft_budget(
                 survival,
                 num_sampling_reqs=num_reqs,
-                num_non_draft_tokens=num_reqs,
+                num_non_draft_tokens=num_non_draft_tokens,
                 fixed_ms=self.cost_table.draft_cost(num_reqs * self.draft_block_size),
                 overhead_ms=self.overhead_ms,
                 costs=self.cost_table,
             )
-            self._last_step = (now, num_reqs, num_reqs + budget)
+            if not is_mixed:
+                self._last_step = (now, num_reqs, num_non_draft_tokens + budget)
+        else:
+            budget = eligible_drafts
         self._observe(total_drafts, budget)
         if budget == total_drafts:
             return scheduler_output
@@ -456,7 +582,8 @@ class AdaptiveVerificationManager:
         plan = self._plan
         if plan is None or num_tokens <= 0 or self.forced_budget is not None:
             return None
-        budget = min(plan.budget + num_tokens, int(plan.num_drafts.sum()))
+        max_eligible = int(np.isfinite(plan.survival).sum())
+        budget = min(plan.budget + num_tokens, max_eligible)
         if budget == plan.budget:
             return None
         if self._last_step is not None:

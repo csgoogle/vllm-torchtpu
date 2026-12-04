@@ -13,9 +13,12 @@
 # limitations under the License.
 
 import functools
+import os
 
 import jax
+from jax import lax
 from jax import numpy as jnp
+from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 import vllm_torchtpu.envs as envs
@@ -103,7 +106,9 @@ def resolve_onehot_permute_threshold() -> int:
     if sc_info is None:
         return 0
     block_rows = sc_info.num_lanes * sc_info.num_cores * sc_info.num_subcores
-    threshold = min(block_rows - 1, _ONEHOT_AUTO_CAP)
+    # Allow M == _ONEHOT_AUTO_CAP (512, e.g. DP=4 c=64 topk=8) to stay on the
+    # fast TensorCore one-hot path rather than falling off by 1 row at 511.
+    threshold = min(block_rows, _ONEHOT_AUTO_CAP)
 
     return threshold
 
@@ -153,6 +158,64 @@ def requant_unpack_kmajor(
     )
 
 
+def promote_mxfp4_to_kmajor_fp8(
+    w_packed: jax.Array, scale_u8: jax.Array, block: int
+) -> tuple[jax.Array, jax.Array]:
+    """Losslessly promote MXFP4 (E2M1 + block-32 UE8M0) to K-major E4M3 FP8.
+
+    Any block whose UE8M0 exponents satisfy ``e_max - e <= 13`` maps
+    bit-for-bit identically into ``float8_e4m3fn`` (``max E2M1 = 6``,
+    ``6 * 2^6 = 384 <= 448``) with power-of-2 FP32 scale
+    ``2^((e_max - 127) - 6)``. On real ``Amazon-FMR/Ergo`` weights, max
+    exponent spread is ``<= 8`` even across full K (per-channel), so weight
+    reconstruction is 100.0000% bit-exact (``rel_err = 0.0``) while unlocking
+    native ``W8A8`` FP8 MXU (4,614 TF/chip on TPU v7x) inside ``gmm_v2``.
+
+    ``block <= 0`` promotes to full per-channel (``block = K``).
+    """
+    fp4 = jax.lax.bitcast_convert_type(w_packed, jnp.float4_e2m1fn)
+    fp4 = fp4.reshape(*w_packed.shape[:-1], -1)  # [..., N, K]
+    size_k = fp4.shape[-1]
+    blk = size_k if block <= 0 else block
+    num_in_blocks = scale_u8.shape[-1]
+    in_block = size_k // num_in_blocks
+    if size_k % blk != 0 or blk % in_block != 0:
+        raise ValueError(
+            f"promote_mxfp4_to_kmajor_fp8 requires K ({size_k}) % block ({blk}) == 0 "
+            f"and block ({blk}) % in_block ({in_block}) == 0."
+        )
+    num_out_blocks = size_k // blk
+    sub_per_blk = blk // in_block
+
+    e_u8 = scale_u8.astype(jnp.int32).reshape(
+        *scale_u8.shape[:-1], num_out_blocks, sub_per_blk
+    )
+    e_max = jnp.max(e_u8, axis=-1, keepdims=True)
+    # Shift exponents so max scale in each block maps to 2^6 (6*64 = 384 <= 448).
+    all_zero_e = e_max == 0
+    rel_shift = jnp.where(all_zero_e, jnp.int32(0), jnp.int32(6) - (e_max - e_u8))
+    rel_scale = jnp.where(
+        rel_shift < -15,
+        jnp.float32(0.0),
+        jnp.ldexp(jnp.float32(1.0), jnp.clip(rel_shift, -15, 6)),
+    )
+    vals = (
+        fp4.astype(jnp.float32).reshape(
+            *fp4.shape[:-1], num_out_blocks, sub_per_blk, in_block
+        )
+        * rel_scale[..., None]
+    ).reshape(*fp4.shape[:-1], size_k)
+    fp8_max = float(jnp.finfo(jnp.float8_e4m3fn).max)
+    w_fp8 = jnp.clip(vals, -fp8_max, fp8_max).astype(jnp.float8_e4m3fn)
+    e_max_sq = e_max.squeeze(-1)
+    out_exp = jnp.where(e_max_sq == 0, jnp.int32(-127), e_max_sq - jnp.int32(133))
+    out_scale = jnp.ldexp(jnp.float32(1.0), out_exp).astype(jnp.float32)
+    return (
+        jnp.swapaxes(w_fp8, -1, -2),
+        jnp.expand_dims(jnp.swapaxes(out_scale, -1, -2), -2),
+    )
+
+
 def quantize_to_native_fp4_kmajor(
     w: jax.Array, block: int, pack: bool = True
 ) -> tuple[jax.Array, jax.Array]:
@@ -197,6 +260,11 @@ def quantize_to_native_fp4_kmajor(
     return packed, scale
 
 
+_ERGO_GMM_FP4_W4A8 = os.environ.get(
+    "ERGO_GMM_FP4_W4A8", "0"
+).strip().lower() not in ("0", "false", "no", "off")
+
+
 def gmm_wrapper(
     lhs,
     rhs,
@@ -208,10 +276,11 @@ def gmm_wrapper(
     fuse_act=None,
     preferred_element_type=None,
     rhs_quant_dtype=None,
+    expected_m=None,
 ):
-    # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
-    # fp4 accuracy (error compounds across MoE layers) with no decode speedup
-    # (decode is weight-HBM-bound). fp8/int4 weights keep the default fp8 act.
+    # fp4 weights default to bf16 activations (W4A16). Opt-in ERGO_GMM_FP4_W4A8=1
+    # unlocks dynamic FP8 LHS quantization (W4A8, 2x FP8 MXU on TPU v7x) for
+    # compute-bound prefill / high-concurrency sweeps with block >= 128 scales.
     is_fp4_weight = (
         jnp.issubdtype(rhs.dtype, jnp.floating)
         and jax.dtypes.itemsize_bits(rhs.dtype) == 4
@@ -226,8 +295,9 @@ def gmm_wrapper(
         zero_initialize=zero_initialize,
         fuse_act=fuse_act,
         preferred_element_type=preferred_element_type,
-        maybe_quantize_lhs=not is_fp4_weight,
+        maybe_quantize_lhs=(not is_fp4_weight) or _ERGO_GMM_FP4_W4A8,
         rhs_quant_dtype=rhs_quant_dtype,
+        expected_m=expected_m,
     )
 
 
@@ -499,6 +569,1261 @@ def prepare_routed_gmm_inputs(
     )
 
 
+def _select_prefix_block_m(num_rows: int, sublane: int) -> int | None:
+    """Pick the largest sublane-aligned row block size dividing ``num_rows``."""
+    for block_m in (64, 32, 16, 8):
+        if block_m >= sublane and block_m % sublane == 0 and num_rows % block_m == 0:
+            return block_m
+    return None
+
+
+def _select_h_tile(hidden_size: int, num_lanes: int) -> int:
+    """Pick a lane-aligned column tile dividing ``hidden_size``."""
+    for h_tile in (1024, 512, 256, 128):
+        if h_tile >= num_lanes and h_tile % num_lanes == 0 and hidden_size % h_tile == 0:
+            return h_tile
+    return hidden_size
+
+
+def _prefix_relu2_pipeline_body(
+    x_block_ref: jax.Ref,
+    y_block_ref: jax.Ref,
+    *,
+    hidden_size: int,
+    h_tile: int,
+) -> None:
+    out_dtype = x_block_ref.dtype
+    for h_start in range(0, hidden_size, h_tile):
+        sl = pl.ds(h_start, h_tile)
+        v = jax.nn.relu(x_block_ref[:, sl].astype(jnp.float32))
+        y_block_ref[:, sl] = (v * v).astype(out_dtype)
+
+
+def _prefix_relu2_kernel(
+    valid_count_ref: jax.Ref,
+    x_hbm_ref: jax.Ref,
+    y_hbm_ref: jax.Ref,
+    *,
+    hidden_size: int,
+    block_m: int,
+    h_tile: int,
+) -> None:
+    valid_count = valid_count_ref[0]
+    num_blocks = jnp.maximum(1, pl.cdiv(valid_count, block_m))
+    x_spec = pl.BlockSpec(
+        (block_m, hidden_size),
+        lambda block_id: (block_id, 0),
+        pipeline_mode=pl.Buffered(buffer_count=2, use_lookahead=True),
+        memory_space=pltpu.VMEM,
+    )
+    y_spec = pl.BlockSpec(
+        (block_m, hidden_size),
+        lambda block_id: (block_id, 0),
+        pipeline_mode=pl.Buffered(buffer_count=2),
+        memory_space=pltpu.VMEM,
+    )
+    pipeline_fn = pltpu.emit_pipeline(
+        functools.partial(
+            _prefix_relu2_pipeline_body,
+            hidden_size=hidden_size,
+            h_tile=h_tile,
+        ),
+        grid=(num_blocks,),
+        in_specs=(x_spec,),
+        out_specs=(y_spec,),
+        dimension_semantics=("arbitrary",),
+    )
+    pipeline_fn(x_hbm_ref, y_hbm_ref)
+
+
+def _prefix_relu2(x: jax.Array, group_sizes: jax.Array) -> jax.Array:
+    """Apply FP32 ReLU² -> ``x.dtype`` on only the valid ``group_sizes.sum()`` prefix.
+
+    Under EP=32, 31/32 of ``gmm1_res`` rows are uninitialized tail capacity. On
+    TPU this Pallas kernel streams only the valid prefix blocks, skipping the
+    padded tail; on CPU or unaligned shapes it falls back to plain JAX.
+    """
+    try:
+        tpu_info = pltpu.get_tpu_info()
+    except ValueError:
+        tpu_info = None
+
+    if tpu_info is not None and x.ndim == 2:
+        num_rows, hidden_size = x.shape
+        sublane = tpu_info.get_sublane_tiling(x.dtype)
+        block_m = _select_prefix_block_m(num_rows, sublane)
+        if block_m is not None and hidden_size % tpu_info.num_lanes == 0:
+            h_tile = _select_h_tile(hidden_size, tpu_info.num_lanes)
+            vmem_limit = int(tpu_info.vmem_capacity_bytes * 0.85)
+            elem_bytes = x.dtype.itemsize
+            required_vmem = 4 * block_m * hidden_size * elem_bytes + 4 * 1024 * 1024
+            if required_vmem <= vmem_limit:
+                valid_count = jnp.minimum(
+                    group_sizes.sum(dtype=jnp.int32), jnp.int32(num_rows)
+                )[None]
+                return pl.pallas_call(
+                    functools.partial(
+                        _prefix_relu2_kernel,
+                        hidden_size=hidden_size,
+                        block_m=block_m,
+                        h_tile=h_tile,
+                    ),
+                    out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+                    grid_spec=pltpu.PrefetchScalarGridSpec(
+                        num_scalar_prefetch=1,
+                        in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+                        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+                    ),
+                    compiler_params=pltpu.CompilerParams(
+                        vmem_limit_bytes=vmem_limit,
+                        disable_bounds_checks=True,
+                    ),
+                    name=f"ergo_prefix_relu2_h{hidden_size}_bm{block_m}",
+                )(valid_count, x)
+
+    return jnp.square(jax.nn.relu(x.astype(jnp.float32))).astype(x.dtype)
+
+
+def _expert_major_rms_norm_jax(
+    x: jax.Array,
+    scale: jax.Array,
+    group_sizes: jax.Array,
+    eps: float,
+) -> jax.Array:
+    """Pure-JAX per-expert FP32 RMSNorm + round-to-``x.dtype`` in sorted expert-major order."""
+    num_rows, padded_h = x.shape
+    hidden_size = scale.shape[1]
+    group_ends = jnp.cumsum(group_sizes, dtype=jnp.int32)
+    valid_count = group_ends[-1]
+    row_idx = jnp.arange(num_rows, dtype=jnp.int32)
+    expert_ids = jnp.clip(
+        jnp.searchsorted(group_ends, row_idx, side="right"),
+        0,
+        scale.shape[0] - 1,
+    )
+    valid = row_idx < valid_count
+
+    x_valid = jnp.where(valid[:, None], x[:, :hidden_size], 0).astype(jnp.float32)
+    rstd = lax.rsqrt(jnp.mean(x_valid * x_valid, axis=-1, keepdims=True) + eps)
+    row_scale = scale[expert_ids].astype(jnp.float32)
+    y = (x_valid * rstd * row_scale).astype(x.dtype)
+    if hidden_size < padded_h:
+        y = jnp.pad(y, ((0, 0), (0, padded_h - hidden_size)))
+    return jnp.where(valid[:, None], y, jnp.zeros_like(y))
+
+
+def _rms_norm_pipeline_body(
+    x_block_ref: jax.Ref,
+    y_block_ref: jax.Ref,
+    *,
+    group_bounds_ref: jax.Ref,
+    scale_vmem_ref: jax.Ref,
+    num_experts: int,
+    hidden_size: int,
+    block_m: int,
+    h_tile: int,
+    eps: float,
+) -> None:
+    """Per-expert FP32 RMSNorm on one ``[block_m, hidden_size]`` sorted row tile."""
+    block_id = pl.program_id(0)
+    r_start = block_id * block_m
+    r_end = r_start + block_m
+    inv_h = 1.0 / float(hidden_size)
+
+    def _find_first(e, acc):
+        return jnp.where(
+            jnp.logical_and(acc == num_experts, group_bounds_ref[e + 1] > r_start),
+            e,
+            acc,
+        )
+
+    e_first = lax.fori_loop(0, num_experts, _find_first, jnp.int32(num_experts))
+
+    def _find_last_excl(e, acc):
+        return jnp.where(
+            jnp.logical_and(acc == num_experts, group_bounds_ref[e] >= r_end),
+            e,
+            acc,
+        )
+
+    e_last_excl = lax.fori_loop(
+        0, num_experts, _find_last_excl, jnp.int32(num_experts)
+    )
+    e_last_excl = jnp.maximum(e_first, e_last_excl)
+
+    safe_e_first = jnp.minimum(e_first, num_experts - 1)
+    is_single_expert = jnp.logical_and(
+        e_first < num_experts,
+        jnp.logical_and(
+            group_bounds_ref[safe_e_first] <= r_start,
+            group_bounds_ref[safe_e_first + 1] >= r_end,
+        ),
+    )
+
+    h_slices = [pl.ds(h, h_tile) for h in range(0, hidden_size, h_tile)]
+    sum_sq = sum(
+        jnp.sum(
+            jnp.square(x_block_ref[:, sl].astype(jnp.float32)),
+            axis=-1,
+            keepdims=True,
+        )
+        for sl in h_slices
+    )
+    rstd = lax.rsqrt(sum_sq * inv_h + eps)
+    out_dtype = x_block_ref.dtype
+
+    @pl.when(is_single_expert)
+    def _single_block():
+        for sl in h_slices:
+            x_norm = x_block_ref[:, sl].astype(jnp.float32) * rstd
+            y_block_ref[:, sl] = (
+                x_norm * scale_vmem_ref[safe_e_first, :, sl]
+            ).astype(out_dtype)
+
+    @pl.when(jnp.logical_not(is_single_expert))
+    def _multi_block():
+        row_idx_2d = r_start + lax.broadcasted_iota(jnp.int32, (block_m, h_tile), 0)
+        for sl in h_slices:
+            x_norm = x_block_ref[:, sl].astype(jnp.float32) * rstd
+
+            def _expert_step(e, acc, _xn=x_norm, _sl=sl):
+                e_start = group_bounds_ref[e]
+                e_end = group_bounds_ref[e + 1]
+                in_e = jnp.logical_and(row_idx_2d >= e_start, row_idx_2d < e_end)
+                return jnp.where(in_e, _xn * scale_vmem_ref[e, :, _sl], acc)
+
+            y_chunk = lax.fori_loop(
+                e_first, e_last_excl, _expert_step, jnp.zeros_like(x_norm)
+            )
+            y_block_ref[:, sl] = y_chunk.astype(out_dtype)
+
+
+def _rms_norm_kernel(
+    group_bounds_ref: jax.Ref,
+    scale_vmem_ref: jax.Ref,
+    x_hbm_ref: jax.Ref,
+    y_hbm_ref: jax.Ref,
+    *,
+    num_experts: int,
+    hidden_size: int,
+    block_m: int,
+    h_tile: int,
+    eps: float,
+) -> None:
+    valid_count = group_bounds_ref[num_experts]
+    num_blocks = jnp.maximum(1, pl.cdiv(valid_count, block_m))
+    x_spec = pl.BlockSpec(
+        (block_m, hidden_size),
+        lambda block_id: (block_id, 0),
+        pipeline_mode=pl.Buffered(buffer_count=2, use_lookahead=True),
+        memory_space=pltpu.VMEM,
+    )
+    y_spec = pl.BlockSpec(
+        (block_m, hidden_size),
+        lambda block_id: (block_id, 0),
+        pipeline_mode=pl.Buffered(buffer_count=2),
+        memory_space=pltpu.VMEM,
+    )
+    pipeline_fn = pltpu.emit_pipeline(
+        functools.partial(
+            _rms_norm_pipeline_body,
+            group_bounds_ref=group_bounds_ref,
+            scale_vmem_ref=scale_vmem_ref,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            block_m=block_m,
+            h_tile=h_tile,
+            eps=eps,
+        ),
+        grid=(num_blocks,),
+        in_specs=(x_spec,),
+        out_specs=(y_spec,),
+        dimension_semantics=("arbitrary",),
+    )
+    pipeline_fn(x_hbm_ref, y_hbm_ref)
+
+
+def _expert_major_rms_norm_pallas(
+    x: jax.Array,
+    scale: jax.Array,
+    group_sizes: jax.Array,
+    eps: float,
+    *,
+    block_m: int,
+    h_tile: int,
+    vmem_limit_bytes: int,
+) -> jax.Array:
+    """TPU Pallas kernel for per-expert FP32 RMSNorm on the valid prefix of ``x``."""
+    num_rows = x.shape[0]
+    num_experts, hidden_size = scale.shape
+    group_bounds = jnp.concatenate(
+        [
+            jnp.zeros((1,), dtype=jnp.int32),
+            jnp.minimum(
+                jnp.cumsum(group_sizes, dtype=jnp.int32), jnp.int32(num_rows)
+            ),
+        ]
+    )
+    # 3D (E_local, 1, H) makes axis 0 an untiled major dim in Mosaic VMEM so
+    # dynamic scalar indexing scale_vmem_ref[e, :, sl] is always aligned.
+    scale_3d = scale.astype(jnp.float32)[:, None, :]
+    return pl.pallas_call(
+        functools.partial(
+            _rms_norm_kernel,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            block_m=block_m,
+            h_tile=h_tile,
+            eps=float(eps),
+        ),
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[
+                pl.BlockSpec(memory_space=pltpu.VMEM),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+            ],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=vmem_limit_bytes,
+            disable_bounds_checks=True,
+        ),
+        name=f"ergo_expert_major_rms_norm_e{num_experts}_h{hidden_size}_bm{block_m}",
+    )(group_bounds, scale_3d, x)
+
+
+def expert_major_rms_norm(
+    x: jax.Array,
+    scale: jax.Array,
+    group_sizes: jax.Array,
+    eps: float = 1e-12,
+) -> jax.Array:
+    """Apply per-expert FP32 RMSNorm + round to ``x.dtype`` on sorted expert-major rows.
+
+    Uses the VMEM-resident TPU Pallas kernel (processing only the valid
+    ``group_sizes.sum()`` prefix and skipping the padded tail) when running on
+    TPU with compatible alignment and VMEM budget; falls back to pure JAX on
+    CPU or non-aligned/huge-expert shapes.
+    """
+    try:
+        tpu_info = pltpu.get_tpu_info()
+    except ValueError:
+        tpu_info = None
+
+    if tpu_info is not None and x.ndim == 2 and scale.ndim == 2:
+        num_rows, padded_h = x.shape
+        num_experts, hidden_size = scale.shape
+        if padded_h == hidden_size and hidden_size % tpu_info.num_lanes == 0:
+            sublane = tpu_info.get_sublane_tiling(x.dtype)
+            block_m = _select_prefix_block_m(num_rows, sublane)
+            if block_m is not None:
+                h_tile = _select_h_tile(hidden_size, tpu_info.num_lanes)
+                f32_sublane = tpu_info.get_sublane_tiling(jnp.float32)
+                # (E_local, 1, H) fp32 pads axis 1 to f32_sublane in VMEM.
+                scale_vmem_bytes = num_experts * f32_sublane * hidden_size * 4
+                io_vmem_bytes = 4 * block_m * hidden_size * x.dtype.itemsize
+                vmem_limit = int(tpu_info.vmem_capacity_bytes * 0.85)
+                if scale_vmem_bytes + io_vmem_bytes + 4 * 1024 * 1024 <= vmem_limit:
+                    return _expert_major_rms_norm_pallas(
+                        x,
+                        scale,
+                        group_sizes,
+                        eps,
+                        block_m=block_m,
+                        h_tile=h_tile,
+                        vmem_limit_bytes=vmem_limit,
+                    )
+
+    return _expert_major_rms_norm_jax(x, scale, group_sizes, eps)
+
+
+_ERGO_SMALL_BATCH_VMEM_MOE = os.environ.get(
+    "ERGO_SMALL_BATCH_VMEM_MOE", "0"
+).strip().lower() not in ("0", "false", "no", "off")
+# Intermediate block streamed per DMA step. With next-expert prefetch on, 512
+# and 1024 measure the same on TPU v7x MXFP4; 1024 is slightly faster at T=1.
+_ERGO_VMEM_MOE_IB = int(os.environ.get("ERGO_VMEM_MOE_IB", "1024"))
+# Largest token count routed to the VMEM kernel (rounded up to 16 rows inside).
+_ERGO_VMEM_MOE_MAX_TOKENS = int(os.environ.get("ERGO_VMEM_MOE_MAX_TOKENS", "16"))
+# Inner register sub-tile for W1/W2 inside ib=1024 VMEM MoE (1024 measured 42.3us
+# vs 256 45.3us on TPU v7x wave2b/wave2c; override to sweep 256|512|1024).
+_ERGO_VMEM_MOE_SUBTILE = int(os.environ.get("ERGO_VMEM_MOE_SUBTILE", "1024"))
+# Largest token count using orthogonal load-balanced replicated experts (when
+# ERGO_EXPERT_REPLICAS > 1); larger buckets slice primary [:n_prim] experts.
+_ERGO_EXPERT_REPLICAS_MAX_TOKENS = int(
+    os.environ.get("ERGO_EXPERT_REPLICAS_MAX_TOKENS", "64")
+)
+
+
+def _env_ergo_ep_submesh_r2() -> bool:
+    """True when ``ERGO_EP_SUBMESH_R2=1`` (opt-in Z-half mirrored EP=16 cubes on 2x2x4)."""
+    return os.environ.get("ERGO_EP_SUBMESH_R2", "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def build_ergo_replica_shifts(
+    num_experts: int,
+    ep_size: int,
+    num_replicas: int,
+    *,
+    submesh_r2: bool | None = None,
+) -> tuple[tuple[int, ...], ...]:
+    """Build orthogonal cyclic rank shifts ``[num_replicas, n_prim]`` for EP replication.
+
+    Primary expert ``e = r0 * n_prim + j`` lives on EP rank ``r0`` at local slot ``j``
+    (``shift[0][j] == 0``). Replica ``k`` lives on rank ``(r0 + shift[k][j]) % ep_size``
+    at local slot ``k * n_prim + j``. For ``ep_size=32, n_prim=8``, ``k=1`` uses
+    ``(1, 5, 9, 13, 17, 21, 25, 29)`` (all ``1 mod 4`` -> zero 2-cycles across all
+    256 experts, no pair of experts shares the same two owner ranks).
+
+    When ``submesh_r2=True`` (or ``ERGO_EP_SUBMESH_R2=1``) with ``num_replicas=2``
+    and even ``ep_size``, uses shift ``ep_size // 2`` so each half-slice (e.g. each
+    ``2x2x2`` cube on unwrapped ``2x2x4``) holds a complete copy of all experts and
+    ``RAGGED_A2A`` crosses 0 links across the unwrapped center Z-cut!
+    """
+    if ep_size < 1 or num_experts % ep_size != 0:
+        raise ValueError(
+            f"num_experts ({num_experts}) must be divisible by ep_size ({ep_size})."
+        )
+    if not (1 <= num_replicas <= ep_size):
+        raise ValueError(
+            f"num_replicas ({num_replicas}) must be in [1, ep_size={ep_size}]."
+        )
+    n_prim = num_experts // ep_size
+    shifts: list[tuple[int, ...]] = [(0,) * n_prim]
+    if num_replicas == 1:
+        return tuple(shifts)
+    use_submesh = _env_ergo_ep_submesh_r2() if submesh_r2 is None else bool(submesh_r2)
+    if use_submesh and num_replicas == 2 and ep_size % 2 == 0:
+        return ((0,) * n_prim, (ep_size // 2,) * n_prim)
+
+    step = max(1, ep_size // n_prim)
+    # Odd offsets first so k=1 avoids s_a + s_b == 0 (mod ep_size) 2-cycles.
+    offsets = [o for o in range(1, step) if o % 2 == 1] + [
+        o for o in range(1, step) if o % 2 == 0
+    ]
+    pool: list[int] = []
+    seen_pool: set[int] = {0}
+    for o in offsets:
+        for j in range(n_prim):
+            s = (o + j * step) % ep_size
+            if s not in seen_pool:
+                pool.append(s)
+                seen_pool.add(s)
+    for s in range(1, ep_size):
+        if s not in seen_pool:
+            pool.append(s)
+            seen_pool.add(s)
+
+    used_global: set[int] = {0}
+    idx = 0
+    for k in range(1, num_replicas):
+        row: list[int] = []
+        for j in range(n_prim):
+            used_j = {shifts[kk][j] for kk in range(k)}
+            picked: int | None = None
+            for _ in range(len(pool)):
+                cand = pool[idx % len(pool)]
+                idx += 1
+                if cand not in used_global and cand not in used_j:
+                    picked = cand
+                    break
+            if picked is None:
+                for cand in pool:
+                    if cand not in used_j:
+                        picked = cand
+                        break
+            assert picked is not None
+            used_global.add(picked)
+            row.append(picked)
+        shifts.append(tuple(row))
+    return tuple(shifts)
+
+
+def build_ergo_replica_owners(
+    num_experts: int, ep_size: int, num_replicas: int
+) -> tuple[tuple[int, ...], ...]:
+    """Return owner EP rank table ``[num_experts, num_replicas]``."""
+    n_prim = num_experts // ep_size
+    shifts = build_ergo_replica_shifts(num_experts, ep_size, num_replicas)
+    return tuple(
+        tuple((e // n_prim + shifts[k][e % n_prim]) % ep_size for k in range(num_replicas))
+        for e in range(num_experts)
+    )
+
+
+def assign_replicated_experts_jax(
+    global_active: jax.Array,
+    owners: jax.Array,
+    my_ep_rank: jax.Array,
+    *,
+    ep_size: int,
+    n_prim: int,
+) -> jax.Array:
+    """Pure-JAX 2-pass deterministic R-choice assignment matching the TPU SMEM kernel.
+
+    Returns ``local_active`` ``[n_prim * R]`` int32 (1 if local slot is assigned
+    to ``my_ep_rank``, 0 otherwise). Every active global expert is assigned to
+    exactly one of its ``R`` owner ranks with zero communication.
+    """
+    e_tot, r_cnt = owners.shape
+    loads = jnp.zeros((ep_size,), dtype=jnp.int32)
+    act_e = jnp.zeros((e_tot,), dtype=jnp.int32)
+    act_k = jnp.zeros((e_tot,), dtype=jnp.int32)
+
+    def _pass1(e, state):
+        loads_, act_e_, act_k_, n_act = state
+        is_act = global_active[e] != 0
+
+        def _do(st):
+            l_, ae_, ak_, na_ = st
+            best_k = jnp.int32(0)
+            best_r = owners[e, 0]
+            best_l = l_[best_r]
+            for k in range(1, r_cnt):
+                rk = owners[e, k]
+                lk = l_[rk]
+                take = lk < best_l
+                best_k = jnp.where(take, jnp.int32(k), best_k)
+                best_r = jnp.where(take, rk, best_r)
+                best_l = jnp.where(take, lk, best_l)
+            l_ = l_.at[best_r].set(best_l + jnp.int32(1))
+            ae_ = ae_.at[na_].set(jnp.int32(e))
+            ak_ = ak_.at[na_].set(best_k)
+            return (l_, ae_, ak_, na_ + jnp.int32(1))
+
+        return lax.cond(is_act, _do, lambda st: st, (loads_, act_e_, act_k_, n_act))
+
+    loads, act_e, act_k, n_act = lax.fori_loop(
+        0, e_tot, _pass1, (loads, act_e, act_k, jnp.int32(0))
+    )
+
+    def _pass2(i, state):
+        l_, ak_ = state
+        e = act_e[i]
+        ck = ak_[i]
+        cr = owners[e, ck]
+        best_k = ck
+        best_r = cr
+        best_l = l_[cr] - jnp.int32(1)
+        for k in range(r_cnt):
+            rk = owners[e, k]
+            lk = l_[rk]
+            take = (jnp.int32(k) != ck) & (lk < best_l)
+            best_k = jnp.where(take, jnp.int32(k), best_k)
+            best_r = jnp.where(take, rk, best_r)
+            best_l = jnp.where(take, lk, best_l)
+
+        def _move(st):
+            ll, aa = st
+            ll = ll.at[cr].set(ll[cr] - jnp.int32(1))
+            ll = ll.at[best_r].set(ll[best_r] + jnp.int32(1))
+            aa = aa.at[i].set(best_k)
+            return (ll, aa)
+
+        return lax.cond(best_k != ck, _move, lambda st: st, (l_, ak_))
+
+    loads, act_k = lax.fori_loop(0, n_act, _pass2, (loads, act_k))
+
+    my_r = my_ep_rank.reshape(()).astype(jnp.int32)
+    local_active = jnp.zeros((n_prim * r_cnt,), dtype=jnp.int32)
+
+    def _collect(i, la):
+        e = act_e[i]
+        ck = act_k[i]
+        slot = ck * n_prim + (e - (e // n_prim) * n_prim)
+        return lax.cond(
+            owners[e, ck] == my_r,
+            lambda a: a.at[slot].set(jnp.int32(1)),
+            lambda a: a,
+            la,
+        )
+
+    return lax.fori_loop(0, n_act, _collect, local_active)
+
+
+def _decode_ue8m0_bf16(scale_u8: jax.Array) -> jax.Array:
+    """Decode compact UE8M0 uint8 bytes ``[blocks, tn]`` to ``[blocks, 1, tn]`` bf16.
+
+    BF16 shares FP32's top 16 bits ([1 sign | 8 exp | 7 mant]), so shifting in
+    packed uint16 is bit-identical to uint32->fp32->bf16 for all 256 byte values
+    (including subnormal 0 -> 0x0040 = 2^-127) at 2x VPU width.
+    """
+    u16 = scale_u8.astype(jnp.uint16)
+    bits = jnp.where(
+        u16 == 0,
+        jnp.uint16(1 << 6),
+        lax.shift_left(u16, jnp.uint16(7)),
+    )
+    return lax.bitcast_convert_type(bits, jnp.bfloat16)[:, None, :]
+
+
+def _run_vmem_moe_active_loop(
+    count: jax.Array,
+    x_ref: jax.Ref,
+    coeff_ref: jax.Ref,
+    norm_scale_ref: jax.Ref,
+    w1_hbm: jax.Ref,
+    s1_hbm: jax.Ref,
+    w2_hbm: jax.Ref,
+    s2_hbm: jax.Ref,
+    out_ref: jax.Ref,
+    w1_buf: jax.Ref,
+    s1_buf: jax.Ref,
+    w2_buf: jax.Ref,
+    s2_buf: jax.Ref,
+    y_e_ref: jax.Ref,
+    out_acc_ref: jax.Ref,
+    active_ids_ref: jax.Ref,
+    sem_ref: jax.Ref,
+    *,
+    m: int,
+    h: int,
+    inter: int,
+    ib: int,
+    tk: int,
+    tn2: int,
+    eps: float,
+) -> None:
+    """Shared cross-expert double-buffered VMEM MoE inner loop for ``count`` experts."""
+    expert_columns = lax.broadcasted_iota(jnp.int32, coeff_ref.shape, 1)
+    inv_h = 1.0 / float(h)
+    n_blocks = inter // ib
+    k_blocks = tk // 32
+    ib_blocks = ib // 32
+    # Prefetch the next active expert's block 0 during the current expert's
+    # last block. The prefetch is unconditional (index clamped to the last
+    # active expert) and the one dangling copy is drained after the loop, so
+    # every DMA start has exactly one matching wait on every path. Needs an
+    # even block count so the prefetch lands in slot 0, where block 0 reads.
+    cross_expert_prefetch = n_blocks % 2 == 0
+
+    def _block_copies(e, b_idx: int, slot: int):
+        ib_sl = pl.ds(b_idx * ib, ib)
+        s2_sl = pl.ds(b_idx * ib_blocks, ib_blocks)
+        return (
+            pltpu.make_async_copy(
+                w1_hbm.at[e, :, ib_sl], w1_buf.at[slot], sem_ref.at[slot, 0]
+            ),
+            pltpu.make_async_copy(
+                s1_hbm.at[e, :, ib_sl], s1_buf.at[slot], sem_ref.at[slot, 1]
+            ),
+            pltpu.make_async_copy(
+                w2_hbm.at[e, ib_sl, :], w2_buf.at[slot], sem_ref.at[slot, 2]
+            ),
+            pltpu.make_async_copy(
+                s2_hbm.at[e, s2_sl, :], s2_buf.at[slot], sem_ref.at[slot, 3]
+            ),
+        )
+
+    def _run_one_expert(step, _):
+        e = active_ids_ref[step]
+        coeff = jnp.sum(
+            jnp.where(expert_columns == e, coeff_ref[...], 0.0),
+            axis=1,
+            keepdims=True,
+        )
+
+        if not cross_expert_prefetch:
+            for c in _block_copies(e, 0, 0):
+                c.start()
+
+        sum_sq = jnp.zeros((m, 1), dtype=jnp.float32)
+        for b_idx in range(n_blocks):
+            slot = b_idx & 1
+            if b_idx + 1 < n_blocks:
+                for c in _block_copies(e, b_idx + 1, slot ^ 1):
+                    c.start()
+            elif cross_expert_prefetch:
+                # Overlap expert e's last block + RMSNorm with the next expert's
+                # block 0 DMA (clamped; the extra copy is drained after the loop).
+                e_next = active_ids_ref[jnp.minimum(step + 1, count - 1)]
+                for c in _block_copies(e_next, 0, slot ^ 1):
+                    c.start()
+
+            for c in _block_copies(e, b_idx, slot):
+                c.wait()
+
+            # W1 block: configurable inner sub-tile (default 1024 measured 42.3us vs
+            # 256 45.3us on wave2b/2c; override ERGO_VMEM_MOE_SUBTILE=256|512|1024).
+            # Scale loads stay at tk=1024 (32 uint8 rows) to satisfy TPU uint8 sublane tiling.
+            tib = min(_ERGO_VMEM_MOE_SUBTILE, ib)
+            tk_sub = min(_ERGO_VMEM_MOE_SUBTILE, tk)
+            tk_sub_blocks = tk_sub // 32
+            n_tib = ib // tib
+            act_subs = []
+            for ji in range(n_tib):
+                j_sl = pl.ds(ji * tib, tib)
+                acc1 = jnp.zeros((m, tib), dtype=jnp.float32)
+                for k in range(0, h, tk):
+                    s_sl = pl.ds(k // 32, k_blocks)
+                    s1_blk = _decode_ue8m0_bf16(s1_buf[slot, s_sl, j_sl])
+                    for kk in range(0, tk, tk_sub):
+                        k_sl = pl.ds(k + kk, tk_sub)
+                        sb = kk // 32
+                        w1_deq = (
+                            w1_buf[slot, k_sl, j_sl]
+                            .astype(jnp.bfloat16)
+                            .reshape(tk_sub_blocks, 32, tib)
+                            * s1_blk[sb : sb + tk_sub_blocks]
+                        ).reshape(tk_sub, tib)
+                        acc1 = acc1 + jnp.matmul(
+                            x_ref[:, k_sl], w1_deq, preferred_element_type=jnp.float32
+                        )
+                act_subs.append(
+                    jnp.square(
+                        jax.nn.relu(acc1.astype(jnp.bfloat16).astype(jnp.float32))
+                    ).astype(jnp.bfloat16)
+                )
+
+            # W2 block: skip y_e_ref zero-fill/read on b_idx==0 (-1 MB VMEM/exp) and
+            # fuse BF16 round + RMSNorm sum_sq into last block (-0.5 MB/exp).
+            is_first = b_idx == 0
+            is_last = b_idx == n_blocks - 1
+            tib_blocks = tib // 32
+            tn2_sub = min(_ERGO_VMEM_MOE_SUBTILE, tn2)
+            for n in range(0, h, tn2_sub):
+                n_sl = pl.ds(n, tn2_sub)
+                s2_blk = _decode_ue8m0_bf16(s2_buf[slot, :, n_sl])
+                acc_n = (
+                    jnp.zeros((m, tn2_sub), dtype=jnp.float32)
+                    if is_first
+                    else y_e_ref[:, n_sl]
+                )
+                for ji in range(n_tib):
+                    j_sl = pl.ds(ji * tib, tib)
+                    sb = ji * tib_blocks
+                    w2_deq = (
+                        w2_buf[slot, j_sl, n_sl]
+                        .astype(jnp.bfloat16)
+                        .reshape(tib_blocks, 32, tn2_sub)
+                        * s2_blk[sb : sb + tib_blocks]
+                    ).reshape(tib, tn2_sub)
+                    acc_n = acc_n + jnp.matmul(
+                        act_subs[ji], w2_deq, preferred_element_type=jnp.float32
+                    )
+                if is_last:
+                    y_bf16_f32 = acc_n.astype(jnp.bfloat16).astype(jnp.float32)
+                    y_e_ref[:, n_sl] = y_bf16_f32
+                    sum_sq = sum_sq + jnp.sum(
+                        jnp.square(y_bf16_f32), axis=-1, keepdims=True
+                    )
+                else:
+                    y_e_ref[:, n_sl] = acc_n
+
+        # Per-expert FP32 RMSNorm (y_e_ref already BF16-rounded) + weighted sum.
+        rstd = lax.rsqrt(sum_sq * inv_h + eps)
+        for n in range(0, h, tn2):
+            n_sl = pl.ds(n, tn2)
+            y_norm = (
+                y_e_ref[:, n_sl] * rstd * norm_scale_ref[pl.ds(e, 1), n_sl]
+            ).astype(jnp.bfloat16)
+            out_acc_ref[:, n_sl] = out_acc_ref[:, n_sl] + jnp.where(
+                coeff != 0.0, y_norm.astype(jnp.float32) * coeff, 0.0
+            )
+        return None
+
+    def _run_active():
+        out_acc_ref[...] = jnp.zeros((m, h), dtype=jnp.float32)
+        if cross_expert_prefetch:
+            e0 = active_ids_ref[0]
+            for c in _block_copies(e0, 0, 0):
+                c.start()
+        lax.fori_loop(0, count, _run_one_expert, None)
+        if cross_expert_prefetch:
+            # Drain the clamped prefetch issued by the last active expert.
+            e_last = active_ids_ref[count - 1]
+            for c in _block_copies(e_last, 0, 0):
+                c.wait()
+        out_ref[...] = out_acc_ref[...].astype(jnp.bfloat16)
+
+    def _run_empty():
+        out_ref[...] = jnp.zeros((m, h), dtype=jnp.bfloat16)
+
+    lax.cond(count > 0, _run_active, _run_empty)
+
+
+def _ergo_small_batch_vmem_moe_kernel(
+    active_ref: jax.Ref,
+    x_ref: jax.Ref,
+    coeff_ref: jax.Ref,
+    norm_scale_ref: jax.Ref,
+    w1_hbm: jax.Ref,
+    s1_hbm: jax.Ref,
+    w2_hbm: jax.Ref,
+    s2_hbm: jax.Ref,
+    out_ref: jax.Ref,
+    w1_buf: jax.Ref,
+    s1_buf: jax.Ref,
+    w2_buf: jax.Ref,
+    s2_buf: jax.Ref,
+    y_e_ref: jax.Ref,
+    out_acc_ref: jax.Ref,
+    active_ids_ref: jax.Ref,
+    sem_ref: jax.Ref,
+    *,
+    m: int,
+    h: int,
+    inter: int,
+    experts: int,
+    ib: int,
+    tk: int,
+    tn2: int,
+    eps: float,
+) -> None:
+    """Cross-expert double-buffered VMEM MoE for Ergo MXFP8/MXFP4 (R=1)."""
+
+    def compact(e, count):
+        @pl.when(active_ref[e] != 0)
+        def record():
+            active_ids_ref[count] = e
+
+        return count + (active_ref[e] != 0).astype(jnp.int32)
+
+    count = lax.fori_loop(0, experts, compact, jnp.int32(0))
+    _run_vmem_moe_active_loop(
+        count,
+        x_ref,
+        coeff_ref,
+        norm_scale_ref,
+        w1_hbm,
+        s1_hbm,
+        w2_hbm,
+        s2_hbm,
+        out_ref,
+        w1_buf,
+        s1_buf,
+        w2_buf,
+        s2_buf,
+        y_e_ref,
+        out_acc_ref,
+        active_ids_ref,
+        sem_ref,
+        m=m,
+        h=h,
+        inter=inter,
+        ib=ib,
+        tk=tk,
+        tn2=tn2,
+        eps=eps,
+    )
+
+
+def _ergo_replicated_vmem_moe_kernel(
+    global_active_ref: jax.Ref,
+    owners_flat_ref: jax.Ref,
+    rank_ref: jax.Ref,
+    x_ref: jax.Ref,
+    coeff_ref: jax.Ref,
+    norm_scale_ref: jax.Ref,
+    w1_hbm: jax.Ref,
+    s1_hbm: jax.Ref,
+    w2_hbm: jax.Ref,
+    s2_hbm: jax.Ref,
+    out_ref: jax.Ref,
+    w1_buf: jax.Ref,
+    s1_buf: jax.Ref,
+    w2_buf: jax.Ref,
+    s2_buf: jax.Ref,
+    y_e_ref: jax.Ref,
+    out_acc_ref: jax.Ref,
+    active_ids_ref: jax.Ref,
+    sem_ref: jax.Ref,
+    loads_ref: jax.Ref,
+    act_e_ref: jax.Ref,
+    act_k_ref: jax.Ref,
+    *,
+    m: int,
+    h: int,
+    inter: int,
+    ib: int,
+    tk: int,
+    tn2: int,
+    eps: float,
+    ep_size: int,
+    n_prim: int,
+    r_cnt: int,
+) -> None:
+    """In-kernel 2-pass SMEM deterministic R-choice load balancer + VMEM MoE.
+
+    Runs on the TPU scalar core (~0.5 us) with zero extra ICI or kernel launch.
+    Pass 1 assigns each active global expert to its least-loaded owner rank;
+    Pass 2 performs one local-swap refinement over active experts only (cutting
+    EP=32 R=2 max_act from 3.58 -> 2.03 vs theoretical floor ceil(39/32) = 2).
+    """
+    e_tot = ep_size * n_prim
+    my_rank = rank_ref[0]
+
+    def _zero_load(r, _):
+        loads_ref[r] = jnp.int32(0)
+        return None
+
+    lax.fori_loop(0, ep_size, _zero_load, None)
+
+    def _pass1(e, n_act):
+        is_act = global_active_ref[e] != 0
+
+        @pl.when(is_act)
+        def _assign():
+            base = e * r_cnt
+            best_k = jnp.int32(0)
+            best_r = owners_flat_ref[base]
+            best_l = loads_ref[best_r]
+            for k in range(1, r_cnt):
+                rk = owners_flat_ref[base + k]
+                lk = loads_ref[rk]
+                take = lk < best_l
+                best_k = jnp.where(take, jnp.int32(k), best_k)
+                best_r = jnp.where(take, rk, best_r)
+                best_l = jnp.where(take, lk, best_l)
+            loads_ref[best_r] = best_l + jnp.int32(1)
+            act_e_ref[n_act] = e
+            act_k_ref[n_act] = best_k
+
+        return n_act + is_act.astype(jnp.int32)
+
+    n_act = lax.fori_loop(0, e_tot, _pass1, jnp.int32(0))
+
+    def _pass2(i, _):
+        e = act_e_ref[i]
+        ck = act_k_ref[i]
+        base = e * r_cnt
+        cr = owners_flat_ref[base + ck]
+        best_k = ck
+        best_r = cr
+        best_l = loads_ref[cr] - jnp.int32(1)
+        for k in range(r_cnt):
+            rk = owners_flat_ref[base + k]
+            lk = loads_ref[rk]
+            take = (jnp.int32(k) != ck) & (lk < best_l)
+            best_k = jnp.where(take, jnp.int32(k), best_k)
+            best_r = jnp.where(take, rk, best_r)
+            best_l = jnp.where(take, lk, best_l)
+
+        @pl.when(best_k != ck)
+        def _move():
+            loads_ref[cr] = loads_ref[cr] - jnp.int32(1)
+            loads_ref[best_r] = loads_ref[best_r] + jnp.int32(1)
+            act_k_ref[i] = best_k
+
+        return None
+
+    def _collect(i, cnt):
+        e = act_e_ref[i]
+        ck = act_k_ref[i]
+        is_mine = owners_flat_ref[e * r_cnt + ck] == my_rank
+
+        @pl.when(is_mine)
+        def _rec():
+            active_ids_ref[cnt] = ck * n_prim + (e - (e // n_prim) * n_prim)
+
+        return cnt + is_mine.astype(jnp.int32)
+
+    def _run_pass2_and_collect():
+        lax.fori_loop(0, n_act, _pass2, None)
+        return lax.fori_loop(0, n_act, _collect, jnp.int32(0))
+
+    count = lax.cond(
+        n_act > 0, _run_pass2_and_collect, lambda: jnp.int32(0)
+    )
+    _run_vmem_moe_active_loop(
+        count,
+        x_ref,
+        coeff_ref,
+        norm_scale_ref,
+        w1_hbm,
+        s1_hbm,
+        w2_hbm,
+        s2_hbm,
+        out_ref,
+        w1_buf,
+        s1_buf,
+        w2_buf,
+        s2_buf,
+        y_e_ref,
+        out_acc_ref,
+        active_ids_ref,
+        sem_ref,
+        m=m,
+        h=h,
+        inter=inter,
+        ib=ib,
+        tk=tk,
+        tn2=tn2,
+        eps=eps,
+    )
+
+
+def can_use_ergo_small_batch_vmem_moe(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2_bias: jax.Array | None,
+    expert_output_norm_scale: jax.Array | None,
+    *,
+    activation: str,
+    rhs_quant_dtype: jnp.dtype | None,
+) -> bool:
+    """Check whether Ergo small-batch VMEM MoE (T <= 16, MXFP8/MXFP4) applies."""
+    if not _ERGO_SMALL_BATCH_VMEM_MOE:
+        return False
+    if activation != "relu2_no_mul" or expert_output_norm_scale is None:
+        return False
+    if w1_bias is not None or w2_bias is not None:
+        return False
+    if w1_scale is None or w2_scale is None:
+        return False
+    if w1_scale.dtype != jnp.uint8 or w2_scale.dtype != jnp.uint8:
+        return False
+    if w1_scale.ndim != 3 or w2_scale.ndim != 3:
+        return False
+    if hidden_states.dtype != jnp.bfloat16 or hidden_states.ndim != 2:
+        return False
+    if rhs_quant_dtype not in (None, jnp.float8_e4m3fn, jnp.float4_e2m1fn):
+        return False
+    if w1.dtype not in (jnp.float8_e4m3fn, jnp.float4_e2m1fn) or w2.dtype != w1.dtype:
+        return False
+    m, h = hidden_states.shape
+    e, k1, inter = w1.shape
+    if not (0 < m <= _ERGO_VMEM_MOE_MAX_TOKENS and 0 < e <= 128):
+        return False
+    if k1 != h or w2.shape != (e, inter, h):
+        return False
+    if expert_output_norm_scale.shape != (e, h):
+        return False
+    if h % 1024 != 0 or inter % 1024 != 0:
+        return False
+    if w1_scale.shape != (e, h // 32, inter) or w2_scale.shape != (e, inter // 32, h):
+        return False
+    try:
+        tpu_info = pltpu.get_tpu_info()
+    except ValueError:
+        return False
+    w_bits = jax.dtypes.itemsize_bits(w1.dtype)
+    ib = min(_ERGO_VMEM_MOE_IB, inter)
+    if inter % ib != 0 or ib % 32 != 0:
+        return False
+    m_pad = max(16, -(-m // 16) * 16)
+    # 2-slot ring: 2 * (w1[H,ib] + w2[ib,H] + s1[H/32,ib] + s2[ib/32,H])
+    # + [E,H] f32 norm scale + per-row x/y/out_acc + 6 MB headroom.
+    req = (
+        2 * (h * ib + ib * h) * w_bits // 8
+        + 2 * ((h // 32) * ib + (ib // 32) * h)
+        + e * h * 4
+        + m_pad * (h * 10)
+        + 6 * 1024 * 1024
+    )
+    return req <= int(tpu_info.vmem_capacity_bytes * 0.85)
+
+
+def ergo_small_batch_vmem_moe(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array,
+    w2_scale: jax.Array,
+    topk_weights: jax.Array,
+    local_ids: jax.Array,
+    expert_output_norm_scale: jax.Array,
+    eps: float,
+    *,
+    interpret: bool = False,
+    ep_num_replicas: int = 1,
+    ep_size: int = 1,
+    my_ep_rank: jax.Array | None = None,
+) -> jax.Array:
+    """Execute Ergo small-batch VMEM MoE (MXFP8/MXFP4) without permutation.
+
+    When ``ep_num_replicas > 1``, ``local_ids`` must carry **global** expert IDs
+    ``[0, ep_size * n_prim)`` (identical across all EP ranks), ``my_ep_rank``
+    carries this rank's traced scalar EP rank, and ``w1/w2/scales/norm_scale``
+    hold ``n_prim * ep_num_replicas`` orthogonal replicated experts. Every rank
+    runs an identical 2-pass SMEM deterministic R-choice assignment inside the
+    kernel (~0.5 us scalar core, zero extra ICI).
+    """
+    num_tokens, h = hidden_states.shape
+    experts, _, inter = w1.shape
+    m = max(16, -(-num_tokens // 16) * 16)
+    e_pad = 128
+    ib = min(_ERGO_VMEM_MOE_IB, inter)
+    tk = min(1024, h)
+    tn2 = min(1024, h)
+
+    x_pad = jnp.pad(hidden_states, ((0, m - num_tokens), (0, 0)))
+    # 2D [E_pad, H] f32: E rows padded to sublane multiple of 8 for Mosaic VMEM
+    # alignment (no-op for E=8, 16, 24, 32).
+    norm_scale_2d = expert_output_norm_scale.astype(jnp.float32)
+    e_norm_pad = max(8, -(-experts // 8) * 8)
+    if e_norm_pad > experts:
+        norm_scale_2d = jnp.pad(norm_scale_2d, ((0, e_norm_pad - experts), (0, 0)))
+
+    if interpret:
+        vmem_limit = None
+    else:
+        vmem_limit = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.85)
+
+    compiler_params = (
+        pltpu.CompilerParams(
+            vmem_limit_bytes=vmem_limit,
+            disable_bounds_checks=True,
+        )
+        if vmem_limit is not None
+        else None
+    )
+    base_in_specs = [
+        pl.BlockSpec(memory_space=pltpu.VMEM),
+        pl.BlockSpec(memory_space=pltpu.VMEM),
+        pl.BlockSpec(memory_space=pltpu.VMEM),
+        pl.BlockSpec(memory_space=pltpu.HBM),
+        pl.BlockSpec(memory_space=pltpu.HBM),
+        pl.BlockSpec(memory_space=pltpu.HBM),
+        pl.BlockSpec(memory_space=pltpu.HBM),
+    ]
+    base_scratch = [
+        pltpu.VMEM((2, h, ib), w1.dtype),
+        pltpu.VMEM((2, h // 32, ib), jnp.uint8),
+        pltpu.VMEM((2, ib, h), w2.dtype),
+        pltpu.VMEM((2, ib // 32, h), jnp.uint8),
+        pltpu.VMEM((m, h), jnp.float32),
+        pltpu.VMEM((m, h), jnp.float32),
+        pltpu.SMEM((experts,), jnp.int32),
+        pltpu.SemaphoreType.DMA((2, 4)),
+    ]
+
+    if ep_num_replicas > 1:
+        assert my_ep_rank is not None
+        assert experts % ep_num_replicas == 0
+        n_prim = experts // ep_num_replicas
+        e_tot = n_prim * ep_size
+        shifts = build_ergo_replica_shifts(e_tot, ep_size, ep_num_replicas)
+        owners = build_ergo_replica_owners(e_tot, ep_size, ep_num_replicas)
+        owners_flat = jnp.asarray(
+            [owners[e][k] for e in range(e_tot) for k in range(ep_num_replicas)],
+            dtype=jnp.int32,
+        )
+        shifts_flat = jnp.asarray(
+            [shifts[k][j] for k in range(ep_num_replicas) for j in range(n_prim)],
+            dtype=jnp.int32,
+        )
+        j_flat = jnp.asarray(
+            [j for _ in range(ep_num_replicas) for j in range(n_prim)],
+            dtype=jnp.int32,
+        )
+        rank_scalar = my_ep_rank.reshape(()).astype(jnp.int32)
+        rank_1d = rank_scalar[None]
+        my_expert_ids = (
+            (rank_scalar + ep_size - shifts_flat) % ep_size
+        ) * n_prim + j_flat
+
+        valid = (local_ids >= 0) & (local_ids < e_tot) & (topk_weights != 0)
+        safe_ids = jnp.where(valid, local_ids, 0)
+        safe_w = jnp.where(valid, topk_weights.astype(jnp.float32), 0.0)
+        match = valid[:, :, None] & (
+            safe_ids[:, :, None] == my_expert_ids[None, None, :]
+        )
+        coeff = jnp.sum(jnp.where(match, safe_w[:, :, None], 0.0), axis=1)
+        global_active = jnp.any(
+            valid[:, :, None]
+            & (
+                safe_ids[:, :, None]
+                == jnp.arange(e_tot, dtype=jnp.int32)[None, None, :]
+            ),
+            axis=(0, 1),
+        ).astype(jnp.int32)
+        coeff_pad = jnp.pad(coeff, ((0, m - num_tokens), (0, e_pad - experts)))
+        out_pad = pl.pallas_call(
+            functools.partial(
+                _ergo_replicated_vmem_moe_kernel,
+                m=m,
+                h=h,
+                inter=inter,
+                ib=ib,
+                tk=tk,
+                tn2=tn2,
+                eps=float(eps),
+                ep_size=ep_size,
+                n_prim=n_prim,
+                r_cnt=ep_num_replicas,
+            ),
+            out_shape=jax.ShapeDtypeStruct((m, h), jnp.bfloat16),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=3,
+                in_specs=base_in_specs,
+                out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+                scratch_shapes=[
+                    *base_scratch,
+                    pltpu.SMEM((ep_size,), jnp.int32),
+                    pltpu.SMEM((e_tot,), jnp.int32),
+                    pltpu.SMEM((e_tot,), jnp.int32),
+                ],
+            ),
+            compiler_params=compiler_params,
+            interpret=interpret,
+            name=(
+                f"ergo_rep_vmem_moe_r{ep_num_replicas}_ep{ep_size}"
+                f"_e{experts}_h{h}_i{inter}"
+            ),
+        )(
+            global_active,
+            owners_flat,
+            rank_1d,
+            x_pad,
+            coeff_pad,
+            norm_scale_2d,
+            w1,
+            w1_scale,
+            w2,
+            w2_scale,
+        )
+        return out_pad[:num_tokens]
+
+    valid = (local_ids >= 0) & (local_ids < experts) & (topk_weights != 0)
+    safe_ids = jnp.where(valid, local_ids, 0)
+    safe_w = jnp.where(valid, topk_weights.astype(jnp.float32), 0.0)
+    onehot = jax.nn.one_hot(safe_ids, experts, dtype=jnp.float32)
+    coeff = (onehot * safe_w[..., None]).sum(axis=1)  # [num_tokens, experts]
+    active = jnp.any(
+        valid[:, :, None]
+        & (safe_ids[:, :, None] == jnp.arange(experts, dtype=jnp.int32)[None, None, :]),
+        axis=(0, 1),
+    ).astype(jnp.int32)
+    coeff_pad = jnp.pad(coeff, ((0, m - num_tokens), (0, e_pad - experts)))
+
+    out_pad = pl.pallas_call(
+        functools.partial(
+            _ergo_small_batch_vmem_moe_kernel,
+            m=m,
+            h=h,
+            inter=inter,
+            experts=experts,
+            ib=ib,
+            tk=tk,
+            tn2=tn2,
+            eps=float(eps),
+        ),
+        out_shape=jax.ShapeDtypeStruct((m, h), jnp.bfloat16),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=base_in_specs,
+            out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+            scratch_shapes=base_scratch,
+        ),
+        compiler_params=compiler_params,
+        interpret=interpret,
+        name=f"ergo_small_batch_vmem_moe_e{experts}_h{h}_i{inter}",
+    )(active, x_pad, coeff_pad, norm_scale_2d, w1, w1_scale, w2, w2_scale)
+    return out_pad[:num_tokens]
+
+
 def moe_gmm(
     x: jax.Array,
     w1: jax.Array,
@@ -520,6 +1845,9 @@ def moe_gmm(
     use_sparse_core: bool,
     onehot_moe_permute_threshold: int = 0,
     rhs_quant_dtype: jnp.dtype | None = None,
+    expert_output_norm_scale: jax.Array | None = None,
+    expert_output_norm_eps: float = 1e-12,
+    expected_m: int | None = None,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
@@ -540,11 +1868,11 @@ def moe_gmm(
             group_sizes,
             group_offset,
             zero_initialize=False,
-            fuse_act=None,
+            fuse_act="relu2_no_mul",
             preferred_element_type=x.dtype,
             rhs_quant_dtype=rhs_quant_dtype,
+            expected_m=expected_m,
         )
-        gmm1_res = jnp.square(jax.nn.relu(gmm1_res.astype(jnp.float32))).astype(x.dtype)
     else:
         gmm1_res = gmm_wrapper(
             x,
@@ -556,6 +1884,7 @@ def moe_gmm(
             zero_initialize=False,
             fuse_act=activation,
             rhs_quant_dtype=rhs_quant_dtype,
+            expected_m=expected_m,
         )
     packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
     gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
@@ -573,7 +1902,15 @@ def moe_gmm(
         zero_initialize=False,
         preferred_element_type=x.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
+        expected_m=expected_m,
     )
+    if expert_output_norm_scale is not None:
+        gmm2_res = expert_major_rms_norm(
+            gmm2_res,
+            expert_output_norm_scale,
+            group_sizes,
+            expert_output_norm_eps,
+        )
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
     use_local_ragged_combine = (
@@ -760,6 +2097,9 @@ def moe_gmm_rows(
         "skip_padded_tokens",
         "topk_weights_float32",
         "return_rows",
+        "expert_output_norm_eps",
+        "ep_num_replicas",
+        "ep_size",
     ),
 )
 def fused_moe_func(
@@ -774,6 +2114,7 @@ def fused_moe_func(
     topk_ids: jax.Array,
     experts_start: jax.Array | None = None,
     row_info: jax.Array | None = None,
+    expert_output_norm_scale: jax.Array | None = None,
     topk: int = 1,
     activation: str = "silu",
     use_ep: bool = False,
@@ -783,6 +2124,9 @@ def fused_moe_func(
     skip_padded_tokens: bool = False,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    expert_output_norm_eps: float = 1e-12,
+    ep_num_replicas: int = 1,
+    ep_size: int = 1,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -809,10 +2153,10 @@ def fused_moe_func(
     """
 
     # Convert 3D scale [experts, blocks, N] to 4D [experts, blocks, 1, N]
-    # expected by gmm_v2.
-    if w1_scale is not None and w1_scale.ndim == 3:
+    # expected by gmm_v2, except compact uint8 scales which stay 3D.
+    if w1_scale is not None and w1_scale.ndim == 3 and w1_scale.dtype != jnp.uint8:
         w1_scale = jnp.expand_dims(w1_scale, 2)
-    if w2_scale is not None and w2_scale.ndim == 3:
+    if w2_scale is not None and w2_scale.ndim == 3 and w2_scale.dtype != jnp.uint8:
         w2_scale = jnp.expand_dims(w2_scale, 2)
 
     num_tokens, hidden_size = hidden_states.shape
@@ -842,9 +2186,65 @@ def fused_moe_func(
         hidden_states = jnp.where(jnp.isfinite(hidden_states), hidden_states, 0)
         topk_weights = jnp.where(jnp.isfinite(topk_weights), topk_weights, 0)
 
+    if (
+        ep_num_replicas > 1
+        and use_ep
+        and experts_start is not None
+        and ep_size > 1
+    ):
+        n_prim = w1.shape[0] // ep_num_replicas
+        if (
+            row_info is None
+            and not return_rows
+            and expert_output_norm_scale is not None
+            and num_tokens <= _ERGO_EXPERT_REPLICAS_MAX_TOKENS
+            and can_use_ergo_small_batch_vmem_moe(
+                hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                w1_bias,
+                w2_bias,
+                expert_output_norm_scale,
+                activation=activation,
+                rhs_quant_dtype=rhs_quant_dtype,
+            )
+        ):
+            logger.info_once(
+                "Selected Ergo replicated load-balanced VMEM MoE kernel "
+                "(replicas=%d, ep_size=%d, local_e=%d)",
+                ep_num_replicas,
+                ep_size,
+                w1.shape[0],
+            )
+            assert w1_scale is not None and w2_scale is not None
+            my_ep_rank = experts_start // jnp.int32(n_prim)
+            return ergo_small_batch_vmem_moe(
+                hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                topk_weights,
+                topk_ids,
+                expert_output_norm_scale,
+                expert_output_norm_eps,
+                ep_num_replicas=ep_num_replicas,
+                ep_size=ep_size,
+                my_ep_rank=my_ep_rank,
+            )
+        # Large buckets route ONLY to primary [0..n_prim) experts without slicing
+        # w1/w2 (XLA materializes w1[:n_prim] as a 59.4 ms/step 18 GB HBM copy!).
+        # Replica slots [n_prim..n_prim*R) receive group_sizes==0 and are skipped
+        # with zero DMA and zero compute by vmem_moe, gmm_v2, and expert_major_rms_norm.
+        active_local_experts = n_prim
+    else:
+        active_local_experts = w1.shape[0]
+
     if use_ep and experts_start is not None:
         local_ids = topk_ids - experts_start
-        valid = (local_ids >= 0) & (local_ids < w1.shape[0])
+        valid = (local_ids >= 0) & (local_ids < active_local_experts)
         topk_weights = jnp.where(valid, topk_weights, jnp.zeros_like(topk_weights))
         topk_ids = jnp.where(valid, local_ids, jnp.full_like(local_ids, -1))
 
@@ -857,6 +2257,38 @@ def fused_moe_func(
     if (
         row_info is None
         and not return_rows
+        and expert_output_norm_scale is not None
+        and can_use_ergo_small_batch_vmem_moe(
+            hidden_states,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            w1_bias,
+            w2_bias,
+            expert_output_norm_scale,
+            activation=activation,
+            rhs_quant_dtype=rhs_quant_dtype,
+        )
+    ):
+        logger.info_once("Selected Ergo small-batch no-permute VMEM MoE kernel")
+        assert w1_scale is not None and w2_scale is not None
+        return ergo_small_batch_vmem_moe(
+            hidden_states,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            topk_weights,
+            topk_ids,
+            expert_output_norm_scale,
+            expert_output_norm_eps,
+        )
+
+    if (
+        row_info is None
+        and not return_rows
+        and expert_output_norm_scale is None
         and 0 < num_tokens <= _DENSE_EXPERT_THRESHOLD
         and can_use_dense_expert(
             hidden_states,
@@ -934,5 +2366,482 @@ def fused_moe_func(
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=rhs_quant_dtype,
+        expert_output_norm_scale=expert_output_norm_scale,
+        expert_output_norm_eps=expert_output_norm_eps,
+        expected_m=(
+            max(1, (num_tokens * topk + ep_size - 1) // ep_size)
+            if use_ep and ep_size > 1
+            else None
+        ),
     )
     return x[:num_tokens, :hidden_size]
+
+
+def _quantize_rows_fp8_block(
+    x: jax.Array, block_size: int = 128
+) -> tuple[jax.Array, jax.Array]:
+    """Quantize ``[M, H]`` BF16 rows into blockwise E4M3 (bitcast ``int8``) + BF16 scales."""
+    m, h = x.shape
+    nb = h // block_size
+    xb = x.reshape(m, nb, block_size).astype(jnp.float32)
+    amax = jnp.max(jnp.abs(xb), axis=-1)
+    fp8_max = jnp.float32(jnp.finfo(jnp.float8_e4m3fn).max)
+    scale = jnp.maximum(amax / fp8_max, jnp.float32(1e-12)).astype(jnp.bfloat16)
+    inv_scale = (jnp.float32(1.0) / scale.astype(jnp.float32))[..., None]
+    q = jnp.clip(xb * inv_scale, -fp8_max, fp8_max).astype(jnp.float8_e4m3fn)
+    return lax.bitcast_convert_type(q.reshape(m, h), jnp.int8), scale
+
+
+def _dequantize_rows_fp8_block(
+    q_i8: jax.Array,
+    scale: jax.Array,
+    out_dtype: jnp.dtype,
+    block_size: int = 128,
+) -> jax.Array:
+    """Inverse of ``_quantize_rows_fp8_block``."""
+    m, h = q_i8.shape
+    nb = h // block_size
+    q_f32 = lax.bitcast_convert_type(q_i8, jnp.float8_e4m3fn).astype(jnp.float32)
+    return (
+        q_f32.reshape(m, nb, block_size) * scale.astype(jnp.float32)[..., None]
+    ).reshape(m, h).astype(out_dtype)
+
+
+def _quantize_prefix_fp8_block(
+    x: jax.Array,
+    valid_count: jax.Array,
+    block_size: int = 128,
+    block_m: int = 256,
+) -> tuple[jax.Array, jax.Array]:
+    """Quantize only the first ``valid_count`` rows of ``x`` to blockwise E4M3.
+
+    Avoids spending VPU/HBM bandwidth on the padded tail of ``[cap, H]``
+    ``ragged_all_to_all`` buffers when ``total_recv << cap`` (e.g. 4K of 32K).
+    Rows at index ``>= ceil(valid_count / block_m) * block_m`` stay zero/one
+    and are never read by ``ragged_all_to_all``.
+    """
+    m, h = x.shape
+    if m <= block_m or m % block_m != 0:
+        return _quantize_rows_fp8_block(x, block_size=block_size)
+    nb = h // block_size
+    vc = jnp.clip(valid_count.reshape(()).astype(jnp.int32), 0, m)
+    nblk = (vc + jnp.int32(block_m - 1)) // jnp.int32(block_m)
+    q0 = jnp.zeros((m, h), dtype=jnp.int8)
+    s0 = jnp.ones((m, nb), dtype=jnp.bfloat16)
+
+    def _body(bi, carry):
+        q_acc, s_acc = carry
+        row = bi * jnp.int32(block_m)
+        xb = lax.dynamic_slice(x, (row, 0), (block_m, h))
+        qb, sb = _quantize_rows_fp8_block(xb, block_size=block_size)
+        q_acc = lax.dynamic_update_slice(q_acc, qb, (row, 0))
+        s_acc = lax.dynamic_update_slice(s_acc, sb, (row, 0))
+        return q_acc, s_acc
+
+    return lax.fori_loop(jnp.int32(0), nblk, _body, (q0, s0))
+
+
+def _dequantize_prefix_fp8_block(
+    q_i8: jax.Array,
+    scale: jax.Array,
+    valid_count: jax.Array,
+    out_dtype: jnp.dtype,
+    block_size: int = 128,
+    block_m: int = 256,
+) -> jax.Array:
+    """Dequantize only the first ``valid_count`` rows of ``(q_i8, scale)``."""
+    m, h = q_i8.shape
+    if m <= block_m or m % block_m != 0:
+        return _dequantize_rows_fp8_block(
+            q_i8, scale, out_dtype, block_size=block_size
+        )
+    nb = h // block_size
+    vc = jnp.clip(valid_count.reshape(()).astype(jnp.int32), 0, m)
+    nblk = (vc + jnp.int32(block_m - 1)) // jnp.int32(block_m)
+    out0 = jnp.zeros((m, h), dtype=out_dtype)
+
+    def _body(bi, out_acc):
+        row = bi * jnp.int32(block_m)
+        qb = lax.dynamic_slice(q_i8, (row, 0), (block_m, h))
+        sb = lax.dynamic_slice(scale, (row, 0), (block_m, nb))
+        ob = _dequantize_rows_fp8_block(qb, sb, out_dtype, block_size=block_size)
+        return lax.dynamic_update_slice(out_acc, ob, (row, 0))
+
+    return lax.fori_loop(jnp.int32(0), nblk, _body, out0)
+
+
+def ergo_ep_ragged_a2a_moe_body(
+    x_sp: jax.Array,
+    w_sp: jax.Array,
+    ids_sp: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    norm_scale: jax.Array,
+    *,
+    axis_name: str,
+    ep_size: int,
+    ep_to_mesh: tuple[int, ...],
+    eps: float = 1e-12,
+    cap_factor: int = 8,
+    use_sparse_core: bool = True,
+    fp8_mode: int = 0,
+    fp8_block_size: int = 128,
+    ep_num_replicas: int = 1,
+    my_ep_rank: jax.Array | None = None,
+    submesh_r2: bool | None = None,
+) -> jax.Array:
+    """Token-routed EP MoE via symmetric ``jax.lax.ragged_all_to_all``.
+
+    Designed to be wrapped in ``jax.shard_map(..., mesh=ep_mesh)`` over all
+    ``ep_size`` ranks with sequence-parallel token slices ``x_sp [t_sp, H]``
+    (zero duplicate tokens across TP ranks). Cuts ``DP=16 x TP=2`` prefill ICI
+    bytes by ~3.87x in BF16 (``fp8_mode=0``); ``fp8_mode=1`` adds block-128
+    E4M3 dispatch (-24% total bytes); ``fp8_mode=2`` adds E4M3 dispatch +
+    combine (-48.5% total bytes).
+    """
+    if w1_scale is not None and w1_scale.ndim == 3 and w1_scale.dtype != jnp.uint8:
+        w1_scale = jnp.expand_dims(w1_scale, 2)
+    if w2_scale is not None and w2_scale.ndim == 3 and w2_scale.dtype != jnp.uint8:
+        w2_scale = jnp.expand_dims(w2_scale, 2)
+
+    t_sp, hidden_size = x_sp.shape
+    use_fp8_dispatch = (
+        fp8_mode >= 1
+        and x_sp.dtype == jnp.bfloat16
+        and hidden_size % fp8_block_size == 0
+    )
+    use_fp8_combine = (
+        fp8_mode >= 2
+        and x_sp.dtype == jnp.bfloat16
+        and hidden_size % fp8_block_size == 0
+    )
+    top_k = ids_sp.shape[1]
+    local_e = w1.shape[0]
+    n_prim = local_e // ep_num_replicas
+    e_tot = ep_size * n_prim
+    m_local = t_sp * top_k
+    use_submesh_r2 = (
+        ep_num_replicas == 2
+        and ep_size >= 2
+        and ep_size % 2 == 0
+        and my_ep_rank is not None
+        and (_env_ergo_ep_submesh_r2() if submesh_r2 is None else bool(submesh_r2))
+    )
+    grp_size = ep_size // 2 if use_submesh_r2 else ep_size
+    # Respect explicit cap_factor on both EP=16 and EP=32 (avoid clamping up to
+    # ep_size * t_sp = 4 * m_local on EP=32 when the caller requests cap_factor=2..3).
+    cap = min(grp_size * m_local, max(cap_factor * m_local, m_local))
+
+    ids_flat = ids_sp.reshape(-1).astype(jnp.int32)
+    w_flat = w_sp.reshape(-1).astype(jnp.float32)
+    valid = (ids_flat >= 0) & (ids_flat < e_tot) & (w_flat != 0.0)
+    safe_ids = jnp.where(valid, ids_flat, 0)
+
+    ep_to_mesh_arr = jnp.asarray(ep_to_mesh, dtype=jnp.int32)
+    a2a_groups: list[list[int]] | None = None
+    if use_submesh_r2:
+        # Mirror-replicated half-cubes (e.g. two 2x2x2 EP=16 cubes inside 2x2x4):
+        # 100% of routes stay inside the caller's own half-cube -> 0 bytes and
+        # 0 collective barriers cross the unwrapped center Z-cut (2x bisection BW!).
+        half_ep = grp_size
+        g0 = sorted(ep_to_mesh[r] for r in range(half_ep))
+        g1 = sorted(ep_to_mesh[r] for r in range(half_ep, ep_size))
+        a2a_groups = [g0, g1]
+        mesh_to_slot = {m: i for i, m in enumerate(g0)}
+        mesh_to_slot.update({m: i for i, m in enumerate(g1)})
+        ep_to_slot_arr = jnp.asarray(
+            [mesh_to_slot[ep_to_mesh[r]] for r in range(ep_size)], dtype=jnp.int32
+        )
+        r_me = my_ep_rank.reshape(()).astype(jnp.int32)
+        my_half = r_me // jnp.int32(half_ep)
+        my_slot = ep_to_slot_arr[r_me]
+        prim_owner = safe_ids // jnp.int32(n_prim)
+        in_my_half = (prim_owner // jnp.int32(half_ep)) == my_half
+        target_ep = jnp.where(
+            in_my_half, prim_owner, (prim_owner + jnp.int32(half_ep)) % jnp.int32(ep_size)
+        )
+        dst_slot = ep_to_slot_arr[target_ep]
+        dst_local_e = jnp.where(
+            in_my_half, safe_ids % n_prim, n_prim + (safe_ids % n_prim)
+        )
+    elif ep_num_replicas > 1:
+        # Deterministic 1/R hot-expert load split across orthogonal owner ranks
+        # (zero extra ICI; cuts 23x prefill hot-expert skew by R and allows
+        # smaller CAP_FACTOR with exact per-token RMSNorm semantics!).
+        rank_off = (
+            my_ep_rank.reshape(()).astype(jnp.int32)
+            if my_ep_rank is not None
+            else jnp.int32(0)
+        )
+        rep_k = (
+            (jnp.arange(m_local, dtype=jnp.int32) // top_k) + rank_off
+        ) % ep_num_replicas
+        owners_arr = jnp.asarray(
+            build_ergo_replica_owners(e_tot, ep_size, ep_num_replicas), dtype=jnp.int32
+        )
+        dst_slot = ep_to_mesh_arr[owners_arr[safe_ids, rep_k]]
+        dst_local_e = rep_k * n_prim + (safe_ids % n_prim)
+    else:
+        dst_slot = ep_to_mesh_arr[safe_ids // local_e]
+        dst_local_e = safe_ids % local_e
+
+    use_no_local_e_ra2a = os.environ.get(
+        "ERGO_EP_RAGGED_A2A_NO_LOCAL_E_RA2A", "1"
+    ).strip().lower() not in ("", "0", "false", "no", "off")
+
+    # 1. Sort local routes by destination rank slot (and local expert when
+    # eliminating the 1D dispatch_local_e ragged_all_to_all, which XLA pads
+    # 128x to s32[cap,1,128]); invalid/padded routes go last.
+    if use_no_local_e_ra2a:
+        num_slot_e = grp_size * local_e
+        pair_key = dst_slot * local_e + dst_local_e
+        sort_key = jnp.where(valid, pair_key, num_slot_e)
+        perm = jnp.argsort(sort_key, stable=False)
+        src_tok = perm // top_k
+        safe_pair = jnp.where(valid, pair_key, 0)
+        send_e_counts = (
+            jnp.zeros((num_slot_e,), dtype=jnp.int32)
+            .at[safe_pair]
+            .add(valid.astype(jnp.int32))
+            .reshape(grp_size, local_e)
+        )
+        send_sizes = jnp.sum(send_e_counts, axis=1, dtype=jnp.int32)
+    else:
+        sort_key = jnp.where(valid, dst_slot, grp_size)
+        perm = jnp.argsort(sort_key, stable=False)
+        src_tok = perm // top_k
+        send_local_e = dst_local_e[perm]
+        send_sizes = jnp.sum(
+            jax.nn.one_hot(dst_slot, grp_size, dtype=jnp.int32)
+            * valid[:, None].astype(jnp.int32),
+            axis=0,
+        )
+    input_offsets = jnp.cumsum(send_sizes, dtype=jnp.int32) - send_sizes
+
+    # 2. Single metadata all_gather replacing 4 dependent all_to_all barriers
+    # (and, when use_no_local_e_ra2a=True, also replacing the 128x-padded
+    # s32[cap,1,128] dispatch_local_e ragged_all_to_all + slice_reduce_fusion).
+    # Avoid jax.lax.axis_index (emits partitionId, unsupported by torch_tpu SPMD).
+    if not use_submesh_r2:
+        if my_ep_rank is not None:
+            my_slot = ep_to_mesh_arr[my_ep_rank.reshape(()).astype(jnp.int32)]
+        else:
+            my_slot = jax.lax.axis_index(axis_name)
+    if use_no_local_e_ra2a:
+        if a2a_groups is not None:
+            all_e_counts = jax.lax.all_gather(
+                send_e_counts,
+                axis_name=axis_name,
+                axis=0,
+                axis_index_groups=a2a_groups,
+            )
+        else:
+            all_e_counts = jax.lax.all_gather(
+                send_e_counts, axis_name=axis_name, axis=0
+            )
+        all_send = jnp.sum(all_e_counts, axis=2, dtype=jnp.int32)
+    elif a2a_groups is not None:
+        all_send = jax.lax.all_gather(
+            send_sizes, axis_name=axis_name, axis=0, axis_index_groups=a2a_groups
+        )
+    else:
+        all_send = jax.lax.all_gather(send_sizes, axis_name=axis_name, axis=0)
+    all_in_off = jnp.cumsum(all_send, axis=1, dtype=jnp.int32) - all_send
+    all_recv_off_raw = jnp.cumsum(all_send, axis=0, dtype=jnp.int32) - all_send
+    all_recv_off = jnp.minimum(all_recv_off_raw, jnp.int32(cap))
+    all_safe = jnp.maximum(
+        jnp.int32(0), jnp.minimum(all_send, jnp.int32(cap) - all_recv_off)
+    )
+    recv_offsets = all_recv_off[:, my_slot]
+    safe_recv_sizes = all_safe[:, my_slot]
+    output_offsets = all_recv_off[my_slot, :]
+    safe_send_sizes = all_safe[my_slot, :]
+    combine_output_offsets = all_in_off[:, my_slot]
+    total_recv = jnp.sum(safe_recv_sizes, dtype=jnp.int32)
+
+    def _ra2a(op, out, io, ss, oo, rs):
+        if a2a_groups is not None:
+            return jax.lax.ragged_all_to_all(
+                op, out, io, ss, oo, rs, axis_name=axis_name, axis_index_groups=a2a_groups
+            )
+        return jax.lax.ragged_all_to_all(op, out, io, ss, oo, rs, axis_name=axis_name)
+
+    # 3. Dispatch only routed tokens to owning EP ranks.
+    if use_fp8_dispatch:
+        # Quantize once per unique token (t_sp) before top-k gather (8x less work).
+        x_q, x_s = _quantize_rows_fp8_block(x_sp, block_size=fp8_block_size)
+        nb = hidden_size // fp8_block_size
+        recv_x_q = _ra2a(
+            x_q[src_tok],
+            jnp.zeros((cap, hidden_size), dtype=jnp.int8),
+            input_offsets,
+            safe_send_sizes,
+            output_offsets,
+            safe_recv_sizes,
+        )
+        recv_x_s = _ra2a(
+            x_s[src_tok],
+            jnp.ones((cap, nb), dtype=jnp.bfloat16),
+            input_offsets,
+            safe_send_sizes,
+            output_offsets,
+            safe_recv_sizes,
+        )
+        recv_x = _dequantize_prefix_fp8_block(
+            recv_x_q,
+            recv_x_s,
+            total_recv,
+            x_sp.dtype,
+            block_size=fp8_block_size,
+        )
+    else:
+        recv_x = _ra2a(
+            x_sp[src_tok],
+            jnp.zeros((cap, hidden_size), dtype=x_sp.dtype),
+            input_offsets,
+            safe_send_sizes,
+            output_offsets,
+            safe_recv_sizes,
+        )
+    cap_iota = jnp.arange(cap, dtype=jnp.int32)
+    recv_valid = cap_iota < total_recv
+    if use_no_local_e_ra2a:
+        # Reconstruct expert ids purely locally from the gathered [grp, local_e]
+        # counts while recv_x is in flight (zero extra ICI ragged_all_to_all!).
+        my_in_e = all_e_counts[:, my_slot, :]  # [grp_size, local_e]
+        in_e_start = jnp.cumsum(my_in_e, axis=1, dtype=jnp.int32) - my_in_e
+        safe_in_e = jnp.maximum(
+            jnp.int32(0),
+            jnp.minimum(my_in_e, safe_recv_sizes[:, None] - in_e_start),
+        )
+        ends_flat = jnp.cumsum(safe_in_e.reshape(-1), dtype=jnp.int32)
+        seg = jnp.searchsorted(ends_flat, cap_iota, side="right")
+        recv_local_e = seg % jnp.int32(local_e)
+    else:
+        recv_local_e = _ra2a(
+            send_local_e,
+            jnp.full((cap,), local_e, dtype=jnp.int32),
+            input_offsets,
+            safe_send_sizes,
+            output_offsets,
+            safe_recv_sizes,
+        )
+
+    # 4. Sort received rows by local expert [0..local_e), run GMM1(relu2)+GMM2+RMSNorm.
+    e_key = jnp.where(recv_valid, recv_local_e, local_e)
+
+    revert_e, counts_e = _counting_sort_positions(e_key, local_e + 1)
+    if revert_e is not None and counts_e is not None:
+        group_sizes = counts_e[:local_e]
+        fwd_e = jnp.zeros((cap,), dtype=jnp.int32).at[revert_e].set(
+            cap_iota, unique_indices=True
+        )
+    else:
+        fwd_e = jnp.argsort(e_key, stable=False)
+        revert_e = jnp.zeros((cap,), dtype=jnp.int32).at[fwd_e].set(
+            cap_iota, unique_indices=True
+        )
+        safe_e = jnp.where(recv_valid, recv_local_e, 0)
+        group_sizes = (
+            jax.nn.one_hot(safe_e, local_e, dtype=jnp.int32)
+            * recv_valid[:, None].astype(jnp.int32)
+        ).sum(axis=0)
+
+    if use_sparse_core:
+        sorted_x = ragged_gather_v2(
+            recv_x, fwd_e, jnp.array([0], dtype=jnp.int32), total_recv[None]
+        )
+    else:
+        sorted_x = recv_x[fwd_e]
+
+    group_offset = jnp.array([0], dtype=jnp.int32)
+    # sorted_x is statically sized to `cap = cap_factor * m_local`, while the
+    # expected valid row count per EP rank is `m_local = t_sp * top_k`. Pass
+    # `expected_m=m_local` so gmm_v2 picks decode bucket_base & streamed dequant
+    # for the true avg_g rather than the 3-8x inflated capacity pad.
+    gmm1_res = gmm_wrapper(
+        sorted_x,
+        w1,
+        w1_scale,
+        None,
+        group_sizes,
+        group_offset,
+        zero_initialize=False,
+        fuse_act="relu2_no_mul",
+        preferred_element_type=x_sp.dtype,
+        expected_m=m_local,
+    )
+    gmm2_res = gmm_wrapper(
+        gmm1_res,
+        w2,
+        w2_scale,
+        None,
+        group_sizes,
+        group_offset,
+        zero_initialize=False,
+        preferred_element_type=x_sp.dtype,
+        expected_m=m_local,
+    )
+    normed = expert_major_rms_norm(gmm2_res, norm_scale, group_sizes, eps)
+
+    if use_sparse_core:
+        out_recv = ragged_gather_v2(
+            normed, revert_e, jnp.array([0], dtype=jnp.int32), total_recv[None]
+        )
+    else:
+        out_recv = normed[revert_e]
+
+    # 5. Combine: transpose of dispatch ragged_all_to_all (combine_output_offsets
+    # was already derived locally from the single Step-2 metadata all_gather).
+    if use_fp8_combine:
+        nb = hidden_size // fp8_block_size
+        # Quantize only the valid prefix [0, total_recv); rows >= total_recv are
+        # never read by ragged_all_to_all (skips ~87.5% padded tail + where op).
+        out_q, out_s = _quantize_prefix_fp8_block(
+            out_recv,
+            total_recv,
+            block_size=fp8_block_size,
+        )
+        ret_q = _ra2a(
+            out_q,
+            jnp.zeros((m_local, hidden_size), dtype=jnp.int8),
+            recv_offsets,
+            safe_recv_sizes,
+            combine_output_offsets,
+            safe_send_sizes,
+        )
+        ret_s = _ra2a(
+            out_s,
+            jnp.ones((m_local, nb), dtype=jnp.bfloat16),
+            recv_offsets,
+            safe_recv_sizes,
+            combine_output_offsets,
+            safe_send_sizes,
+        )
+        returned = _dequantize_rows_fp8_block(
+            ret_q, ret_s, x_sp.dtype, block_size=fp8_block_size
+        )
+    else:
+        returned = _ra2a(
+            out_recv,
+            jnp.zeros((m_local, hidden_size), dtype=x_sp.dtype),
+            recv_offsets,
+            safe_recv_sizes,
+            combine_output_offsets,
+            safe_send_sizes,
+        )
+
+    # 6. Restore [t_sp, top_k, H] on owner rank and perform FP32 weighted sum.
+    inv_perm = jnp.zeros((m_local,), dtype=jnp.int32).at[perm].set(
+        jnp.arange(m_local, dtype=jnp.int32), unique_indices=True
+    )
+    rows_bf16 = returned[inv_perm].reshape(t_sp, top_k, hidden_size)
+    valid_2d = valid.reshape(t_sp, top_k)
+    weighted = jnp.where(
+        valid_2d[:, :, None],
+        rows_bf16.astype(jnp.float32) * w_sp[:, :, None].astype(jnp.float32),
+        0.0,
+    )
+    return jnp.sum(weighted, axis=1).astype(x_sp.dtype)

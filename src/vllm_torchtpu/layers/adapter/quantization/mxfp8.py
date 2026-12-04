@@ -28,6 +28,7 @@ so ``gmm_v2`` uses W8A8 FP8 MXU compute.
 from __future__ import annotations
 
 import math
+import os
 import zlib
 from typing import TYPE_CHECKING, cast
 
@@ -76,10 +77,23 @@ logger = init_logger(__name__)
 MXFP8_BLOCK_SIZE = 32
 
 
+def _use_compact_mxfp8_scales() -> bool:
+    val = os.environ.get("ERGO_MXFP8_COMPACT_SCALES")
+    if val is None or val == "":
+        return True
+    return val.strip().lower() not in ("0", "false", "no", "off")
+
+
 def _to_gmm_scale(scale_f32: torch.Tensor) -> torch.Tensor:
     """Convert ``[E, N, num_blocks]`` FP32 scales to ``gmm_v2`` layout
     ``[E, num_blocks, 1, N]``."""
     return fresh_buffer(scale_f32.movedim(-1, 1).unsqueeze(-2))
+
+
+def _to_compact_gmm_scale(scale_u8: torch.Tensor) -> torch.Tensor:
+    """Convert ``[E, N, num_blocks]`` UE8M0 uint8 scales to compact 3D
+    ``gmm_v2`` layout ``[E, num_blocks, N]`` (decoded to FP32 in VMEM)."""
+    return fresh_buffer(scale_u8.movedim(-1, 1).contiguous())
 
 
 def _requantize_mxfp8_weight(
@@ -236,41 +250,61 @@ class VllmMxFp8MoEMethod(TpuMoEActivationMixin, ModelOptMxFp8FusedMoE):
 
         w13_weight_raw = layer.w13_weight.data
         w2_weight_raw = layer.w2_weight.data
-        w13_scale_f32 = e8m0_to_fp32_bits(layer.w13_weight_scale.data)
-        w2_scale_f32 = e8m0_to_fp32_bits(layer.w2_weight_scale.data)
+        w13_scale_raw = layer.w13_weight_scale.data
+        w2_scale_raw = layer.w2_weight_scale.data
 
         if activation_str == "swigluoai":
             w13_weight_raw = torch.cat(
                 [w13_weight_raw[:, ::2, :], w13_weight_raw[:, 1::2, :]], dim=1
             ).contiguous()
-            w13_scale_f32 = torch.cat(
-                [w13_scale_f32[:, ::2, :], w13_scale_f32[:, 1::2, :]], dim=1
+            w13_scale_raw = torch.cat(
+                [w13_scale_raw[:, ::2, :], w13_scale_raw[:, 1::2, :]], dim=1
             ).contiguous()
 
         requant_block = (
             envs.ERGO_MXFP8_REQUANT_BLOCK_SIZE or envs.MOE_REQUANTIZE_BLOCK_SIZE
         )
+        # Compact 3D uint8 UE8M0 scales require num_blocks to be a multiple of
+        # TPU uint8 sublane tiling (32 on v7x/v6e, 16 on v5) so gmm_v2 can tile
+        # K without padding. Keep 4x smaller HBM footprint and lossless decode.
+        can_compact = (
+            requant_block is None
+            and _use_compact_mxfp8_scales()
+            and w13_scale_raw.dtype == torch.uint8
+            and w2_scale_raw.dtype == torch.uint8
+            and w13_scale_raw.shape[-1] % 32 == 0
+            and w2_scale_raw.shape[-1] % 32 == 0
+        )
         if requant_block is not None:
-            w13_weight, w13_scale_4d = _requantize_mxfp8_weight(
+            w13_scale_f32 = e8m0_to_fp32_bits(w13_scale_raw)
+            w2_scale_f32 = e8m0_to_fp32_bits(w2_scale_raw)
+            w13_weight, w13_scale_out = _requantize_mxfp8_weight(
                 w13_weight_raw, w13_scale_f32, requant_block
             )
-            w2_weight, w2_scale_4d = _requantize_mxfp8_weight(
+            w2_weight, w2_scale_out = _requantize_mxfp8_weight(
                 w2_weight_raw, w2_scale_f32, requant_block
             )
             mode = f"FP8 requant block-{requant_block}"
-        else:
-            # Native block-32 MXFP8: keep weights lossless in K-major layout
-            # [E, K, N] with [E, K//32, 1, N] FP32 scales (VMEM dequant in gmm_v2).
+        elif can_compact:
             w13_weight = fresh_buffer(w13_weight_raw.transpose(1, 2).contiguous())
             w2_weight = fresh_buffer(w2_weight_raw.transpose(1, 2).contiguous())
-            w13_scale_4d = _to_gmm_scale(w13_scale_f32)
-            w2_scale_4d = _to_gmm_scale(w2_scale_f32)
+            w13_scale_out = _to_compact_gmm_scale(w13_scale_raw)
+            w2_scale_out = _to_compact_gmm_scale(w2_scale_raw)
+            mode = "MXFP8 native block-32 (compact uint8 UE8M0)"
+        else:
+            # Native block-32 MXFP8 with expanded FP32 [E, K//32, 1, N] scales.
+            w13_scale_f32 = e8m0_to_fp32_bits(w13_scale_raw)
+            w2_scale_f32 = e8m0_to_fp32_bits(w2_scale_raw)
+            w13_weight = fresh_buffer(w13_weight_raw.transpose(1, 2).contiguous())
+            w2_weight = fresh_buffer(w2_weight_raw.transpose(1, 2).contiguous())
+            w13_scale_out = _to_gmm_scale(w13_scale_f32)
+            w2_scale_out = _to_gmm_scale(w2_scale_f32)
             mode = "MXFP8 native block-32"
 
         layer.w13_weight = torch.nn.Parameter(w13_weight, requires_grad=False)
         layer.w2_weight = torch.nn.Parameter(w2_weight, requires_grad=False)
-        layer.w13_weight_scale = torch.nn.Parameter(w13_scale_4d, requires_grad=False)
-        layer.w2_weight_scale = torch.nn.Parameter(w2_scale_4d, requires_grad=False)
+        layer.w13_weight_scale = torch.nn.Parameter(w13_scale_out, requires_grad=False)
+        layer.w2_weight_scale = torch.nn.Parameter(w2_scale_out, requires_grad=False)
 
         if layer.w13_weight.device.type == "tpu":
             synchronize_tensors(

@@ -46,6 +46,8 @@ scaling.
 """
 
 import math
+import os
+import re
 import zlib
 from typing import TYPE_CHECKING, Any, cast
 
@@ -74,6 +76,7 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     fused_moe_gmm,
     load_kmajor_fp4,
     prebuild_fused_moe_kernel,
+    promote_load_kmajor_mxfp4_to_fp8,
     quantize_native_fp4_kmajor,
     requant_load_kmajor_fp4,
     resolve_activation_name,
@@ -96,6 +99,75 @@ if TYPE_CHECKING:
     from vllm_torchtpu.layers.adapter.quantization.configs import TpuRoutedExperts
 
 logger = init_logger(__name__)
+
+
+def _use_compact_mxfp4_scales() -> bool:
+    val = os.environ.get("ERGO_MXFP4_COMPACT_SCALES")
+    if val is None or val == "":
+        return True
+    return val.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _mxfp4_promote_fp8_block() -> int | None:
+    """Opt-in lossless MXFP4 -> E4M3 FP8 weight promotion block size.
+
+    Set ``ERGO_MXFP4_PROMOTE_FP8_BLOCK`` to ``per_channel`` / ``pc`` / ``-1``
+    for full-K per-channel scales (bit-exact when UE8M0 spread <= 13), or to a
+    block size >= 128 (e.g. ``512``). Default unset/``0``/``off`` keeps FP4.
+    """
+    val = os.environ.get("ERGO_MXFP4_PROMOTE_FP8_BLOCK", "").strip().lower()
+    if not val or val in ("0", "false", "no", "off"):
+        return None
+    if val in ("per_channel", "pc", "full", "-1"):
+        return -1
+    blk = int(val)
+    return blk if blk > 0 else None
+
+
+_LAYER_ID_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
+_LOGGED_FP4_MODES: set[str] = set()
+
+
+def _should_promote_layer_fp8(layer_name: str | None) -> bool:
+    """Optional partial-layer selector ``ERGO_MXFP4_PROMOTE_FP8_LAYERS``.
+
+    When unset / ``all``, promotes every MoE layer (default). Otherwise accepts:
+    - ``0`` / ``none`` / ``off`` / ``false``: promote no layers.
+    - ``even`` / ``odd``: promote layers with even / odd numeric layer id.
+    - positive int ``N`` (e.g. ``32``): promote layers with ``layer_id <= N``
+      (exact ``N`` MoE layers on Ergo where layer 0 is dense and 1..63 are MoE).
+    - comma-separated ids or ranges: ``a-b`` (inclusive) or ``a:b`` (half-open).
+    """
+    spec = os.environ.get("ERGO_MXFP4_PROMOTE_FP8_LAYERS", "").strip().lower()
+    if not spec or spec in ("all", "*", "true", "yes"):
+        return True
+    if spec in ("0", "none", "off", "false", "no"):
+        return False
+    m = _LAYER_ID_RE.search(layer_name or "")
+    if m is None:
+        return True
+    lid = int(m.group(1))
+    if spec == "even":
+        return lid % 2 == 0
+    if spec == "odd":
+        return lid % 2 == 1
+    if spec.isdigit():
+        return lid <= int(spec)
+    for part in spec.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            lo_s, hi_s = tok.split("-", 1)
+            if int(lo_s) <= lid <= int(hi_s):
+                return True
+        elif ":" in tok:
+            lo_s, hi_s = tok.split(":", 1)
+            if int(lo_s) <= lid < int(hi_s):
+                return True
+        elif lid == int(tok):
+            return True
+    return False
 
 
 @register_quantization_config(get_tpu_quant_method(MXFP4))
@@ -283,10 +355,31 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
         self._initialize_dummy_native_fp4_weights(layer)
         w13_packed = layer.w13_weight.data
         w2_packed = layer.w2_weight.data
-        w13_scale = e8m0_to_fp32_bits(layer.w13_weight_scale.data)
-        w2_scale = e8m0_to_fp32_bits(layer.w2_weight_scale.data)
+        w13_scale_raw = layer.w13_weight_scale.data
+        w2_scale_raw = layer.w2_weight_scale.data
 
         requant_block = envs.MOE_REQUANTIZE_BLOCK_SIZE
+        layer_name = getattr(layer, "layer_name", None)
+        promote_fp8_block = (
+            _mxfp4_promote_fp8_block()
+            if requant_block is None
+            and w13_scale_raw.dtype == torch.uint8
+            and w2_scale_raw.dtype == torch.uint8
+            and _should_promote_layer_fp8(layer_name)
+            else None
+        )
+        # Compact 3D uint8 UE8M0 scales require num_blocks to be a multiple of
+        # TPU uint8 sublane tiling (32 on v7x/v6e, 16 on v5) so gmm_v2 can tile
+        # K without padding. Saves 4x scale HBM (~101.5 GB on Ergo) losslessly.
+        can_compact = (
+            requant_block is None
+            and promote_fp8_block is None
+            and _use_compact_mxfp4_scales()
+            and w13_scale_raw.dtype == torch.uint8
+            and w2_scale_raw.dtype == torch.uint8
+            and w13_scale_raw.shape[-1] % 32 == 0
+            and w2_scale_raw.shape[-1] % 32 == 0
+        )
         if requant_block is not None:
             requant_block = int(requant_block)
             hidden = w13_packed.shape[-1] * 2
@@ -296,24 +389,47 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
                     f"MXFP4 requantization needs hidden ({hidden}) and inter "
                     f"({inter}) divisible by block ({requant_block})."
                 )
-            w13_weight, w13_scale_4d = requant_load_kmajor_fp4(
+            w13_scale = e8m0_to_fp32_bits(w13_scale_raw)
+            w2_scale = e8m0_to_fp32_bits(w2_scale_raw)
+            w13_weight, w13_scale_out = requant_load_kmajor_fp4(
                 fresh_buffer(w13_packed), w13_scale, requant_block
             )
-            w2_weight, w2_scale_4d = requant_load_kmajor_fp4(
+            w2_weight, w2_scale_out = requant_load_kmajor_fp4(
                 fresh_buffer(w2_packed), w2_scale, requant_block
             )
             mode = f"native FP4 requant block-{requant_block}"
+        elif promote_fp8_block is not None:
+            w13_weight, w13_scale_out = promote_load_kmajor_mxfp4_to_fp8(
+                fresh_buffer(w13_packed),
+                fresh_buffer(w13_scale_raw),
+                promote_fp8_block,
+            )
+            w2_weight, w2_scale_out = promote_load_kmajor_mxfp4_to_fp8(
+                fresh_buffer(w2_packed),
+                fresh_buffer(w2_scale_raw),
+                promote_fp8_block,
+            )
+            tag = "per-channel" if promote_fp8_block <= 0 else f"block-{promote_fp8_block}"
+            mode = f"promoted E4M3 FP8 W8A8 ({tag}, lossless UE8M0 shift)"
+        elif can_compact:
+            w13_scale_out = fresh_buffer(w13_scale_raw.movedim(-1, 1).contiguous())
+            w2_scale_out = fresh_buffer(w2_scale_raw.movedim(-1, 1).contiguous())
+            w13_weight = load_kmajor_fp4(fresh_buffer(w13_packed))
+            w2_weight = load_kmajor_fp4(fresh_buffer(w2_packed))
+            mode = "native FP4 block-32 (compact uint8 UE8M0)"
         else:
-            w13_scale_4d = fresh_buffer(w13_scale.movedim(-1, 1).unsqueeze(-2))
-            w2_scale_4d = fresh_buffer(w2_scale.movedim(-1, 1).unsqueeze(-2))
+            w13_scale = e8m0_to_fp32_bits(w13_scale_raw)
+            w2_scale = e8m0_to_fp32_bits(w2_scale_raw)
+            w13_scale_out = fresh_buffer(w13_scale.movedim(-1, 1).unsqueeze(-2))
+            w2_scale_out = fresh_buffer(w2_scale.movedim(-1, 1).unsqueeze(-2))
             w13_weight = load_kmajor_fp4(fresh_buffer(w13_packed))
             w2_weight = load_kmajor_fp4(fresh_buffer(w2_packed))
             mode = "native FP4 block-32"
 
         layer.w13_weight = torch.nn.Parameter(w13_weight, requires_grad=False)
         layer.w2_weight = torch.nn.Parameter(w2_weight, requires_grad=False)
-        layer.w13_weight_scale = torch.nn.Parameter(w13_scale_4d, requires_grad=False)
-        layer.w2_weight_scale = torch.nn.Parameter(w2_scale_4d, requires_grad=False)
+        layer.w13_weight_scale = torch.nn.Parameter(w13_scale_out, requires_grad=False)
+        layer.w2_weight_scale = torch.nn.Parameter(w2_scale_out, requires_grad=False)
 
         if layer.w13_weight.device.type == "tpu":
             synchronize_tensors(
@@ -325,12 +441,15 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
                 ]
             )
 
-        logger.info_once(
-            "Bias-free MXFP4 MoE weights processed (%s): w13=%s, w2=%s",
-            mode,
-            list(layer.w13_weight.shape),
-            list(layer.w2_weight.shape),
-        )
+        if mode not in _LOGGED_FP4_MODES:
+            _LOGGED_FP4_MODES.add(mode)
+            logger.info(
+                "Bias-free MXFP4 MoE weights processed (%s, first=%s): w13=%s, w2=%s",
+                mode,
+                layer_name,
+                tuple(layer.w13_weight.shape),
+                tuple(layer.w2_weight.shape),
+            )
         use_ep = layer.moe_config.moe_parallel_config.use_ep
         if use_ep:
             moe_routing.validate_linear_ep_placement(layer)
@@ -340,6 +459,7 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
             topk=layer.moe_config.experts_per_token,
             activation=activation_str,
             use_ep=use_ep,
+            skip_padded_tokens=envs.TPU_MOE_SKIP_PADDED_TOKENS,
         )
 
     def process_weights_after_loading(self, layer: torch.nn.Module):

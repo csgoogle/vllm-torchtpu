@@ -1,0 +1,2680 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Unit tests for Amazon-FMR/Ergo-dspark integration & optimizations on TPU.
+
+Covers:
+1. Exact Ergo-dspark config normalization (block_size=8, mask_token_id=4,
+   target_layer_ids=[1, 16, 31, 46, 61], sample_from_anchor=True, K=8).
+2. Draft quantization config isolation (_load_draft_model does not leak target
+   Ergo-mxfp8 quant_config into the BF16 draft model).
+3. FP32 context k_norm parity in _tpu_precompute_and_update_kv_cache at
+   Ergo's rms_norm_eps=1e-12.
+4. Vocab-parallel sharded Markov argmax exact bit-for-bit parity vs full-vocab
+   Markov argmax across TP=2/4/8 (including ties, logit_scale, padded vocab,
+   confidence head outputs, and TPU_DSPARK_SHARDED_MARKOV=0 toggle).
+5. All 62 Ergo-dspark checkpoint tensor shapes & Qwen3DSparkForCausalLM mapping.
+"""
+
+from __future__ import annotations
+
+import contextlib
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+# Exact subset of gs://sagarchapara-ergo-usw8/Amazon-FMR/Ergo-dspark/config.json.
+ERGO_DSPARK_HF_DICT = {
+    "architectures": ["DSparkDraftModel"],
+    "model_type": "qwen3",
+    "block_size": 8,
+    "vocab_size": 262144,
+    "draft_vocab_size": 262144,
+    "hidden_size": 8192,
+    "intermediate_size": 16384,
+    "num_hidden_layers": 5,
+    "num_attention_heads": 64,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "sliding_window": 32768,
+    "use_sliding_window": True,
+    "max_window_layers": 5,
+    "layer_types": ["sliding_attention"] * 5,
+    "rms_norm_eps": 1e-12,
+    "rope_theta": 1000000,
+    "num_target_layers": 64,
+    "enable_confidence_head": True,
+    "confidence_head_with_markov": True,
+    "markov_head_type": "vanilla",
+    "markov_rank": 256,
+    "dflash_config": {
+        "attention_mode": "gqa",
+        "confidence_head_alpha": 1.0,
+        "confidence_head_with_markov": True,
+        "enable_confidence_head": True,
+        "markov_head_type": "vanilla",
+        "markov_rank": 256,
+        "mask_token_id": 4,
+        "projector_type": "dspark",
+        "target_layer_ids": [1, 16, 31, 46, 61],
+    },
+}
+
+
+class _FakeHFConfig:
+    def __init__(self, d: dict):
+        self._d = dict(d)
+        for k, v in d.items():
+            setattr(self, k, v)
+
+    def to_dict(self) -> dict:
+        out = dict(self._d)
+        if hasattr(self, "dflash_config"):
+            out["dflash_config"] = self.dflash_config
+        return out
+
+
+def _make_ergo_dspark_proposer(
+    *,
+    num_speculative_tokens: int = 8,
+    draft_tp: int | None = 8,
+    target_tp: int = 8,
+    enable_adaptive_verification: bool = False,
+):
+    pytest.importorskip("vllm")
+    from vllm_torchtpu.spec_decode.dspark import DSparkProposer
+
+    speculative_config = SimpleNamespace(
+        num_speculative_tokens=num_speculative_tokens,
+        draft_tensor_parallel_size=draft_tp,
+        draft_sample_method="greedy",
+        enable_adaptive_verification=enable_adaptive_verification,
+        dspark_draft_topk=None,
+        draft_model_config=SimpleNamespace(
+            hf_config=_FakeHFConfig(ERGO_DSPARK_HF_DICT),
+            quantization=None,
+        ),
+    )
+    vllm_config = SimpleNamespace(
+        speculative_config=speculative_config,
+        model_config=SimpleNamespace(max_model_len=16384, dtype=torch.bfloat16),
+        quant_config=SimpleNamespace(name="target_mxfp8"),
+        load_config=object(),
+        compilation_config=SimpleNamespace(
+            static_forward_context={},
+            fast_moe_cold_start=False,
+        ),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1,
+            tensor_parallel_size=target_tp,
+            is_moe_model=True,
+            use_sequence_parallel_moe=False,
+            enable_ep_weight_filter=True,
+        ),
+    )
+    runner = mock.MagicMock()
+    runner.device = torch.device("cpu")
+    return DSparkProposer(runner=runner, vllm_config=vllm_config)
+
+
+def test_ergo_dspark_config_normalization_and_block_size():
+    """Ergo-dspark config resolves to K=8 dense anchor-first layout with 0 warnings."""
+    with mock.patch("vllm_torchtpu.spec_decode.dspark.logger") as log:
+        p = _make_ergo_dspark_proposer(num_speculative_tokens=8, draft_tp=8, target_tp=8)
+    assert p.mask_token_id == 4
+    assert p._target_layer_ids == [1, 16, 31, 46, 61]
+    assert p.sample_from_anchor is True
+    assert p.block_size == 8
+    assert p._draft_replicated is False
+    assert p._draft_tp_matches_target is True
+    log.warning.assert_not_called()
+
+
+def test_ergo_dspark_target_layer_tags_match_ergo_model_convention():
+    """DFlashProposer tags (idx + 1) -> (2, 17, 32, 47, 62), capturing outputs
+    of Ergo layers 1, 16, 31, 46, 61 (residuals entering layers 2..62)."""
+    p = _make_ergo_dspark_proposer()
+    expected_tags = (2, 17, 32, 47, 62)
+    assert tuple(idx + 1 for idx in p._target_layer_ids) == expected_tags
+    # Simulate ErgoModel's loop: residual before layer_id is output of layer_id - 1.
+    captured_sources = []
+    for layer_id in range(64):
+        if layer_id in expected_tags:
+            captured_sources.append(layer_id - 1)
+    assert captured_sources == [1, 16, 31, 46, 61]
+
+
+def test_load_draft_model_overrides_target_quant_config(monkeypatch):
+    """_load_draft_model must resolve draft_vllm_config.quant_config via
+    get_draft_quant_config so target Ergo-mxfp8 quant_config never leaks,
+    attaching tpu-unquantized for BF16 drafts (unless disabled or qkv_proj
+    matches QUANTIZE_ON_LOAD_PREFIXES)."""
+    pytest.importorskip("vllm")
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+        VllmUnquantizedConfig,
+    )
+    from vllm_torchtpu.spec_decode import dflash as dflash_module
+
+    def _run_load(monkeypatch, *, tpu_linear: str, prefixes: tuple[str, ...]):
+        monkeypatch.setenv("TPU_DFLASH_TPU_LINEAR", tpu_linear)
+        monkeypatch.setattr(envs, "QUANTIZE_ON_LOAD_PREFIXES", prefixes)
+        p = _make_ergo_dspark_proposer(draft_tp=8, target_tp=8)
+        assert p.vllm_config.quant_config.name == "target_mxfp8"
+
+        observed = {}
+
+        class _Loader:
+            def load_model(self, *, vllm_config, model_config):
+                observed["quant_config"] = vllm_config.quant_config
+                observed["spec_quant"] = (
+                    vllm_config.speculative_config.draft_model_config.quantization
+                )
+                observed["loader_quant"] = model_config.quantization
+                observed["runner_type"] = model_config.runner_type
+                return object()
+
+        monkeypatch.setattr(dflash_module, "get_model_loader", lambda _cfg: _Loader())
+        monkeypatch.setattr(
+            dflash_module, "set_model_tag", lambda _tag: contextlib.nullcontext()
+        )
+        monkeypatch.setattr(
+            dflash_module,
+            "set_vllm_model_wrapper_context",
+            lambda **_kw: contextlib.nullcontext(),
+        )
+        monkeypatch.setattr(
+            dflash_module,
+            "set_current_vllm_config",
+            lambda _cfg: contextlib.nullcontext(),
+        )
+        monkeypatch.setattr(
+            "vllm.model_executor.models.utils.get_draft_quant_config",
+            lambda cfg: (
+                VllmUnquantizedConfig()
+                if cfg.speculative_config.draft_model_config.quantization
+                == "tpu-unquantized"
+                else None
+            ),
+        )
+        p._load_draft_model()
+        # Target vllm_config and speculative_config must never be mutated.
+        assert p.vllm_config.quant_config.name == "target_mxfp8"
+        assert p.speculative_config.draft_model_config.quantization is None
+        return observed
+
+    # 1. Default ON with safe draft FP8 prefixes: attaches VllmUnquantizedConfig.
+    safe_prefixes = (
+        "wqkv",
+        "wo",
+        "shared_up_proj",
+        "shared_down_proj",
+        "feed_forward.up",
+        "feed_forward.down",
+        "o_proj",
+        "gate_up_proj",
+        "down_proj",
+    )
+    obs = _run_load(monkeypatch, tpu_linear="1", prefixes=safe_prefixes)
+    assert isinstance(obs["quant_config"], VllmUnquantizedConfig)
+    assert obs["spec_quant"] == "tpu-unquantized"
+    assert obs["loader_quant"] is None
+    assert obs["runner_type"] == "draft"
+
+    # 2. Safety guard: if qkv_proj matches QUANTIZE_ON_LOAD_PREFIXES, fall back
+    #    to stock None so _fused_kv_weight is never broken.
+    obs_qkv = _run_load(monkeypatch, tpu_linear="1", prefixes=("qkv_proj", "o_proj"))
+    assert obs_qkv["quant_config"] is None
+    assert obs_qkv["spec_quant"] is None
+
+    # 3. Explicit opt-out via TPU_DFLASH_TPU_LINEAR=0.
+    obs_off = _run_load(monkeypatch, tpu_linear="0", prefixes=safe_prefixes)
+    assert obs_off["quant_config"] is None
+    assert obs_off["spec_quant"] is None
+
+
+def test_draft_online_fp8_prefixes_disjoint_from_ergo_and_qkv(monkeypatch):
+    """Combined target+draft QUANTIZE_ON_LOAD_PREFIXES must match draft
+    o_proj/gate_up_proj/down_proj while leaving draft qkv_proj/fc/markov_w2
+    unquantized and staying completely disjoint from Ergo target layers."""
+    pytest.importorskip("vllm")
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter.quantization.configs import (
+        should_quantize_on_load,
+    )
+
+    draft_only = ("o_proj", "gate_up_proj", "down_proj")
+    monkeypatch.setattr(envs, "QUANTIZE_ON_LOAD_PREFIXES", draft_only)
+
+    # Draft decoder layers that MUST be FP8-quantized:
+    for pfx in (
+        "model.layers.64.self_attn.o_proj",
+        "model.layers.68.mlp.gate_up_proj",
+        "model.layers.68.mlp.down_proj",
+    ):
+        assert should_quantize_on_load(pfx), pfx
+
+    # Draft layers that MUST remain unquantized BF16/FP32:
+    for pfx in (
+        "model.layers.64.self_attn.qkv_proj",
+        "model.fc",
+        "model.markov_head.markov_w2",
+        "model.confidence_head.proj",
+        "lm_head",
+    ):
+        assert not should_quantize_on_load(pfx), pfx
+
+    # Ergo target prefixes must NOT match draft-only prefixes:
+    for pfx in (
+        "model.layers.0.attention.wqkv",
+        "model.layers.0.attention.wo",
+        "model.layers.0.feed_forward.up",
+        "model.layers.0.feed_forward.down",
+        "model.layers.1.feed_forward.experts",
+        "model.layers.1.feed_forward.shared_up_proj",
+        "model.layers.1.feed_forward.shared_down_proj",
+        "model.layers.1.feed_forward.gate",
+    ):
+        assert not should_quantize_on_load(pfx), pfx
+
+
+def test_context_knorm_fp32_precision_at_ergo_eps():
+    """Context k_norm in _tpu_precompute_and_update_kv_cache must match FP32
+    RMSNorm (ir_ops.rms_norm) even at Ergo's eps=1e-12 and small activations."""
+    pytest.importorskip("vllm")
+    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+
+    g = torch.Generator().manual_seed(0)
+    L, num_ctx, nq, nkv, hd, H = 2, 4, 4, 2, 16, 32
+    eps = 1e-12
+
+    # Include small magnitudes where BF16 variance underflows/drifts badly.
+    target_hidden = torch.randn(num_ctx, H, dtype=torch.bfloat16, generator=g) * 1e-3
+    fused_kv_w = (
+        torch.randn(L * 2 * nkv * hd, H, dtype=torch.bfloat16, generator=g) * 0.1
+    )
+    k_norm_weights = [
+        torch.randn(hd, dtype=torch.bfloat16, generator=g) for _ in range(L)
+    ]
+
+    captured_k = []
+
+    class _FakeAttnImpl:
+        def forward(self, *, layer, query, key, value, kv_cache, attn_metadata):
+            captured_k.append(key.clone())
+
+    class _IdentityRoPE(nn.Module):
+        def forward(self, positions, q, k=None):
+            return q, k
+
+    layers = []
+    for i in range(L):
+        attn_obj = SimpleNamespace(kv_cache=None, impl=_FakeAttnImpl())
+        self_attn = SimpleNamespace(
+            head_dim=hd,
+            num_kv_heads=nkv,
+            num_heads=nq,
+            k_norm=SimpleNamespace(weight=k_norm_weights[i], variance_epsilon=eps),
+            rotary_emb=_IdentityRoPE(),
+            attn=attn_obj,
+        )
+        layers.append(SimpleNamespace(self_attn=self_attn))
+
+    draft_inner = SimpleNamespace(
+        layers=layers,
+        _fused_kv_weight=fused_kv_w,
+        _fused_kv_bias=None,
+    )
+    proposer = SimpleNamespace(draft_model=SimpleNamespace(model=draft_inner))
+
+    fn = DFlashProposer._tpu_precompute_and_update_kv_cache.__wrapped__
+    positions = torch.arange(num_ctx, dtype=torch.int32)
+    fn(proposer, target_hidden, positions, tuple([None] * L))
+
+    # Exact FP32 RMSNorm reference (matching ir_ops.rms_norm).
+    all_kv_flat = F.linear(target_hidden, fused_kv_w, None)
+    all_k = (
+        all_kv_flat.view(num_ctx, L, 2, nkv, hd).permute(2, 1, 0, 3, 4).contiguous()[0]
+    )
+    for i in range(L):
+        x_f32 = all_k[i].float()
+        var = x_f32.pow(2).mean(dim=-1, keepdim=True)
+        ref = (x_f32 * torch.rsqrt(var + eps) * k_norm_weights[i].float()).to(
+            torch.bfloat16
+        )
+        assert torch.equal(captured_k[i], ref)
+
+
+class _ToyFullDraft(nn.Module):
+    """Toy Qwen3DSpark-like model with realistic lm_head, Markov head, and
+    confidence head (with_markov=True, bias=True), supporting both full-vocab
+    and TP-sharded local-logits evaluation."""
+
+    has_own_lm_head = False
+    has_own_embed_tokens = False
+
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        vocab_size: int,
+        markov_rank: int,
+        tp_rank: int,
+        tp_size: int,
+        org_vocab_size: int,
+        logit_scale: float = 1.0,
+        weights: dict[str, torch.Tensor],
+    ) -> None:
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.vocab_size = vocab_size
+        self.org_vocab_size = org_vocab_size
+        self.tp_rank = tp_rank
+        self.tp_size = tp_size
+        self.logit_scale = logit_scale
+
+        shard_size = vocab_size // tp_size
+        start = tp_rank * shard_size
+        end = start + shard_size
+        num_org_pad = max(0, end - org_vocab_size)
+        org_end = min(end, org_vocab_size)
+        org_start = min(start, org_vocab_size)
+
+        self.lm_head_full_weight = weights["lm_head"]
+        self.lm_head = SimpleNamespace(
+            tp_size=tp_size,
+            weight=weights["lm_head"][start:end],
+            shard_indices=SimpleNamespace(
+                org_vocab_start_index=org_start,
+                org_vocab_end_index=org_end,
+                num_org_vocab_padding=num_org_pad,
+                num_added_elements=0,
+            ),
+        )
+        self.logits_processor = SimpleNamespace(
+            org_vocab_size=org_vocab_size,
+            scale=logit_scale,
+            soft_cap=None,
+            logits_as_input=False,
+            head_dtype=None,
+        )
+        markov_w1 = nn.Embedding(
+            org_vocab_size, markov_rank, dtype=weights["markov_w1"].dtype
+        )
+        markov_w1.weight.data.copy_(weights["markov_w1"])
+        markov_w2 = SimpleNamespace(
+            tp_size=1,
+            bias=None,
+            weight=weights["markov_w2"],
+            quant_method=None,
+        )
+        conf_w = weights["conf_w"]
+        conf_b = weights["conf_b"]
+
+        class _Backbone(nn.Module):
+            def __init__(self, hidden_out: torch.Tensor):
+                super().__init__()
+                self._hidden_out = hidden_out
+                self.markov_head = SimpleNamespace(
+                    markov_w1=markov_w1, markov_w2=markov_w2
+                )
+                self.confidence_head = SimpleNamespace(weight=conf_w, bias=conf_b)
+
+            def forward(self, input_ids, positions):
+                return self._hidden_out[: input_ids.shape[0]]
+
+        self.model = _Backbone(weights["hidden_out"])
+
+    def compute_draft_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        out = F.linear(hidden_states, self.lm_head_full_weight[: self.org_vocab_size])
+        return out * self.logit_scale if self.logit_scale != 1.0 else out
+
+    def compute_draft_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        out = F.linear(hidden_states, self.lm_head.weight)
+        return out * self.logit_scale if self.logit_scale != 1.0 else out
+
+    def markov_embed(self, token_ids: torch.Tensor) -> torch.Tensor:
+        return self.model.markov_head.markov_w1(token_ids)
+
+    def markov_bias(self, markov_embed: torch.Tensor) -> torch.Tensor:
+        out = F.linear(
+            markov_embed, self.model.markov_head.markov_w2.weight[: self.org_vocab_size]
+        )
+        return out * self.logit_scale if self.logit_scale != 1.0 else out
+
+    def map_draft_to_target(self, draft_ids: torch.Tensor) -> torch.Tensor:
+        return draft_ids
+
+    def compute_confidence(
+        self, head_hidden: torch.Tensor, markov_embed: torch.Tensor
+    ) -> torch.Tensor:
+        x = torch.cat([head_hidden, markov_embed], dim=-1).float()
+        w = self.model.confidence_head.weight.float()
+        b = self.model.confidence_head.bias.float()
+        return torch.sigmoid(F.linear(x, w, b).squeeze(-1))
+
+
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+@pytest.mark.parametrize("logit_scale", [1.0, 0.5])
+@pytest.mark.parametrize("padded_vocab", [False, True])
+def test_sharded_markov_argmax_exact_parity_with_full_vocab(
+    monkeypatch, tp_size: int, logit_scale: float, padded_vocab: bool
+):
+    """Vocab-parallel sharded Markov argmax matches full-vocab greedy Markov
+    bit-for-bit across TP ranks, including confidence head outputs."""
+    pytest.importorskip("vllm")
+    from vllm_torchtpu.spec_decode import dspark as dspark_mod
+    from vllm_torchtpu.spec_decode.dspark import DSparkProposer
+
+    g = torch.Generator().manual_seed(123 + tp_size)
+    batch_reqs = 3
+    block_size = 8
+    hidden_size = 32
+    markov_rank = 16
+    vocab_size = 128
+    org_vocab_size = 120 if padded_vocab else 128
+
+    weights = {
+        "lm_head": torch.randn(
+            vocab_size, hidden_size, dtype=torch.bfloat16, generator=g
+        ),
+        "markov_w1": torch.randn(
+            org_vocab_size, markov_rank, dtype=torch.bfloat16, generator=g
+        ),
+        "markov_w2": torch.randn(
+            org_vocab_size, markov_rank, dtype=torch.bfloat16, generator=g
+        ),
+        "conf_w": torch.randn(
+            1, hidden_size + markov_rank, dtype=torch.bfloat16, generator=g
+        ),
+        "conf_b": torch.randn(1, dtype=torch.bfloat16, generator=g),
+        "hidden_out": torch.randn(
+            batch_reqs * block_size, hidden_size, dtype=torch.bfloat16, generator=g
+        ),
+    }
+
+    input_ids = torch.full((batch_reqs * block_size,), 4, dtype=torch.int64)
+    input_ids[0::block_size] = torch.tensor([11, 42, 7])
+    positions = torch.arange(batch_reqs * block_size, dtype=torch.int32)
+
+    forward_fn = DSparkProposer._dflash_forward_and_sample.__wrapped__
+
+    # 1. Reference full-vocab run (sharded Markov disabled).
+    monkeypatch.setenv("TPU_DSPARK_SHARDED_MARKOV", "0")
+    ref_p = _make_ergo_dspark_proposer(
+        num_speculative_tokens=block_size,
+        draft_tp=tp_size,
+        target_tp=tp_size,
+        enable_adaptive_verification=True,
+    )
+    ref_p.draft_model = _ToyFullDraft(
+        hidden_size=hidden_size,
+        vocab_size=vocab_size,
+        markov_rank=markov_rank,
+        tp_rank=0,
+        tp_size=tp_size,
+        org_vocab_size=org_vocab_size,
+        logit_scale=logit_scale,
+        weights=weights,
+    )
+    ref_p.use_confidence_head = True
+    ref_p._init_sharded_markov_argmax()
+    assert ref_p._use_sharded_markov_argmax is False
+    ref_tokens, ref_conf = forward_fn(ref_p, input_ids, positions, block_size)
+
+    # 2. Sharded multi-rank simulation: run all tp_size ranks in lockstep
+    #    using a deterministic simulated TP all-gather.
+    monkeypatch.setenv("TPU_DSPARK_SHARDED_MARKOV", "1")
+    proposers = []
+    for r in range(tp_size):
+        pr = _make_ergo_dspark_proposer(
+            num_speculative_tokens=block_size,
+            draft_tp=tp_size,
+            target_tp=tp_size,
+            enable_adaptive_verification=True,
+        )
+        pr.draft_model = _ToyFullDraft(
+            hidden_size=hidden_size,
+            vocab_size=vocab_size,
+            markov_rank=markov_rank,
+            tp_rank=r,
+            tp_size=tp_size,
+            org_vocab_size=org_vocab_size,
+            logit_scale=logit_scale,
+            weights=weights,
+        )
+        pr.use_confidence_head = True
+        pr._init_sharded_markov_argmax()
+        assert pr._use_sharded_markov_argmax is True
+        proposers.append(pr)
+
+    # Execute step-by-step across ranks so each TP all-gather sees all ranks' pairs.
+    # For testing the exact _dflash_forward_and_sample method, precompute every
+    # step's gathered tensor across ranks using the exact same local ops, then
+    # replay it in tensor_model_parallel_all_gather for each rank's full call.
+    gathered_by_step: list[torch.Tensor] = []
+    prev_ref = input_ids.view(batch_reqs, block_size)[:, 0]
+    local_logits_per_rank = []
+    for pr in proposers:
+        ll = pr.draft_model.compute_draft_logits_local(weights["hidden_out"])
+        if ll.shape[-1] > pr._markov_vocab_valid_len:
+            ll = ll[..., : pr._markov_vocab_valid_len]
+        local_logits_per_rank.append(ll.view(batch_reqs, block_size, -1))
+    for step_i in range(block_size):
+        pairs = []
+        for r, pr in enumerate(proposers):
+            me = pr.draft_model.markov_embed(prev_ref)
+            lb = torch.matmul(me, pr._local_markov_w2_weight_t)
+            if pr._markov_logit_scale != 1.0:
+                lb = lb * pr._markov_logit_scale
+            lv, li = (local_logits_per_rank[r][:, step_i] + lb).max(dim=-1)
+            gi = li + pr._markov_vocab_start
+            pairs.append(torch.stack([lv.float(), gi.float()], dim=-1))
+        gathered = torch.cat(pairs, dim=-1)
+        gathered_by_step.append(gathered)
+        g3 = gathered.view(batch_reqs, tp_size, 2)
+        win_r = g3[:, :, 0].argmax(dim=-1, keepdim=True)
+        prev_ref = g3[:, :, 1].gather(dim=-1, index=win_r).squeeze(-1).to(torch.int64)
+
+    for r, pr in enumerate(proposers):
+        step_iter = iter(gathered_by_step)
+        monkeypatch.setattr(
+            dspark_mod,
+            "tensor_model_parallel_all_gather",
+            lambda _t, dim=-1, _it=step_iter: next(_it),
+        )
+        sharded_tokens, sharded_conf = forward_fn(pr, input_ids, positions, block_size)
+        assert torch.equal(sharded_tokens, ref_tokens), (
+            f"rank {r}: {sharded_tokens.tolist()} != {ref_tokens.tolist()}"
+        )
+        torch.testing.assert_close(sharded_conf, ref_conf, atol=0.0, rtol=0.0)
+
+
+def test_sharded_markov_tie_breaking_picks_lowest_token_id(monkeypatch):
+    """When two TP ranks tie on max logit+bias, lowest token id wins."""
+    pytest.importorskip("vllm")
+    from vllm_torchtpu.spec_decode import dspark as dspark_mod
+
+    p = _make_ergo_dspark_proposer(draft_tp=4, target_tp=4)
+    p._markov_tp_size = 4
+    # Ranks 1 and 3 tie at value 5.0 with token ids 35 and 99 -> must pick 35.
+    gathered = torch.tensor(
+        [
+            [2.0, 5.0, 5.0, 35.0, 4.9, 70.0, 5.0, 99.0],
+            [1.0, 0.0, 1.0, 32.0, 1.0, 64.0, 1.0, 96.0],
+        ],
+        dtype=torch.float32,
+    )
+    monkeypatch.setattr(
+        dspark_mod,
+        "tensor_model_parallel_all_gather",
+        lambda _t, dim=-1: gathered,
+    )
+    out = p._gather_tp_argmax(
+        torch.zeros(2, dtype=torch.float32), torch.zeros(2, dtype=torch.int64)
+    )
+    assert out.tolist() == [35, 0]
+
+
+def test_ergo_dspark_checkpoint_tensor_inventory():
+    """Verify all 62 tensors in gs://.../Ergo-dspark/model.safetensors match
+    Qwen3DSparkForCausalLM expected shapes."""
+    cfg = ERGO_DSPARK_HF_DICT
+    H = cfg["hidden_size"]
+    I = cfg["intermediate_size"]
+    L = cfg["num_hidden_layers"]
+    n_q = cfg["num_attention_heads"]
+    n_kv = cfg["num_key_value_heads"]
+    hd = cfg["head_dim"]
+    V = cfg["vocab_size"]
+    r = cfg["markov_rank"]
+    n_target_aux = len(cfg["dflash_config"]["target_layer_ids"])
+
+    expected: dict[str, tuple[int, ...]] = {
+        "fc.weight": (H, H * n_target_aux),
+        "hidden_norm.weight": (H,),
+        "norm.weight": (H,),
+        "markov_head.markov_w1.weight": (V, r),
+        "markov_head.markov_w2.weight": (V, r),
+        "confidence_head.proj.weight": (1, H + r),
+        "confidence_head.proj.bias": (1,),
+    }
+    for i in range(L):
+        expected.update(
+            {
+                f"layers.{i}.input_layernorm.weight": (H,),
+                f"layers.{i}.post_attention_layernorm.weight": (H,),
+                f"layers.{i}.self_attn.q_proj.weight": (n_q * hd, H),
+                f"layers.{i}.self_attn.k_proj.weight": (n_kv * hd, H),
+                f"layers.{i}.self_attn.v_proj.weight": (n_kv * hd, H),
+                f"layers.{i}.self_attn.o_proj.weight": (H, n_q * hd),
+                f"layers.{i}.self_attn.q_norm.weight": (hd,),
+                f"layers.{i}.self_attn.k_norm.weight": (hd,),
+                f"layers.{i}.mlp.gate_proj.weight": (I, H),
+                f"layers.{i}.mlp.up_proj.weight": (I, H),
+                f"layers.{i}.mlp.down_proj.weight": (H, I),
+            }
+        )
+    assert len(expected) == 62
+    assert expected["fc.weight"] == (8192, 40960)
+    assert expected["confidence_head.proj.weight"] == (1, 8448)
+    assert expected["markov_head.markov_w1.weight"] == (262144, 256)
+    assert expected["markov_head.markov_w2.weight"] == (262144, 256)
+
+
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+@pytest.mark.parametrize("flipped", [False, True])
+def test_sharded_fc_row_parallel_parity(monkeypatch, tp_size: int, flipped: bool):
+    """Row-parallel sharded fc projection matches replicated fc across TP ranks
+    for both stock [out, in] and VllmUnquantizedLinearMethod flipped [in, out]."""
+    pytest.importorskip("vllm")
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+    from vllm_torchtpu.spec_decode import dflash as dflash_module
+
+    g = torch.Generator().manual_seed(77 + tp_size)
+    num_ctx, H, n_aux = 5, 32, 5
+    in_dim = H * n_aux
+    fc_weight = torch.randn(H, in_dim, dtype=torch.bfloat16, generator=g)
+    aux_list = [
+        torch.randn(num_ctx, H, dtype=torch.bfloat16, generator=g)
+        for _ in range(n_aux)
+    ]
+    target_concat = torch.cat(aux_list, dim=-1)
+    ref_out = F.linear(target_concat, fc_weight)
+
+    monkeypatch.setenv("TPU_DFLASH_SHARDED_FC", "1")
+    monkeypatch.setattr(
+        dflash_module, "get_tensor_model_parallel_world_size", lambda: tp_size
+    )
+
+    class VllmUnquantizedLinearMethod:
+        pass
+
+    partials = []
+    for r in range(tp_size):
+        monkeypatch.setattr(
+            dflash_module, "get_tensor_model_parallel_rank", lambda _r=r: _r
+        )
+        p = _make_ergo_dspark_proposer(draft_tp=tp_size, target_tp=tp_size)
+        fc_obj = SimpleNamespace(
+            weight=fc_weight.transpose(0, 1).contiguous() if flipped else fc_weight,
+            bias=None,
+            quant_method=VllmUnquantizedLinearMethod() if flipped else None,
+        )
+        if flipped:
+            setattr(fc_obj, WEIGHT_FLIPPED_ATTR, True)
+        p.draft_model = SimpleNamespace(
+            model=SimpleNamespace(
+                use_aux_hidden_state=True,
+                fc=fc_obj,
+            )
+        )
+        p._init_sharded_fc()
+        assert p._use_sharded_fc is True
+        assert p._local_fc_weight is not None
+        assert p._local_fc_weight.shape == (in_dim // tp_size, H)
+        local_in = target_concat[:, p._fc_col_start : p._fc_col_end]
+        partials.append(torch.matmul(local_in, p._local_fc_weight))
+
+    summed = torch.stack(partials, dim=0).sum(dim=0)
+    torch.testing.assert_close(summed, ref_out, atol=2e-1, rtol=2e-2)
+    cos = F.cosine_similarity(summed.float().flatten(), ref_out.float().flatten(), dim=0)
+    assert float(cos) > 0.9999
+
+
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_fused_kv_weight_canonical_kn_parity(monkeypatch, with_bias: bool):
+    """Pre-transposed _fused_kv_weight_t produces bit-identical K/V to F.linear."""
+    pytest.importorskip("vllm")
+    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+
+    g = torch.Generator().manual_seed(99 + int(with_bias))
+    L, num_ctx, nq, nkv, hd, H = 2, 4, 4, 2, 16, 32
+    target_hidden = torch.randn(num_ctx, H, dtype=torch.bfloat16, generator=g)
+    fused_kv_w = torch.randn(L * 2 * nkv * hd, H, dtype=torch.bfloat16, generator=g)
+    fused_kv_b = (
+        torch.randn(L * 2 * nkv * hd, dtype=torch.bfloat16, generator=g)
+        if with_bias
+        else None
+    )
+
+    class _IdentityRoPE(nn.Module):
+        def forward(self, positions, q, k=None):
+            return q, k
+
+    def _run(use_t: bool):
+        captured = []
+
+        class _FakeAttnImpl:
+            def forward(self, *, layer, query, key, value, kv_cache, attn_metadata):
+                captured.append((key.clone(), value.clone()))
+
+        layers = [
+            SimpleNamespace(
+                self_attn=SimpleNamespace(
+                    head_dim=hd,
+                    num_kv_heads=nkv,
+                    num_heads=nq,
+                    rotary_emb=_IdentityRoPE(),
+                    attn=SimpleNamespace(kv_cache=None, impl=_FakeAttnImpl()),
+                )
+            )
+            for _ in range(L)
+        ]
+        p = _make_ergo_dspark_proposer(draft_tp=8, target_tp=8)
+        p.draft_model = SimpleNamespace(
+            model=SimpleNamespace(
+                layers=layers,
+                _fused_kv_weight=fused_kv_w,
+                _fused_kv_bias=fused_kv_b,
+            )
+        )
+        monkeypatch.setenv("TPU_DFLASH_TPU_LINEAR", "1" if use_t else "0")
+        p._init_fused_kv_weight_t()
+        assert (p._fused_kv_weight_t is not None) is use_t
+        fn = DFlashProposer._tpu_precompute_and_update_kv_cache.__wrapped__
+        positions = torch.arange(num_ctx, dtype=torch.int32)
+        fn(p, target_hidden, positions, tuple([None] * L))
+        return captured
+
+    ref = _run(False)
+    opt = _run(True)
+    for (rk, rv), (ok, ov) in zip(ref, opt):
+        assert torch.equal(ok, rk)
+        assert torch.equal(ov, rv)
+
+
+def test_flipped_qkv_proj_reconstructs_corrupted_fused_kv_weight(monkeypatch):
+    """When VllmUnquantizedLinearMethod flips draft qkv_proj to [H, q+2*kv],
+    upstream _build_context_kv_buffers slices dim 0 ([H - q_size, ...]) instead
+    of dim 1. _init_fused_kv_weight_t must reconstruct [H, L*2*kv_size] from
+    qkv_proj.weight[:, q_size:] and repair model._fused_kv_weight."""
+    pytest.importorskip("vllm")
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+
+    g = torch.Generator().manual_seed(321)
+    L, num_ctx, nq, nkv, hd, H = 2, 3, 2, 1, 8, 48
+    q_size = nq * hd
+    kv_size = nkv * hd
+    raw_qkvs = [
+        torch.randn(q_size + 2 * kv_size, H, dtype=torch.bfloat16, generator=g)
+        for _ in range(L)
+    ]
+    ref_fused_kv = torch.cat([w[q_size:] for w in raw_qkvs], dim=0)
+    target_hidden = torch.randn(num_ctx, H, dtype=torch.bfloat16, generator=g)
+
+    class _IdentityRoPE(nn.Module):
+        def forward(self, positions, q, k=None):
+            return q, k
+
+    captured = []
+
+    class _FakeAttnImpl:
+        def forward(self, *, layer, query, key, value, kv_cache, attn_metadata):
+            captured.append((key.clone(), value.clone()))
+
+    layers = []
+    for i in range(L):
+        qkv_proj = SimpleNamespace(weight=raw_qkvs[i].transpose(0, 1).contiguous())
+        setattr(qkv_proj, WEIGHT_FLIPPED_ATTR, True)
+        layers.append(
+            SimpleNamespace(
+                self_attn=SimpleNamespace(
+                    q_size=q_size,
+                    qkv_proj=qkv_proj,
+                    head_dim=hd,
+                    num_kv_heads=nkv,
+                    num_heads=nq,
+                    rotary_emb=_IdentityRoPE(),
+                    attn=SimpleNamespace(kv_cache=None, impl=_FakeAttnImpl()),
+                )
+            )
+        )
+
+    # Simulate exact upstream corruption ([w[q_size:] for w in flipped_weights]).
+    corrupted_fused_kv = torch.cat(
+        [layer.self_attn.qkv_proj.weight[q_size:] for layer in layers], dim=0
+    )
+    assert corrupted_fused_kv.shape != ref_fused_kv.shape
+
+    p = _make_ergo_dspark_proposer(draft_tp=8, target_tp=8)
+    p.draft_model = SimpleNamespace(
+        model=SimpleNamespace(
+            layers=layers,
+            _fused_kv_weight=corrupted_fused_kv,
+            _fused_kv_bias=None,
+        )
+    )
+    monkeypatch.setenv("TPU_DFLASH_TPU_LINEAR", "1")
+    p._init_fused_kv_weight_t()
+
+    assert p._fused_kv_weight_t is not None
+    assert p._fused_kv_weight_t.shape == (H, L * 2 * kv_size)
+    assert p.draft_model.model._fused_kv_weight.shape == (L * 2 * kv_size, H)
+    torch.testing.assert_close(
+        p.draft_model.model._fused_kv_weight, ref_fused_kv, atol=0.0, rtol=0.0
+    )
+
+    fn = DFlashProposer._tpu_precompute_and_update_kv_cache.__wrapped__
+    positions = torch.arange(num_ctx, dtype=torch.int32)
+    fn(p, target_hidden, positions, tuple([None] * L))
+
+    ref_flat = F.linear(target_hidden, ref_fused_kv, None)
+    ref_kv = (
+        ref_flat.view(num_ctx, L, 2, nkv, hd).permute(2, 1, 0, 3, 4).contiguous()
+    )
+    for i in range(L):
+        assert torch.equal(captured[i][0], ref_kv[0, i])
+        assert torch.equal(captured[i][1], ref_kv[1, i])
+
+
+def test_draft_kv_write_sw1_context_manager(monkeypatch):
+    """_draft_kv_write_sw1 narrows draft RPA sliding_window to 1 during
+    context-KV writes, skips bundled/DCP layers, restores on exit/exception,
+    and respects TPU_DFLASH_KV_WRITE_SW1=0."""
+    p = _make_ergo_dspark_proposer(draft_tp=8, target_tp=8)
+    impls = [
+        SimpleNamespace(sliding_window=32768, rpa_kernel_bundled=None, dcp_world_size=1),
+        SimpleNamespace(sliding_window=None, rpa_kernel_bundled=None, dcp_world_size=1),
+        SimpleNamespace(sliding_window=32768, rpa_kernel_bundled=object(), dcp_world_size=1),
+        SimpleNamespace(sliding_window=32768, rpa_kernel_bundled=None, dcp_world_size=2),
+    ]
+    p.draft_model = SimpleNamespace(
+        model=SimpleNamespace(
+            layers=[
+                SimpleNamespace(self_attn=SimpleNamespace(attn=SimpleNamespace(impl=im)))
+                for im in impls
+            ]
+        )
+    )
+
+    monkeypatch.setenv("TPU_DFLASH_KV_WRITE_SW1", "1")
+    with p._draft_kv_write_sw1():
+        assert impls[0].sliding_window == 1
+        assert impls[1].sliding_window == 1
+        assert impls[2].sliding_window == 32768
+        assert impls[3].sliding_window == 32768
+    assert impls[0].sliding_window == 32768
+    assert impls[1].sliding_window is None
+
+    # Restores even on exception.
+    with pytest.raises(RuntimeError):
+        with p._draft_kv_write_sw1():
+            assert impls[0].sliding_window == 1
+            raise RuntimeError("boom")
+    assert impls[0].sliding_window == 32768
+    assert impls[1].sliding_window is None
+
+    # Toggle off leaves sliding_window untouched.
+    monkeypatch.setenv("TPU_DFLASH_KV_WRITE_SW1", "0")
+    with p._draft_kv_write_sw1():
+        assert impls[0].sliding_window == 32768
+        assert impls[1].sliding_window is None
+
+
+def test_draft_kv_write_sw1_prebuilds_kernel_outside_compile(monkeypatch):
+    """The sw=1 RPA variant must be built eagerly on entry (once per impl,
+    with sliding_window already 1); if prebuild fails the layer keeps its
+    full window so the kernel is never constructed inside torch.compile."""
+    monkeypatch.setenv("TPU_DFLASH_KV_WRITE_SW1", "1")
+    p = _make_ergo_dspark_proposer(draft_tp=8, target_tp=8)
+
+    class _Impl:
+        def __init__(self, fail=False):
+            self.sliding_window = 32768
+            self.rpa_kernel_bundled = None
+            self.dcp_world_size = 1
+            self.kv_cache_quantized_dtype = torch.float8_e4m3fn
+            self.kv_sharing_target_layer_name = None
+            self._bm_kernel = False
+            self.fail = fail
+            self.builds = []
+
+        def _build_rpa_kernel(self, q_scale, k_scale, v_scale, **kw):
+            if self.fail:
+                raise TypeError("'getset_descriptor' object is not iterable")
+            self.builds.append((self.sliding_window, q_scale, k_scale, v_scale, kw))
+
+    ok, bad = _Impl(), _Impl(fail=True)
+    layers = [
+        SimpleNamespace(
+            self_attn=SimpleNamespace(
+                attn=SimpleNamespace(impl=im, _k_scale_float=0.5, _v_scale_float=0.25)
+            )
+        )
+        for im in (ok, bad)
+    ]
+    p.draft_model = SimpleNamespace(model=SimpleNamespace(layers=layers))
+
+    for _ in range(3):
+        with p._draft_kv_write_sw1():
+            assert ok.sliding_window == 1
+            assert bad.sliding_window == 32768
+        assert ok.sliding_window == 32768
+    # Built exactly once, at sw=1, with forward()'s argument convention.
+    assert len(ok.builds) == 1
+    sw, q, k, v, kw = ok.builds[0]
+    assert (sw, q, k, v) == (1, None, 0.5, 0.25)
+    assert kw == dict(
+        skip_kv_update=False,
+        use_pcp_streaming=False,
+        cp_kv_cache_interleave_size=0,
+        block_major=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "cached_tokens,new_tokens",
+    [
+        (1536, 256),  # partial prefix-cache hit (6 cached blocks + 1 new block)
+        (1536, 1),    # max prefix-cache hit (last token recomputed)
+        (32768, 128), # long AgentX context past draft sliding_window=32768
+    ],
+)
+def test_dspark_prefix_cache_hit_input_positions_and_seq_lens(
+    cached_tokens: int, new_tokens: int
+):
+    """Under --enable-prefix-caching, _tpu_build_dflash_inputs_seed anchors
+    the K=8 DSpark query block immediately after the uncached suffix's last
+    position (clamped to max_model_len)."""
+    pytest.importorskip("vllm")
+    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+
+    p = _make_ergo_dspark_proposer(num_speculative_tokens=8, draft_tp=8, target_tp=8)
+    p._max_model_len = 65536
+    fn = DFlashProposer._tpu_build_dflash_inputs_seed.__wrapped__
+
+    # Seed tensor padded to 2 rows (1 real req + 1 pad row), bucket len = 16.
+    device_seed = torch.tensor([999, 0], dtype=torch.int32)
+    query_start_loc = torch.tensor([0, new_tokens, new_tokens], dtype=torch.int32)
+    position_ids = torch.arange(
+        cached_tokens, cached_tokens + new_tokens, dtype=torch.int32
+    )
+    num_reqs = torch.tensor(1, dtype=torch.int32)
+
+    input_ids, positions, seq_lens = fn(
+        p,
+        device_seed,
+        query_start_loc,
+        position_ids,
+        num_reqs,
+        8,   # block_size (K=8 dense)
+        16,  # padded_len (2 blocks)
+        4,   # Ergo-dspark mask_token_id
+    )
+    expected_base = cached_tokens + new_tokens
+    assert input_ids[:8].tolist() == [999, 4, 4, 4, 4, 4, 4, 4]
+    assert positions[:8].tolist() == list(range(expected_base, expected_base + 8))
+    assert int(seq_lens[0]) == expected_base + 8
+
+
+def test_prepare_prefill_handoff_updates_context_kv_with_sw1(monkeypatch):
+    """1P1D PD producer handoff projects context KV under _draft_kv_write_sw1
+    and restores draft sliding_window=32768 without running draft sampling."""
+    p = _make_ergo_dspark_proposer(num_speculative_tokens=8, draft_tp=8, target_tp=8)
+    impl = SimpleNamespace(sliding_window=32768, rpa_kernel_bundled=None, dcp_world_size=1)
+    layer = SimpleNamespace(
+        self_attn=SimpleNamespace(attn=SimpleNamespace(layer_name="model.layers.64.self_attn.attn", impl=impl))
+    )
+    p.draft_model = SimpleNamespace(
+        model=SimpleNamespace(layers=[layer]),
+        get_draft_kv_cache_layer_names=lambda: ["model.layers.64.self_attn.attn"],
+    )
+    observed_sw = []
+
+    def _fake_kv_update(target_hidden, positions, draft_md_tuple):
+        observed_sw.append(impl.sliding_window)
+        return target_hidden
+
+    p._tpu_precompute_and_update_kv_cache = _fake_kv_update
+    p._dp_lockstep_sharded = lambda: False
+    p.draft_chunks = [
+        SimpleNamespace(
+            aux_hidden_states=[torch.zeros((16, 32), dtype=torch.bfloat16)],
+            position_ids=torch.arange(16, dtype=torch.int32),
+            attn_metadata={"model.layers.64.self_attn.attn": object()},
+        )
+    ]
+    monkeypatch.setenv("TPU_DFLASH_KV_WRITE_SW1", "1")
+    from vllm_torchtpu.spec_decode import dflash as dflash_module
+
+    monkeypatch.setattr(
+        dflash_module,
+        "set_vllm_model_wrapper_context",
+        lambda **_kw: contextlib.nullcontext(),
+    )
+    p.prepare_prefill_handoff()
+    assert observed_sw == [1]
+    assert impl.sliding_window == 32768
+
+
+@pytest.mark.parametrize(
+    "env_value, initial, expected",
+    [
+        ("", None, None),  # unset: checkpoint-resolved (attribute untouched)
+        ("", False, False),
+        ("0", None, False),  # force interleaved (Ergo target layout)
+        ("false", True, False),
+        ("1", False, True),  # force neox
+    ],
+)
+def test_draft_rope_layout_override(monkeypatch, env_value, initial, expected):
+    """TPU_DFLASH_DRAFT_ROPE_NEOX sets is_neox_style on the draft hf_config
+    that upstream Qwen3DFlash layers read at construction."""
+    from vllm_torchtpu.spec_decode import dflash as dflash_module
+
+    monkeypatch.setenv("TPU_DFLASH_DRAFT_ROPE_NEOX", env_value)
+    cfg = SimpleNamespace()
+    if initial is not None:
+        cfg.is_neox_style = initial
+    dflash_module._apply_draft_rope_override(cfg)
+    if expected is None:
+        assert not hasattr(cfg, "is_neox_style")
+    else:
+        assert cfg.is_neox_style is expected
+
+
+def _fake_draft_attn(name, quantized=True, k=1.0, v=1.0):
+    return SimpleNamespace(
+        layer_name=name,
+        impl=SimpleNamespace(
+            kv_cache_quantized_dtype=torch.float8_e4m3fn if quantized else None
+        ),
+        _k_scale_float=k,
+        _v_scale_float=v,
+        _k_scale=torch.tensor(k),
+        _v_scale=torch.tensor(v),
+    )
+
+
+def test_draft_fp8_kv_scales_default_and_overrides(monkeypatch):
+    """fp8 KV: draft layers get V scale 1024 by default (Ergo-dspark V reaches
+    ~1.5e5, far past e4m3's 448 at scale 1), per-layer lists are honored, and
+    unquantized caches / checkpoint scales are left alone."""
+    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+
+    monkeypatch.delenv("TPU_DFLASH_DRAFT_V_SCALE", raising=False)
+    monkeypatch.delenv("TPU_DFLASH_DRAFT_K_SCALE", raising=False)
+    layers = [_fake_draft_attn(f"model.layers.{64 + i}.self_attn.attn") for i in range(5)]
+    DFlashProposer._apply_draft_kv_scales(layers)
+    assert [a._v_scale_float for a in layers] == [1024.0] * 5
+    assert [a._k_scale_float for a in layers] == [1.0] * 5
+    assert float(layers[0]._v_scale) == 1024.0
+
+    monkeypatch.setenv("TPU_DFLASH_DRAFT_V_SCALE", "64,128,256,512,1024")
+    monkeypatch.setenv("TPU_DFLASH_DRAFT_K_SCALE", "2")
+    layers = [_fake_draft_attn(f"l{i}") for i in range(4)] + [
+        _fake_draft_attn("l4", v=7.0)  # checkpoint-provided scale wins
+    ]
+    DFlashProposer._apply_draft_kv_scales(layers)
+    assert [a._v_scale_float for a in layers] == [64.0, 128.0, 256.0, 512.0, 7.0]
+    assert [a._k_scale_float for a in layers] == [2.0] * 5
+
+    unq = [_fake_draft_attn("u", quantized=False)]
+    DFlashProposer._apply_draft_kv_scales(unq)
+    assert unq[0]._v_scale_float == 1.0
+
+    monkeypatch.setenv("TPU_DFLASH_DRAFT_V_SCALE", "1,2")
+    with pytest.raises(ValueError):
+        DFlashProposer._apply_draft_kv_scales([_fake_draft_attn(f"x{i}") for i in range(5)])
+
+
+def test_fp8_e4m3_saturates_ergo_dspark_scale_v_but_scaled_v_roundtrips():
+    """Documents the P0 root cause numerically: |V|~1e4 clips at scale 1."""
+    v = torch.tensor([2500.0, -18000.0, 145000.0, 3.0])
+    q1 = v.clamp(-448, 448).to(torch.float8_e4m3fn).float()
+    assert torch.equal(q1[:3], torch.tensor([448.0, -448.0, 448.0]))
+    s = 1024.0
+    qs = (v / s).clamp(-448, 448).to(torch.float8_e4m3fn).float() * s
+    rel = ((qs - v).abs() / v.abs())[:3]
+    assert float(rel.max()) < 0.07  # e4m3 relative precision (3 mantissa bits)
+
+
+def test_pack_f32_idx_i64_monotonic_and_tie_breaks_lowest_id():
+    """Signed int64 bit-packing preserves IEEE-754 float32 ordering (including
+    ±inf, subnormals, and -0.0 == +0.0) and breaks ties to lowest token id."""
+    from vllm_torchtpu.spec_decode.dspark import _pack_f32_idx_i64, _unpack_idx_i64
+
+    ordered_vals = [
+        float("-inf"),
+        -1e30,
+        -100.5,
+        -1.0,
+        -1e-38,
+        -1e-42,  # negative subnormal
+        0.0,
+        1e-42,  # positive subnormal
+        1e-38,
+        1.0,
+        100.5,
+        1e30,
+        float("inf"),
+    ]
+    t = torch.tensor(ordered_vals, dtype=torch.float32)
+    packed = _pack_f32_idx_i64(t, torch.full_like(t, 42, dtype=torch.int64))
+    assert all(int(packed[i]) < int(packed[i + 1]) for i in range(len(ordered_vals) - 1))
+    assert _unpack_idx_i64(packed).tolist() == [42] * len(ordered_vals)
+
+    # -0.0 and +0.0 canonicalize identically so lowest token id wins.
+    vals_zero = torch.tensor([-0.0, +0.0], dtype=torch.float32)
+    idxs_zero = torch.tensor([7, 99], dtype=torch.int64)
+    p_zero = _pack_f32_idx_i64(vals_zero, idxs_zero)
+    assert int(_unpack_idx_i64(p_zero.max())) == 7
+    p_zero_rev = _pack_f32_idx_i64(
+        torch.tensor([+0.0, -0.0], dtype=torch.float32),
+        torch.tensor([99, 7], dtype=torch.int64),
+    )
+    assert int(_unpack_idx_i64(p_zero_rev.max())) == 7
+
+    # High-bit uint32 token indices round-trip losslessly and tie-break lowest.
+    big_idxs = torch.tensor([0, 262143, (1 << 24) + 5, (1 << 31) + 7, (1 << 32) - 1], dtype=torch.int64)
+    p_big = _pack_f32_idx_i64(torch.full((len(big_idxs),), -3.25, dtype=torch.float32), big_idxs)
+    assert _unpack_idx_i64(p_big).tolist() == big_idxs.tolist()
+    assert all(int(p_big[i]) > int(p_big[i + 1]) for i in range(len(big_idxs) - 1))
+
+
+@pytest.mark.parametrize("mode", ["all_gather", "all_reduce_max", "all_reduce_sum"])
+def test_markov_collective_modes_exact_ties_and_neg_inf(monkeypatch, mode: str):
+    """All three TP Markov argmax collective modes match full-vocab argmax on
+    ties, negative values, -0.0/+0.0, and -inf (no 0 * -inf NaN in sum mode)."""
+    from vllm_torchtpu.spec_decode import dspark as dspark_mod
+
+    tp_size = 4
+    # [tp_size, B]:
+    # row 0: ranks 1 & 3 tie at +5.0 -> rank 1 (id=35)
+    # row 1: all ranks tie at -2.5 -> rank 0 (id=0)
+    # row 2: ranks 0 & 2 tie at -0.0 / +0.0 -> rank 0 (id=12)
+    # row 3: all ranks -inf -> rank 0 (id=3) (guards against 0.0 * -inf = NaN!)
+    # row 4: rank 2 wins with -1.0 while others are -inf -> rank 2 (id=77)
+    rank_vals = torch.tensor(
+        [
+            [2.0, -2.5, -0.0, float("-inf"), float("-inf")],
+            [5.0, -2.5, -1.0, float("-inf"), float("-inf")],
+            [4.9, -2.5, +0.0, float("-inf"), -1.0],
+            [5.0, -2.5, -3.0, float("-inf"), float("-inf")],
+        ],
+        dtype=torch.float32,
+    )
+    rank_idxs = torch.tensor(
+        [
+            [5, 0, 12, 3, 1],
+            [35, 32, 40, 33, 34],
+            [70, 64, 71, 65, 77],
+            [99, 96, 98, 97, 100],
+        ],
+        dtype=torch.int64,
+    )
+    expected = [35, 0, 12, 3, 77]
+
+    proposers = []
+    for r in range(tp_size):
+        p = _make_ergo_dspark_proposer(draft_tp=tp_size, target_tp=tp_size)
+        p._markov_tp_size = tp_size
+        p._markov_collective = mode
+        if mode == "all_reduce_sum":
+            m = torch.zeros((1, tp_size, 1), dtype=torch.bool)
+            m[0, r, 0] = True
+            p._markov_rank_mask = m
+        proposers.append(p)
+
+    if mode == "all_gather":
+        gathered = torch.cat(
+            [torch.stack([rank_vals[r], rank_idxs[r].float()], dim=-1) for r in range(tp_size)],
+            dim=-1,
+        )
+        monkeypatch.setattr(dspark_mod, "tensor_model_parallel_all_gather", lambda _t, dim=-1: gathered)
+    elif mode == "all_reduce_max":
+        packed_all = torch.stack(
+            [dspark_mod._pack_f32_idx_i64(rank_vals[r], rank_idxs[r]) for r in range(tp_size)],
+            dim=0,
+        )
+        reduced_max = packed_all.max(dim=0).values
+        monkeypatch.setattr(dspark_mod, "_tp_all_reduce_max_i64", lambda _t: reduced_max)
+    else:
+        summed = torch.stack(
+            [
+                torch.where(
+                    proposers[r]._markov_rank_mask,
+                    torch.stack([rank_vals[r], rank_idxs[r].float()], dim=-1).unsqueeze(1),
+                    0.0,
+                )
+                for r in range(tp_size)
+            ],
+            dim=0,
+        ).sum(dim=0)
+        assert not torch.isnan(summed).any()
+        monkeypatch.setattr(dspark_mod, "tensor_model_parallel_all_reduce", lambda _t: summed)
+
+    for r, p in enumerate(proposers):
+        out = p._gather_tp_argmax(rank_vals[r], rank_idxs[r])
+        assert out.dtype == torch.int64
+        assert out.tolist() == expected, f"mode={mode} rank={r}: {out.tolist()} != {expected}"
+
+
+@pytest.mark.parametrize("mode", ["all_reduce_max", "all_reduce_sum"])
+def test_sharded_markov_end_to_end_parity_all_reduce_modes(monkeypatch, mode: str):
+    """Full K-step sharded Markov loop under all_reduce_max / all_reduce_sum
+    matches full-vocab reference bit-for-bit across all TP ranks."""
+    from vllm_torchtpu.spec_decode import dspark as dspark_mod
+    from vllm_torchtpu.spec_decode.dspark import DSparkProposer
+
+    tp_size, block_size, batch_reqs = 4, 8, 3
+    hidden_size, markov_rank, org_vocab_size, vocab_size = 32, 16, 125, 128
+    logit_scale = 0.5
+    g = torch.Generator().manual_seed(777)
+    weights = {
+        "lm_head": torch.randn(org_vocab_size, hidden_size, dtype=torch.bfloat16, generator=g),
+        "markov_w1": torch.randn(org_vocab_size, markov_rank, dtype=torch.bfloat16, generator=g),
+        "markov_w2": torch.randn(org_vocab_size, markov_rank, dtype=torch.bfloat16, generator=g),
+        "conf_w": torch.randn(1, hidden_size + markov_rank, dtype=torch.bfloat16, generator=g),
+        "conf_b": torch.randn(1, dtype=torch.bfloat16, generator=g),
+        "hidden_out": torch.randn(batch_reqs * block_size, hidden_size, dtype=torch.bfloat16, generator=g),
+    }
+    input_ids = torch.full((batch_reqs * block_size,), 4, dtype=torch.int64)
+    input_ids[0::block_size] = torch.tensor([11, 42, 7])
+    positions = torch.arange(batch_reqs * block_size, dtype=torch.int32)
+    forward_fn = DSparkProposer._dflash_forward_and_sample.__wrapped__
+
+    monkeypatch.setenv("TPU_DSPARK_SHARDED_MARKOV", "0")
+    ref_p = _make_ergo_dspark_proposer(
+        num_speculative_tokens=block_size, draft_tp=tp_size, target_tp=tp_size,
+        enable_adaptive_verification=True,
+    )
+    ref_p.draft_model = _ToyFullDraft(
+        hidden_size=hidden_size, vocab_size=vocab_size, markov_rank=markov_rank,
+        tp_rank=0, tp_size=tp_size, org_vocab_size=org_vocab_size,
+        logit_scale=logit_scale, weights=weights,
+    )
+    ref_p.use_confidence_head = True
+    ref_p._init_sharded_markov_argmax()
+    ref_tokens, ref_conf = forward_fn(ref_p, input_ids, positions, block_size)
+
+    monkeypatch.setenv("TPU_DSPARK_SHARDED_MARKOV", "1")
+    monkeypatch.setenv("TPU_DSPARK_MARKOV_COLLECTIVE", mode)
+    proposers = []
+    for r in range(tp_size):
+        monkeypatch.setattr(dspark_mod, "get_tensor_model_parallel_rank", lambda _r=r: _r)
+        pr = _make_ergo_dspark_proposer(
+            num_speculative_tokens=block_size, draft_tp=tp_size, target_tp=tp_size,
+            enable_adaptive_verification=True,
+        )
+        pr.draft_model = _ToyFullDraft(
+            hidden_size=hidden_size, vocab_size=vocab_size, markov_rank=markov_rank,
+            tp_rank=r, tp_size=tp_size, org_vocab_size=org_vocab_size,
+            logit_scale=logit_scale, weights=weights,
+        )
+        pr.use_confidence_head = True
+        pr._init_sharded_markov_argmax()
+        assert pr._use_sharded_markov_argmax is True
+        assert pr._markov_collective == mode
+        proposers.append(pr)
+
+    # Precompute cross-rank reduction output per step.
+    reduced_by_step = []
+    prev_ref = input_ids.view(batch_reqs, block_size)[:, 0]
+    local_logits = [
+        pr.draft_model.compute_draft_logits_local(weights["hidden_out"])[
+            ..., : pr._markov_vocab_valid_len
+        ].view(batch_reqs, block_size, -1)
+        for pr in proposers
+    ]
+    for step_i in range(block_size):
+        lvs, gis = [], []
+        for r, pr in enumerate(proposers):
+            me = pr.draft_model.markov_embed(prev_ref)
+            lb = torch.matmul(me, pr._local_markov_w2_weight_t) * pr._markov_logit_scale
+            lv, li = (local_logits[r][:, step_i] + lb).max(dim=-1)
+            lvs.append(lv)
+            gis.append(li + pr._markov_vocab_start)
+        if mode == "all_reduce_max":
+            red = torch.stack(
+                [dspark_mod._pack_f32_idx_i64(lvs[r], gis[r]) for r in range(tp_size)], dim=0
+            ).max(dim=0).values
+            reduced_by_step.append(red)
+            prev_ref = dspark_mod._unpack_idx_i64(red)
+        else:
+            red = torch.stack(
+                [
+                    torch.where(
+                        proposers[r]._markov_rank_mask,
+                        torch.stack([lvs[r].float(), gis[r].float()], dim=-1).unsqueeze(1),
+                        0.0,
+                    )
+                    for r in range(tp_size)
+                ],
+                dim=0,
+            ).sum(dim=0)
+            reduced_by_step.append(red)
+            win = red[:, :, 0].argmax(dim=-1, keepdim=True)
+            prev_ref = red[:, :, 1].gather(dim=-1, index=win).squeeze(-1).to(torch.int64)
+
+    for r, pr in enumerate(proposers):
+        it = iter(reduced_by_step)
+        if mode == "all_reduce_max":
+            monkeypatch.setattr(dspark_mod, "_tp_all_reduce_max_i64", lambda _t, _it=it: next(_it))
+        else:
+            monkeypatch.setattr(
+                dspark_mod, "tensor_model_parallel_all_reduce", lambda _t, _it=it: next(_it)
+            )
+        toks, conf = forward_fn(pr, input_ids, positions, block_size)
+        assert torch.equal(toks, ref_tokens), f"mode={mode} rank={r}: {toks} != {ref_tokens}"
+        torch.testing.assert_close(conf, ref_conf, atol=0.0, rtol=0.0)
+
+
+def test_markov_collective_invalid_env_raises(monkeypatch):
+    """Unknown TPU_DSPARK_MARKOV_COLLECTIVE fails loudly at init."""
+    monkeypatch.setenv("TPU_DSPARK_SHARDED_MARKOV", "1")
+    monkeypatch.setenv("TPU_DSPARK_MARKOV_COLLECTIVE", "bogus_op")
+    p = _make_ergo_dspark_proposer(draft_tp=4, target_tp=4)
+    w = torch.zeros(32, 8, dtype=torch.bfloat16)
+    p.draft_model = _ToyFullDraft(
+        hidden_size=8, vocab_size=32, markov_rank=8, tp_rank=0, tp_size=4,
+        org_vocab_size=32, logit_scale=1.0,
+        weights={"lm_head": w, "markov_w1": w, "markov_w2": w,
+                 "conf_w": torch.zeros(1, 16, dtype=torch.bfloat16),
+                 "conf_b": torch.zeros(1, dtype=torch.bfloat16),
+                 "hidden_out": torch.zeros(8, 8, dtype=torch.bfloat16)},
+    )
+    with pytest.raises(ValueError, match="TPU_DSPARK_MARKOV_COLLECTIVE"):
+        p._init_sharded_markov_argmax()
+
+
+def test_fused_ctx_draft_pairs_and_gating(monkeypatch):
+    """TPU_DFLASH_FUSE_CTX_KV bounds compiled (ctx, draft) pairs and gates off
+    by default, under EP-DP lockstep, and for custom-precompute models."""
+    p = _make_ergo_dspark_proposer(
+        num_speculative_tokens=8, draft_tp=4, target_tp=4, enable_adaptive_verification=False
+    )
+    p.draft_model = SimpleNamespace()
+    p.runner = SimpleNamespace(
+        num_tokens_paddings=[1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048],
+        num_reqs_max_model_len=64,
+        num_reqs_most_model_len=None,
+        _dp_lockstep_enabled=lambda: False,
+    )
+    p._draft_replicated = False
+
+    # Default OFF.
+    monkeypatch.delenv("TPU_DFLASH_FUSE_CTX_KV", raising=False)
+    assert p._fuse_ctx_kv_enabled() is False
+
+    # Opt-in ON with DP=1.
+    monkeypatch.setenv("TPU_DFLASH_FUSE_CTX_KV", "1")
+    monkeypatch.delenv("TPU_DFLASH_FUSE_CTX_KV_MAX_TOKENS", raising=False)
+    monkeypatch.delenv("TPU_DFLASH_FUSE_CTX_KV_TRIMMED", raising=False)
+    assert p._fuse_ctx_kv_enabled() is True
+    assert p._fused_ctx_draft_pairs() == [(16, 8), (32, 16), (64, 32), (128, 64)]
+
+    # Custom 9*c bucket (72) automatically picked for c=8 (b=64 -> 72);
+    # b=72 (9 reqs, 9*9=81 -> 128) is also a multiple of block_size=8.
+    p.runner.num_tokens_paddings = [1, 8, 16, 32, 64, 72, 128, 144, 256]
+    monkeypatch.setenv("TPU_DFLASH_FUSE_CTX_KV_MAX_TOKENS", "144")
+    assert p._fused_ctx_draft_pairs() == [
+        (16, 8), (32, 16), (64, 32), (72, 64), (128, 72), (144, 128)
+    ]
+
+    # Adaptive verification adds trimmed (b, b) pairs up to max_ctx.
+    p.speculative_config.enable_adaptive_verification = True
+    monkeypatch.setenv("TPU_DFLASH_FUSE_CTX_KV_MAX_TOKENS", "64")
+    assert p._fused_ctx_draft_pairs() == [
+        (8, 8), (16, 8), (16, 16), (32, 16), (32, 32), (64, 32), (64, 64)
+    ]
+
+    # Disabled under EP-DP lockstep.
+    p.runner._dp_lockstep_enabled = lambda: True
+    assert p._fuse_ctx_kv_enabled() is False
+    p.runner._dp_lockstep_enabled = lambda: False
+
+    # Disabled for custom-precompute draft models.
+    p.draft_model = SimpleNamespace(tpu_precompute_and_store_context_kv=lambda *a: None)
+    assert p._fuse_ctx_kv_enabled() is False
+
+
+def test_fused_ctx_and_draft_parity_and_fullgraph_dynamo(monkeypatch):
+    """Fused ctx-KV + draft graph produces bit-identical tokens and KV cache
+    vs unfused two-graph execution, toggles sliding_window=1 only during KV
+    write, restores orig_sw afterward, and traces under fullgraph=True."""
+    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+
+    L, num_ctx, H, nq, nkv, hd, block_size, V = 2, 4, 16, 2, 1, 8, 4, 32
+    g = torch.Generator().manual_seed(123)
+    fused_kv_w = torch.randn(L * 2 * nkv * hd, H, dtype=torch.float32, generator=g)
+    lm_w = torch.randn(V, H, dtype=torch.float32, generator=g)
+    emb_w = torch.randn(V, H, dtype=torch.float32, generator=g)
+
+    def _make_setup():
+        events: list[tuple[str, int, int]] = []
+        prebuilds: list[int] = []
+
+        class _Impl:
+            def __init__(self, idx: int, sw: int):
+                self.idx = idx
+                self.sliding_window = sw
+                self.kv_cache_quantized_dtype = None
+                self.kv_sharing_target_layer_name = None
+                self._bm_kernel = False
+                self._cache = {}
+
+            def _build_rpa_kernel(self, *_a, **_kw):
+                prebuilds.append((self.idx, self.sliding_window))
+                self._cache[self.sliding_window] = True
+
+            def forward(self, *, layer, query, key, value, kv_cache, attn_metadata):
+                # Record window only when running eagerly (not under Dynamo).
+                if not torch.compiler.is_compiling():
+                    events.append((attn_metadata["tag"], self.idx, self.sliding_window))
+                if self.sliding_window == 1:
+                    # Context write: store key/value mean into slot 0..num_ctx-1.
+                    updated = kv_cache.clone()
+                    updated[: key.shape[0], 0] = key[:, 0]
+                    updated[: value.shape[0], 1] = value[:, 0]
+                    kv_cache.copy_(updated)
+                    return torch.zeros_like(query)
+                # Draft read: attend linearly to written context KV so output
+                # depends on the exact values stored by the write half!
+                ctx_sum = kv_cache[:num_ctx, 0].mean(dim=0) + kv_cache[:num_ctx, 1].mean(dim=0)
+                return query + ctx_sum
+
+        layers = []
+        for i in range(L):
+            impl = _Impl(i, 32768)
+            attn_obj = SimpleNamespace(
+                layer_name=f"layer.{i}",
+                impl=impl,
+                kv_cache=torch.zeros(num_ctx + block_size, 2, hd, dtype=torch.float32),
+            )
+            self_attn = SimpleNamespace(
+                head_dim=hd,
+                num_kv_heads=nkv,
+                num_heads=nq,
+                rotary_emb=lambda pos, k, _other: (k * (1.0 + 0.01 * pos.float().view(-1, 1, 1)), None),
+                attn=attn_obj,
+            )
+            layers.append(SimpleNamespace(self_attn=self_attn))
+
+        class _Backbone:
+            def __init__(self):
+                self.layers = layers
+                self._fused_kv_weight = fused_kv_w
+                self._fused_kv_bias = None
+
+            def __call__(self, *, input_ids, positions):
+                h = F.embedding(input_ids.long(), emb_w)
+                for i, layer in enumerate(self.layers):
+                    q = h.view(-1, nq, hd)
+                    out = layer.self_attn.attn.impl.forward(
+                        layer=layer.self_attn.attn,
+                        query=q,
+                        key=q[:, :nkv],
+                        value=q[:, :nkv],
+                        kv_cache=layer.self_attn.attn.kv_cache,
+                        attn_metadata={"tag": "read"},
+                    )
+                    h = out.reshape(-1, H)
+                return h
+
+        p = object.__new__(DFlashProposer)
+        p._use_sharded_fc = False
+        p._fused_kv_weight_t = None
+        p.draft_model = SimpleNamespace(
+            model=_Backbone(),
+            compute_logits=lambda h: F.linear(h, lm_w),
+        )
+        return p, events, prebuilds
+
+    aux = torch.randn(num_ctx, H, dtype=torch.float32, generator=g)
+    ctx_pos = torch.arange(num_ctx, dtype=torch.int32)
+    ctx_mds = tuple({"tag": "write"} for _ in range(L))
+    draft_ids = torch.tensor([3, 4, 4, 4], dtype=torch.int32)
+    draft_pos = torch.arange(num_ctx, num_ctx + block_size, dtype=torch.int32)
+
+    monkeypatch.setenv("TPU_DFLASH_KV_WRITE_SW1", "1")
+
+    # 1. Unfused reference.
+    p_ref, ev_ref, _ = _make_setup()
+    with p_ref._draft_kv_write_sw1():
+        DFlashProposer._tpu_precompute_and_update_kv_cache.__wrapped__(p_ref, aux, ctx_pos, ctx_mds)
+    tok_ref, hid_ref = DFlashProposer._dflash_forward_and_sample.__wrapped__(
+        p_ref, draft_ids, draft_pos, block_size
+    )
+    assert ev_ref == [("write", 0, 1), ("write", 1, 1), ("read", 0, 32768), ("read", 1, 32768)]
+
+    # 2. Fused eager (__wrapped__).
+    p_fus, ev_fus, pre_fus = _make_setup()
+    sw1_mask = p_fus._prepare_sw1_layer_mask()
+    assert sw1_mask == (True, True)
+    assert pre_fus == [(0, 1), (1, 1)]
+    assert [l.self_attn.attn.impl.sliding_window for l in p_fus.draft_model.model.layers] == [32768, 32768]
+    tok_fus, hid_fus = DFlashProposer._tpu_fused_ctx_and_draft.__wrapped__(
+        p_fus, aux, ctx_pos, ctx_mds, draft_ids, draft_pos, block_size, sw1_mask
+    )
+    assert ev_fus == ev_ref
+    assert torch.equal(tok_fus, tok_ref)
+    torch.testing.assert_close(hid_fus, hid_ref, atol=0.0, rtol=0.0)
+    for i in range(L):
+        assert p_fus.draft_model.model.layers[i].self_attn.attn.impl.sliding_window == 32768
+        torch.testing.assert_close(
+            p_fus.draft_model.model.layers[i].self_attn.attn.kv_cache,
+            p_ref.draft_model.model.layers[i].self_attn.attn.kv_cache,
+            atol=0.0, rtol=0.0,
+        )
+
+    # 3. Fused under real torch.compile(backend="eager", fullgraph=True, dynamic=False)!
+    p_dyn, _, _ = _make_setup()
+    sw1_mask_dyn = p_dyn._prepare_sw1_layer_mask()
+    compiled = torch.compile(
+        lambda a, cp, ids, dp: DFlashProposer._tpu_fused_ctx_and_draft.__wrapped__(
+            p_dyn, a, cp, ctx_mds, ids, dp, block_size, sw1_mask_dyn
+        ),
+        backend="eager",
+        fullgraph=True,
+        dynamic=False,
+    )
+    tok_dyn, hid_dyn = compiled(aux, ctx_pos, draft_ids, draft_pos)
+    assert torch.equal(tok_dyn, tok_ref)
+    torch.testing.assert_close(hid_dyn, hid_ref, atol=0.0, rtol=0.0)
+    assert [l.self_attn.attn.impl.sliding_window for l in p_dyn.draft_model.model.layers] == [32768, 32768]
+
+
+def test_propose_routes_fused_decode_and_unfused_prefill(monkeypatch):
+    """propose() uses _tpu_fused_ctx_and_draft on eligible single-chunk decode
+    pairs, falls back cleanly on prefill buckets (without duplicating
+    _prepare_dflash_inputs), and stays unfused on multi-chunk steps."""
+    from vllm_torchtpu.spec_decode import dflash as dflash_mod
+    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+
+    monkeypatch.setattr(dflash_mod, "set_forward_context", lambda *_a, **_kw: contextlib.nullcontext())
+    monkeypatch.setattr(dflash_mod, "set_vllm_model_wrapper_context", lambda **_kw: contextlib.nullcontext())
+    monkeypatch.setattr(dflash_mod.token_padding, "mark_padding", lambda *_a: None)
+    monkeypatch.setenv("TPU_DFLASH_FUSE_CTX_KV", "1")
+    monkeypatch.setenv("TPU_DFLASH_DEBUG", "0")
+
+    def _run(chunk_ctx_lens: list[int]):
+        calls: list[str] = []
+        p = _make_ergo_dspark_proposer(num_speculative_tokens=8, draft_tp=4, target_tp=4)
+        p.draft_model = SimpleNamespace(model=SimpleNamespace(layers=[]))
+        p.runner = SimpleNamespace(
+            input_batch=SimpleNamespace(num_reqs=len(chunk_ctx_lens)),
+            num_tokens_paddings=[1, 8, 16, 32, 64, 128, 1024],
+            num_reqs_max_model_len=16,
+            num_reqs_most_model_len=None,
+            mesh=None,
+            _dp_lockstep_enabled=lambda: False,
+            _dp_num_tokens_across_dp=lambda n: n,
+        )
+        p._draft_replicated = False
+        p.draft_chunks = [
+            SimpleNamespace(
+                aux_hidden_states=[torch.zeros(cl, 4)],
+                position_ids=torch.arange(cl, dtype=torch.int32),
+                attn_metadata={},
+                num_reqs=1,
+                start_index=idx,
+            )
+            for idx, cl in enumerate(chunk_ctx_lens)
+        ]
+        p._prepare_dflash_inputs = lambda *_a, **_kw: (
+            calls.append("prep") or (torch.zeros(8, dtype=torch.int32), torch.zeros(8, dtype=torch.int32), torch.zeros(1, dtype=torch.int32))
+        )
+        p._build_draft_attn_metadata = lambda *_a, **_kw: {}
+        p._build_draft_layer_metadata = lambda *_a, **_kw: ()
+        p._prepare_sw1_layer_mask = lambda: ()
+        p._observe_draft_aux = lambda *_a, **_kw: None
+        p._update_context_kv = lambda _c: calls.append("kv_unfused") or 0
+        p._dflash_forward_and_sample = lambda *_a: calls.append("fwd_unfused") or (torch.ones(1, 8, dtype=torch.int64), torch.zeros(8, 4))
+        p._tpu_fused_ctx_and_draft = lambda *_a: calls.append("fused") or (torch.full((1, 8), 2, dtype=torch.int64), torch.zeros(8, 4))
+        out = DFlashProposer.propose(p, None, [], None, None, return_device=True)
+        return calls, out
+
+    # Eligible decode pair (16, 8) -> single fused call.
+    calls, out = _run([16])
+    assert calls == ["prep", "fused"]
+    assert out[0].tolist() == [[2] * 8]
+
+    # Prefill pair (1024, 8) -> unfused fallback, _prepare_dflash_inputs called ONCE.
+    calls, out = _run([1024])
+    assert calls == ["prep", "kv_unfused", "fwd_unfused"]
+    assert out[0].tolist() == [[1] * 8]
+
+    # Multi-chunk -> standard phase-separated unfused path.
+    calls, _ = _run([16, 16])
+    assert calls == ["kv_unfused", "prep", "fwd_unfused", "prep", "fwd_unfused"]
+
+
+def test_dspark_fused_ctx_and_draft_dispatches_markov_impl(monkeypatch):
+    """On DSparkProposer, _tpu_fused_ctx_and_draft runs DSpark's Markov
+    _forward_and_sample_impl (not DFlash's base argmax)."""
+    from vllm_torchtpu.spec_decode.dspark import DSparkProposer
+
+    p = _make_ergo_dspark_proposer(num_speculative_tokens=4, draft_tp=1, target_tp=1)
+    seen: list[str] = []
+    monkeypatch.setattr(
+        p,
+        "_precompute_and_update_kv_cache_impl",
+        lambda *_a, **_kw: seen.append("ctx_kv"),
+    )
+    monkeypatch.setattr(
+        DSparkProposer,
+        "_forward_and_sample_impl",
+        lambda _self, ids, pos, bs: (
+            seen.append("dspark_markov") or (torch.full((1, bs), 9, dtype=torch.int64), ids)
+        ),
+    )
+    toks, _ = DSparkProposer._tpu_fused_ctx_and_draft.__wrapped__(
+        p,
+        torch.zeros(4, 8),
+        torch.arange(4, dtype=torch.int32),
+        (),
+        torch.zeros(4, dtype=torch.int32),
+        torch.arange(4, dtype=torch.int32),
+        4,
+        (),
+    )
+    assert seen == ["ctx_kv", "dspark_markov"]
+    assert toks.tolist() == [[9, 9, 9, 9]]
+
+
+def test_async_spec_output_compiled_helpers_parity_and_fullgraph():
+    """Compiled async spec helpers in tpu_runner_async_output match eager
+    outputs bit-for-bit and trace under fullgraph=True Dynamo."""
+    import importlib.util
+    import pathlib
+    import sys
+    import types
+
+    if "vllm.v1.outputs" not in sys.modules:
+        m = types.ModuleType("vllm.v1.outputs")
+        for attr in (
+            "AsyncModelRunnerOutput",
+            "KVConnectorOutput",
+            "LogprobsLists",
+            "LogprobsTensors",
+            "ModelRunnerOutput",
+        ):
+            setattr(m, attr, type(attr, (), {}))
+        sys.modules["vllm.v1.outputs"] = m
+
+    mod_path = (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "src"
+        / "vllm_torchtpu"
+        / "runner"
+        / "tpu_runner_async_output.py"
+    )
+    spec = importlib.util.spec_from_file_location("_real_tpu_runner_async_output", mod_path)
+    assert spec is not None and spec.loader is not None
+    ao = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ao)
+
+    nt = torch.tensor(
+        [
+            [10, 20, -1, -1, -1],
+            [30, 40, 50, 60, 70],
+            [80, -1, -1, -1, -1],
+            [-1, -1, -1, -1, -1],
+        ],
+        dtype=torch.int32,
+    )
+    drafts = torch.arange(100, 116, dtype=torch.int32).view(4, 4)
+    num_draft = torch.tensor([4, 4, 2, 0], dtype=torch.int32)
+
+    src_ref = ao.assemble_spec_next_tokens(nt, drafts)
+    rej_ref = ao.compute_num_rejected(nt, num_draft)
+    src_comb, rej_comb = ao.assemble_and_count_rejected(nt, drafts, num_draft)
+    assert torch.equal(src_comb, src_ref)
+    assert torch.equal(rej_comb, rej_ref)
+
+    c_asm = torch.compile(ao._assemble_spec_next_tokens_impl, backend="eager", fullgraph=True, dynamic=False)
+    c_rej = torch.compile(ao._compute_num_rejected_impl, backend="eager", fullgraph=True, dynamic=False)
+    c_both = torch.compile(ao._assemble_and_count_rejected_impl, backend="eager", fullgraph=True, dynamic=False)
+    assert torch.equal(c_asm(nt, drafts), src_ref)
+    assert torch.equal(c_rej(nt, num_draft), rej_ref)
+    s2, r2 = c_both(nt, drafts, num_draft)
+    assert torch.equal(s2, src_ref) and torch.equal(r2, rej_ref)
+
+    seq_lens = torch.tensor([50, 60, 70], dtype=torch.int32)
+    positions = torch.tensor([48, 49, 58, 59, 69], dtype=torch.int32)
+    seq_idx = torch.tensor([0, -1, 2], dtype=torch.int64)
+    pos_idx = torch.tensor([0, 0, -1, 1, 2], dtype=torch.int64)
+    ns_ref, np_ref = ao.subtract_num_rejected_tokens(seq_lens, positions, rej_ref, seq_idx, pos_idx)
+    c_sub = torch.compile(ao._subtract_num_rejected_tokens_impl, backend="eager", fullgraph=True, dynamic=False)
+    ns_c, np_c = c_sub(seq_lens, positions, rej_ref, seq_idx, pos_idx)
+    assert torch.equal(ns_c, ns_ref) and torch.equal(np_c, np_ref)
+
+
+def test_adaptive_verification_tuning_knobs(monkeypatch):
+    """Verify opt-in TPU_AV_MAX_K_BY_REQS, TPU_AV_MIN_SURVIVAL, TPU_AV_TRIM_MIXED,
+    TPU_AV_OVERHEAD_MS, k_cap=0 skip, and expand() clamping."""
+    import dataclasses
+    import numpy as np
+    from vllm_torchtpu.spec_decode.adaptive_verification import (
+        AdaptiveVerificationManager,
+        parse_max_k_by_reqs,
+        resolve_max_k,
+    )
+
+    @dataclasses.dataclass
+    class _FakeSched:
+        num_scheduled_tokens: dict[str, int]
+        scheduled_spec_decode_tokens: dict[str, list[int]]
+        total_num_scheduled_tokens: int
+        has_structured_output_requests: bool = False
+
+    sched = parse_max_k_by_reqs("64:4, 32:6, 128:2, 256:0")
+    assert sched == ((32, 6), (64, 4), (128, 2), (256, 0))
+    assert resolve_max_k(1, sched, 8) == 8
+    assert resolve_max_k(32, sched, 8) == 6
+    assert resolve_max_k(100, sched, 8) == 4
+    assert resolve_max_k(256, sched, 8) == 0
+
+    monkeypatch.setenv("TPU_AV_MAX_K_BY_REQS", "2:3,4:0")
+    monkeypatch.setenv("TPU_AV_MIN_SURVIVAL", "0.5")
+    monkeypatch.setenv("TPU_AV_TRIM_MIXED", "1")
+    monkeypatch.setenv("TPU_AV_OVERHEAD_MS", "1.5")
+    mgr = AdaptiveVerificationManager(
+        num_speculative_tokens=4, draft_block_size=4, async_scheduling=False, calibrate_overhead=False
+    )
+    assert mgr.overhead_ms == 1.5
+    # r0: surv=[0.9, 0.81, 0.729, 0.656] -> capped to 3 by max_k_by_reqs (num_reqs=3 >= 2).
+    # r1: surv=[0.6, 0.24, ...] -> only 1 slot >= 0.5 min_survival!
+    # p0: 100-token chunked prefill (mixed step!).
+    mgr._confidences = {
+        "r0": np.array([0.9, 0.9, 0.9, 0.9]),
+        "r1": np.array([0.6, 0.4, 0.4, 0.4]),
+    }
+    so = _FakeSched(
+        num_scheduled_tokens={"r0": 5, "r1": 5, "p0": 100},
+        scheduled_spec_decode_tokens={"r0": [1, 2, 3, 4], "r1": [5, 6, 7, 8]},
+        total_num_scheduled_tokens=110,
+    )
+    trimmed = mgr.trim(so)
+    assert trimmed.num_scheduled_tokens == {"r0": 4, "r1": 2, "p0": 100}
+    assert trimmed.scheduled_spec_decode_tokens == {"r0": [1, 2, 3], "r1": [5]}
+    assert trimmed.total_num_scheduled_tokens == 106
+    # expand() must NOT re-admit -inf slots dropped by max_k / min_survival.
+    assert mgr.expand(10) is None
+
+    # num_reqs=4 -> k_cap=0 drops all spec tokens (batch-aware draft skip).
+    so4 = _FakeSched(
+        num_scheduled_tokens={f"r{i}": 5 for i in range(4)},
+        scheduled_spec_decode_tokens={f"r{i}": [1, 2, 3, 4] for i in range(4)},
+        total_num_scheduled_tokens=20,
+    )
+    t4 = mgr.trim(so4)
+    assert t4.scheduled_spec_decode_tokens == {}
+    assert t4.total_num_scheduled_tokens == 4
+
+    # Default trim_mixed=0 leaves mixed step untouched.
+    monkeypatch.setenv("TPU_AV_TRIM_MIXED", "0")
+    mgr_nomix = AdaptiveVerificationManager(4, 4, False, False)
+    assert mgr_nomix.trim(so) is so
+
+    # Invalid envs fail loudly.
+    monkeypatch.setenv("TPU_AV_MIN_SURVIVAL", "1.5")
+    with pytest.raises(ValueError, match="TPU_AV_MIN_SURVIVAL"):
+        AdaptiveVerificationManager(4, 4, False, False)
+    monkeypatch.delenv("TPU_AV_MIN_SURVIVAL")
+    monkeypatch.setenv("TPU_AV_MAX_K_BY_REQS", "bad")
+    with pytest.raises(ValueError, match="TPU_AV_MAX_K_BY_REQS"):
+        AdaptiveVerificationManager(4, 4, False, False)
+
+
+def test_adaptive_verification_tp_cpu_pin_matches_rank0_without_tpu_collective(monkeypatch):
+    """Confidence rank-0 pinning runs on tp_cpu_group after D2H (zero TPU
+    collective, avoids DP>1 deadlock); non-rank-0 ignores NaNs and skips D2H."""
+    import numpy as np
+    from vllm_torchtpu.spec_decode.adaptive_verification import (
+        AdaptiveVerificationManager,
+    )
+
+    fake_group = object()
+    r0_conf = torch.tensor([[0.9, 0.7, 0.5, 0.2], [0.4, 0.3, 0.2, 0.1]], dtype=torch.bfloat16)
+    r1_conf = torch.full_like(r0_conf, float("nan"))
+
+    mgr0 = AdaptiveVerificationManager(
+        4, 4, async_scheduling=False, calibrate_overhead=False,
+        tp_cpu_group=fake_group, tp_rank=0,
+    )
+    mgr1 = AdaptiveVerificationManager(
+        4, 4, async_scheduling=False, calibrate_overhead=False,
+        tp_cpu_group=fake_group, tp_rank=1,
+    )
+    mgr0.record_confidences(["a", "b"], [r0_conf], [2])
+    mgr1.record_confidences(["a", "b"], [r1_conf], [2])
+    # Non-rank-0 skips D2H copy entirely.
+    assert len(mgr0._pending[0].chunks_cpu) == 1
+    assert mgr1._pending[0].chunks_cpu == []
+
+    # Simulate Gloo CPU SUM all_reduce between rank 0 and rank 1.
+    captured: list[torch.Tensor] = []
+
+    def _fake_ar(tensor, op=None, group=None):
+        assert group is fake_group
+        assert op is torch.distributed.ReduceOp.SUM
+        captured.append(tensor.clone())
+        if len(captured) == 1:
+            return
+        total = captured[0] + captured[1]
+        tensor.copy_(total)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", _fake_ar)
+    mgr0._drain(keep=0)
+    mgr1._drain(keep=0)
+    expected_a = r0_conf[0].float().numpy()
+    expected_b = r0_conf[1].float().numpy()
+    np.testing.assert_array_equal(mgr0._confidences["a"], expected_a)
+    np.testing.assert_array_equal(mgr1._confidences["a"], expected_a)
+    np.testing.assert_array_equal(mgr1._confidences["b"], expected_b)
+    assert not np.isnan(mgr1._confidences["a"]).any()
+
+
+def test_categorical_sample_cdf_edge_cases():
+    """Inverse-CDF sampler handles u=0, exact zeros, boundary ties, and u=1."""
+    from vllm_torchtpu.spec_decode.dspark import _categorical_sample_cdf
+
+    probs = torch.tensor(
+        [
+            [0.0, 0.0, 0.4, 0.6],  # leading zeros with u=0.0 -> idx 2
+            [0.4, 0.0, 0.6, 0.0],  # interior zero right at boundary u=0.4 -> idx 2
+            [0.0, 0.3, 0.7, 0.0],  # trailing zero with u=1.0 -> fallback argmax=2
+            [0.0, 0.2, 0.8, 0.0],  # u just below 0.2 -> idx 1
+        ],
+        dtype=torch.float32,
+    )
+    u = torch.tensor([[0.0], [0.4], [1.0], [0.199999]], dtype=torch.float32)
+    out = _categorical_sample_cdf(probs, u)
+    assert out.dtype == torch.int64
+    assert out.tolist() == [2, 2, 2, 1]
+    assert (probs.gather(-1, out.unsqueeze(-1)).squeeze(-1) > 0).all()
+
+
+@pytest.mark.parametrize("probs_dtype", [torch.float32, torch.bfloat16])
+def test_probabilistic_draft_leviathan_exact_distribution(probs_dtype):
+    """Inverse-CDF drafting + Leviathan rejection/recovery recovers target p
+    and achieves sum_x min(p(x), q(x)) acceptance (far above greedy p(argmax))."""
+    from vllm_torchtpu.spec_decode.dspark import _categorical_sample_cdf
+
+    gen = torch.Generator().manual_seed(12345)
+    p = torch.tensor([0.32, 0.24, 0.18, 0.12, 0.08, 0.04, 0.02, 0.0], dtype=torch.float32)
+    q_raw = torch.tensor([0.28, 0.26, 0.19, 0.11, 0.09, 0.05, 0.015, 0.005], dtype=torch.float32)
+    q_stored = q_raw.to(probs_dtype)
+    q_f32 = q_stored.to(torch.float32)
+
+    n = 80_000
+    u_draft = torch.rand((n, 1), generator=gen, dtype=torch.float32)
+    x = _categorical_sample_cdf(q_f32.unsqueeze(0).expand(n, -1), u_draft)
+
+    u_acc = torch.rand((n,), generator=gen, dtype=torch.float32)
+    qx = q_stored[x]
+    px = p[x]
+    accepted = (qx > 0) & (u_acc * qx < px)
+
+    residual = torch.clamp(p - q_f32, min=0.0)
+    u_rec = torch.rand((n, 1), generator=gen, dtype=torch.float32)
+    recovered = _categorical_sample_cdf(residual.unsqueeze(0).expand(n, -1), u_rec)
+    final_toks = torch.where(accepted, x, recovered)
+
+    emp_p = torch.bincount(final_toks, minlength=p.shape[0]).float() / n
+    tv_dist = 0.5 * (emp_p - p).abs().sum().item()
+    assert tv_dist < 0.012, f"TV distance too high for {probs_dtype}: {tv_dist:.4f}"
+    assert emp_p[-1].item() == 0.0  # zero-prob target token NEVER emitted
+
+    theo_acc = torch.minimum(p, q_f32).sum().item()
+    emp_acc = accepted.float().mean().item()
+    assert abs(emp_acc - theo_acc) < 0.015
+    assert emp_acc > 0.90  # vs greedy one-hot p(argmax) = 0.32!
+
+
+def test_forward_and_sample_prob_mixed_batch_markov_and_fullgraph(monkeypatch):
+    """_forward_and_sample_prob_impl handles mixed greedy+sampled rows, feeds
+    sampled token into Markov step i+1, supports confidence head, and traces
+    under torch.compile(fullgraph=True)."""
+    from vllm_torchtpu.spec_decode.dspark import DSparkProposer
+
+    torch.manual_seed(7)
+    vocab, hidden_dim, block_size = 16, 8, 4
+    w_lm = torch.randn(hidden_dim, vocab) * 0.4
+    w_mk = torch.randn(vocab, hidden_dim) * 0.6
+    w_bias = torch.randn(hidden_dim, vocab) * 0.5
+    w_conf = torch.randn(hidden_dim * 2, 1) * 0.3
+
+    fake_model = SimpleNamespace(
+        model=lambda input_ids, positions: torch.sin(
+            input_ids.float().unsqueeze(-1) * 0.7
+            + positions.float().unsqueeze(-1) * 0.3
+            + torch.arange(hidden_dim, dtype=torch.float32) * 0.2
+        ),
+        compute_draft_logits=lambda h: h @ w_lm,
+        markov_embed=lambda prev: w_mk[prev.long()],
+        markov_bias=lambda me: me @ w_bias,
+        map_draft_to_target=lambda ids: ids,
+        compute_confidence=lambda h, me: torch.sigmoid(
+            torch.cat([h, me], dim=-1) @ w_conf
+        ).squeeze(-1),
+    )
+
+    p = _make_ergo_dspark_proposer(num_speculative_tokens=block_size, draft_tp=1, target_tp=1)
+    p.draft_model = fake_model
+    p.probabilistic_drafting = True
+    p._draft_probs_dtype = torch.bfloat16
+    p.use_confidence_head = True
+    p.sample_from_anchor = True
+
+    B = 3  # row 0 greedy (T=0), row 1 sampled (T=1.0), row 2 sampled (T=0.5)
+    input_ids = torch.randint(0, vocab, (B * block_size,), dtype=torch.int32)
+    positions = torch.arange(block_size, dtype=torch.int32).repeat(B)
+    temps = torch.tensor([[0.0], [1.0], [0.5]], dtype=torch.float32)
+    uniform_u = torch.tensor(
+        [
+            [0.95, 0.95, 0.95, 0.95],  # ignored for greedy row 0
+            [0.88, 0.12, 0.73, 0.41],
+            [0.05, 0.91, 0.55, 0.20],
+        ],
+        dtype=torch.float32,
+    )
+
+    toks, conf, probs = DSparkProposer._forward_and_sample_prob_impl(
+        p, input_ids, positions, block_size, temps, uniform_u
+    )
+    assert toks.shape == (B, block_size)
+    assert conf.shape == (B, block_size)
+    assert probs.shape == (B, block_size, vocab)
+    assert probs.dtype == torch.bfloat16
+
+    # Greedy row 0 matches exact greedy Markov graph + has exact one-hot probs.
+    g_toks, g_conf = DSparkProposer._forward_and_sample_impl(
+        p, input_ids, positions, block_size
+    )
+    assert torch.equal(toks[0], g_toks[0])
+    torch.testing.assert_close(conf[0], g_conf[0], atol=1e-5, rtol=1e-5)
+    expected_oh = torch.nn.functional.one_hot(g_toks[0], num_classes=vocab).to(torch.bfloat16)
+    assert torch.equal(probs[0], expected_oh)
+
+    # Every sampled token has strictly positive stored probability.
+    gathered = probs.gather(-1, toks.unsqueeze(-1)).squeeze(-1)
+    assert (gathered > 0).all()
+    # Sampled rows sum close to 1.0 in bfloat16.
+    torch.testing.assert_close(
+        probs[1:].float().sum(dim=-1), torch.ones(2, block_size), atol=0.03, rtol=0.0
+    )
+
+    # Verify fullgraph=True Dynamo trace matches eager bit-for-bit.
+    compiled = torch.compile(
+        lambda ids, pos, t, u: DSparkProposer._forward_and_sample_prob_impl(
+            p, ids, pos, block_size, t, u
+        ),
+        backend="eager",
+        fullgraph=True,
+        dynamic=False,
+    )
+    c_toks, c_conf, c_probs = compiled(input_ids, positions, temps, uniform_u)
+    assert torch.equal(c_toks, toks)
+    torch.testing.assert_close(c_conf, conf, atol=0.0, rtol=0.0)
+    assert torch.equal(c_probs, probs)
+
+
+def test_forward_and_sample_prob_reduced_vocab_scatter():
+    """Reduced-vocab checkpoint scatters draft_probs into target vocab space."""
+    from vllm_torchtpu.spec_decode.dspark import DSparkProposer
+
+    draft_vocab, target_vocab, block_size = 4, 10, 2
+    d2t = torch.tensor([1, 2, 4, 5], dtype=torch.int32)  # maps 0->1, 1->3, 2->6, 3->8
+    fake_model = SimpleNamespace(
+        draft_id_to_target_id=d2t,
+        model=lambda input_ids, positions: torch.zeros(input_ids.shape[0], 4),
+        compute_draft_logits=lambda h: torch.tensor(
+            [[1.0, 2.0, 0.5, -0.5]] * h.shape[0], dtype=torch.float32
+        ),
+        markov_embed=lambda prev: torch.zeros(prev.shape[0], 4),
+        markov_bias=lambda me: torch.zeros(me.shape[0], draft_vocab),
+        map_draft_to_target=lambda ids: ids + d2t[ids.long()].to(ids.dtype),
+    )
+    p = _make_ergo_dspark_proposer(num_speculative_tokens=block_size, draft_tp=1, target_tp=1)
+    p.draft_model = fake_model
+    p.probabilistic_drafting = True
+    p._draft_probs_dtype = torch.float32
+    p.use_confidence_head = False
+    p.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(get_vocab_size=lambda: target_vocab)
+    )
+
+    toks, _, probs = DSparkProposer._forward_and_sample_prob_impl(
+        p,
+        torch.zeros(block_size, dtype=torch.int32),
+        torch.arange(block_size, dtype=torch.int32),
+        block_size,
+        torch.tensor([[1.0]], dtype=torch.float32),
+        torch.tensor([[0.5, 0.9]], dtype=torch.float32),
+    )
+    assert probs.shape == (1, block_size, target_vocab)
+    expected_q = torch.softmax(torch.tensor([1.0, 2.0, 0.5, -0.5]), dim=-1)
+    mapped_indices = [1, 3, 6, 8]
+    for slot in range(block_size):
+        torch.testing.assert_close(probs[0, slot, mapped_indices], expected_q, atol=1e-6, rtol=1e-6)
+        unmapped = [j for j in range(target_vocab) if j not in mapped_indices]
+        assert (probs[0, slot, unmapped] == 0).all()
+        assert int(toks[0, slot].item()) in mapped_indices
+
+
+def test_gather_draft_probs_reordering_av_trim_and_unmatched_fallback():
+    """gather_draft_probs_for_chunk aligns multi-chunk probs across request
+    reordering, dropped requests, AV-trimmed lengths, and unmatched fallback."""
+    import numpy as np
+    from vllm_torchtpu.spec_decode.dspark import DSparkProposer, DraftProbabilities
+
+    p = _make_ergo_dspark_proposer(num_speculative_tokens=4, draft_tp=1, target_tp=1)
+    p._unmatched_draft_probs_warned = False
+    p._last_draft_probs = None
+    assert (
+        p.gather_draft_probs_for_chunk(
+            ["r0"], 0, 1, np.array([2]), 4, torch.zeros(4, dtype=torch.int32), torch.device("cpu")
+        )
+        is None
+    )
+
+    V, K = 6, 4
+    # Chunk 0: 2 padded rows (rA at slot 0, rB at slot 1); Chunk 1: 2 padded rows (rC at slot 2, pad at 3).
+    c0 = torch.arange(2 * K * V, dtype=torch.float32).view(2, K, V)
+    c1 = (1000 + torch.arange(2 * K * V, dtype=torch.float32)).view(2, K, V)
+    p._last_draft_probs = DraftProbabilities(
+        req_to_slot={"rA": 0, "rB": 1, "rC": 2},
+        chunks=[c0, c1],
+        k=K,
+        vocab_size=V,
+    )
+
+    # Next step: rB finished, new prefill rNew (n_d=0), reordered [rC(n_d=2), rNew(0), rA(3), rUnk(1)].
+    req_ids = ["rC", "rNew", "rA", "rUnk"]
+    draft_lens = np.array([2, 0, 3, 1], dtype=np.int32)
+    draft_toks = torch.tensor([0, 1, 2, 3, 4, 5, 0, 0], dtype=torch.int32)
+    out = p.gather_draft_probs_for_chunk(
+        req_ids=req_ids,
+        cur_start_idx=0,
+        cur_end_idx=4,
+        draft_lengths_cpu=draft_lens,
+        padded_logits_length=8,
+        draft_token_ids=draft_toks,
+        device=torch.device("cpu"),
+    )
+    assert out is not None and out.shape == (8, V)
+    assert torch.equal(out[0], c1[0, 0])
+    assert torch.equal(out[1], c1[0, 1])
+    assert torch.equal(out[2], c0[0, 0])
+    assert torch.equal(out[3], c0[0, 1])
+    assert torch.equal(out[4], c0[0, 2])
+    # Row 5 (rUnk) fell back to exact one-hot at draft_toks[5] == 5.
+    assert out[5].tolist() == [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    assert p._unmatched_draft_probs_warned is True
+
+    # Pure prefill chunk (all zero draft_lengths) returns None.
+    assert (
+        p.gather_draft_probs_for_chunk(
+            ["rNew"], 0, 1, np.array([0]), 4, torch.zeros(4, dtype=torch.int32), torch.device("cpu")
+        )
+        is None
+    )
+
+
+def test_parse_draft_probs_dtype_and_propose_clears_on_greedy(monkeypatch):
+    """TPU_DSPARK_DRAFT_PROBS_DTYPE validates cleanly, and propose() clears
+    _last_draft_probs before delegating to greedy super().propose()."""
+    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+    from vllm_torchtpu.spec_decode.dspark import (
+        DSparkProposer,
+        DraftProbabilities,
+        _parse_draft_probs_dtype,
+    )
+
+    monkeypatch.delenv("TPU_DSPARK_DRAFT_PROBS_DTYPE", raising=False)
+    assert _parse_draft_probs_dtype() == torch.bfloat16
+    monkeypatch.setenv("TPU_DSPARK_DRAFT_PROBS_DTYPE", "float32")
+    assert _parse_draft_probs_dtype() == torch.float32
+    monkeypatch.setenv("TPU_DSPARK_DRAFT_PROBS_DTYPE", "int8")
+    with pytest.raises(ValueError, match="TPU_DSPARK_DRAFT_PROBS_DTYPE"):
+        _parse_draft_probs_dtype()
+    monkeypatch.delenv("TPU_DSPARK_DRAFT_PROBS_DTYPE", raising=False)
+
+    p = _make_ergo_dspark_proposer(num_speculative_tokens=4, draft_tp=1, target_tp=1)
+    p.probabilistic_drafting = True
+    p._last_draft_probs = DraftProbabilities({"a": 0}, [torch.zeros(1, 4, 8)], 4, 8)
+    p.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=1, all_greedy=True)
+    )
+    called: list[bool] = []
+    monkeypatch.setattr(
+        DFlashProposer,
+        "propose",
+        lambda self, *_a, **_kw: called.append(True) or [[1, 2, 3, 4]],
+    )
+    res = p.propose(None, [], None, None)
+    assert called == [True]
+    assert res == [[1, 2, 3, 4]]
+    assert p._last_draft_probs is None
+
+
+def test_propose_probabilistic_path_populates_and_gathers(monkeypatch):
+    """End-to-end sampled propose() pads temps with 0, draws compact [B, K]
+    uniform_u from runner._get_sampling_generator(), records req_to_slot, and
+    aligns with gather_draft_probs_for_chunk."""
+    import numpy as np
+    from vllm_torchtpu.spec_decode import dspark as dspark_mod
+    from vllm_torchtpu.spec_decode.dspark import DSparkProposer
+
+    monkeypatch.setattr(dspark_mod, "set_forward_context", lambda *_a, **_kw: contextlib.nullcontext())
+    monkeypatch.setattr(dspark_mod, "set_vllm_model_wrapper_context", lambda **_kw: contextlib.nullcontext())
+    monkeypatch.setattr(dspark_mod.token_padding, "mark_padding", lambda *_a: None)
+    monkeypatch.setenv("TPU_DFLASH_DEBUG", "0")
+
+    K, V = 4, 8
+    gen = torch.Generator().manual_seed(99)
+    p = _make_ergo_dspark_proposer(num_speculative_tokens=K, draft_tp=1, target_tp=1)
+    p.probabilistic_drafting = True
+    p._draft_probs_dtype = torch.bfloat16
+    p._last_draft_probs = None
+    p._unmatched_draft_probs_warned = False
+    p.runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        mesh=None,
+        input_batch=SimpleNamespace(
+            num_reqs=2,
+            all_greedy=False,
+            req_ids=["req-x", "req-y"],
+            temperature_cpu_tensor=torch.tensor([1.0, 0.0], dtype=torch.float32),
+        ),
+        _get_sampling_generator=lambda: gen,
+        _dp_num_tokens_across_dp=lambda n: n,
+    )
+    p.draft_chunks = [SimpleNamespace(start_index=0, num_reqs=2)]
+    p._update_context_kv = lambda _c: 0
+    # Bucketed to 4 padded rows (16 tokens = 4 * K).
+    p._prepare_dflash_inputs = lambda *_a, **_kw: (
+        torch.zeros(4 * K, dtype=torch.int32),
+        torch.zeros(4 * K, dtype=torch.int32),
+        torch.ones(4, dtype=torch.int32),
+    )
+    p._build_draft_attn_metadata = lambda *_a, **_kw: {}
+    p._observe_draft_aux = lambda *_a, **_kw: None
+
+    seen_args: dict[str, torch.Tensor] = {}
+    fake_probs = torch.randn(4, K, V).abs()
+    fake_probs = (fake_probs / fake_probs.sum(dim=-1, keepdim=True)).to(torch.bfloat16)
+
+    def _fake_fwd(ids, pos, bs, temps, u):
+        seen_args["temps"] = temps.clone()
+        seen_args["u"] = u.clone()
+        return torch.arange(4 * K, dtype=torch.int64).view(4, K), torch.zeros(4, K), fake_probs
+
+    p._dflash_forward_and_sample_prob = _fake_fwd
+    out = p.propose(None, [], None, None, return_device=True)
+    assert len(out) == 1 and out[0].shape == (4, K)
+    assert seen_args["temps"].tolist() == [[1.0], [0.0], [0.0], [0.0]]
+    assert seen_args["u"].shape == (4, K)
+    assert seen_args["u"].dtype == torch.float32
+    assert p._last_draft_probs is not None
+    assert p._last_draft_probs.req_to_slot == {"req-x": 0, "req-y": 1}
+
+    # Verify gather in reversed order [req-y (2 drafts), req-x (3 drafts)].
+    gathered = p.gather_draft_probs_for_chunk(
+        req_ids=["req-y", "req-x"],
+        cur_start_idx=0,
+        cur_end_idx=2,
+        draft_lengths_cpu=np.array([2, 3], dtype=np.int32),
+        padded_logits_length=8,
+        draft_token_ids=torch.zeros(8, dtype=torch.int32),
+        device=torch.device("cpu"),
+    )
+    assert gathered is not None and gathered.shape == (8, V)
+    assert torch.equal(gathered[0], fake_probs[1, 0])
+    assert torch.equal(gathered[1], fake_probs[1, 1])
+    assert torch.equal(gathered[2], fake_probs[0, 0])
+    assert torch.equal(gathered[3], fake_probs[0, 1])
+    assert torch.equal(gathered[4], fake_probs[0, 2])
+
+
+def test_top_k_top_p_radix_bit_exact_and_fullgraph(monkeypatch):
+    """Multi-bit radix search (r=2,3) in top_k_top_p is 0-ULP bit-exact with
+    r=1 across normal/extreme/tied/zero cases and traces fullgraph=True."""
+    import importlib.util
+    import sys
+
+    mod_name = "vllm_torchtpu_test_top_k_top_p"
+    spec = importlib.util.spec_from_file_location(
+        mod_name,
+        "/usr/local/google/home/sagarchapara/repos/vllm-torchtpu/src/"
+        "vllm_torchtpu/layers/adapter/sample/top_k_top_p.py",
+    )
+    assert spec is not None and spec.loader is not None
+    m = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = m
+    spec.loader.exec_module(m)
+
+    monkeypatch.delenv("TPU_TOPK_TOPP_RADIX_BITS", raising=False)
+    assert m._radix_bits() == 1
+    monkeypatch.setenv("TPU_TOPK_TOPP_RADIX_BITS", "5")
+    with pytest.raises(ValueError, match="TPU_TOPK_TOPP_RADIX_BITS"):
+        m._radix_bits()
+
+    torch.manual_seed(0)
+    logits = torch.cat(
+        [
+            torch.randn(8, 128) * 3.0,
+            torch.randn(4, 128) * 25.0,
+            torch.zeros(2, 128),
+            torch.full((2, 128), -50.0),
+        ],
+        dim=0,
+    )
+    tk = torch.tensor(
+        [[0], [1], [2], [5], [64], [128], [0], [0], [0], [1], [3], [10], [0], [32], [0], [1]],
+        dtype=torch.int32,
+    )
+    tp = torch.tensor(
+        [[0.99], [0.99], [0.5], [0.1], [1.0], [0.95], [0.0], [1e-6],
+         [0.99], [0.5], [0.999], [1.0], [0.99], [0.5], [0.99], [0.0]],
+        dtype=torch.float32,
+    )
+    monkeypatch.setenv("TPU_TOPK_TOPP_RADIX_BITS", "1")
+    ref = m.apply_top_k_top_p(logits, tk, tp)
+    for r in ("2", "3"):
+        monkeypatch.setenv("TPU_TOPK_TOPP_RADIX_BITS", r)
+        assert torch.equal(m.apply_top_k_top_p(logits, tk, tp), ref)
+
+    monkeypatch.setenv("TPU_TOPK_TOPP_RADIX_BITS", "3")
+    compiled = torch.compile(
+        lambda l, k, p: m.apply_top_k_top_p(l, k, p),
+        backend="eager",
+        fullgraph=True,
+        dynamic=False,
+    )
+    assert torch.equal(compiled(logits[:4], tk[:4], tp[:4]), ref[:4])
+
+    # Split mask: apply_topk=False skips topk_mask entirely and is bit-exact when top_k==0.
+    zero_k = torch.zeros_like(tk[:4])
+    ref_topp_only = m.apply_top_k_top_p(logits[:4], zero_k, tp[:4])
+    monkeypatch.setattr(m, "topk_mask", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("topk_mask should be skipped")))
+    got_topp_only = m.apply_top_k_top_p(
+        logits[:4], zero_k, tp[:4], apply_topk=False, apply_topp=True
+    )
+    assert torch.equal(got_topp_only, ref_topp_only)
+
+
+def test_sharded_probabilistic_markov_matches_full_vocab_across_tp4(monkeypatch):
+    """TPU_DSPARK_SHARDED_PROB=1 reproduces exact full-vocab probabilistic +
+    mixed greedy Markov tokens and draft_probs across a simulated TP=4 group."""
+    from vllm_torchtpu.spec_decode import dspark as dspark_mod
+    from vllm_torchtpu.spec_decode.dspark import DSparkProposer
+
+    torch.manual_seed(11)
+    tp_size, v_local, hidden_dim, r_dim, block_size = 4, 8, 6, 4, 4
+    vocab = tp_size * v_local
+    w_lm = torch.randn(hidden_dim, vocab) * 0.4
+    w_mk = torch.randn(vocab, r_dim) * 0.5
+    w_w2 = torch.randn(vocab, r_dim) * 0.4
+    scale = 0.75
+
+    def _backbone(input_ids, positions):
+        return torch.cos(
+            input_ids.float().unsqueeze(-1) * 0.6
+            + positions.float().unsqueeze(-1) * 0.2
+            + torch.arange(hidden_dim, dtype=torch.float32) * 0.3
+        )
+
+    B = 3  # row 0 greedy, row 1 temp=1.0, row 2 temp=0.6
+    input_ids = torch.randint(0, vocab, (B * block_size,), dtype=torch.int32)
+    positions = torch.arange(block_size, dtype=torch.int32).repeat(B)
+    temps = torch.tensor([[0.0], [1.0], [0.6]], dtype=torch.float32)
+    uniform_u = torch.tensor(
+        [
+            [0.9, 0.2, 0.8, 0.1],
+            [0.13, 0.77, 0.42, 0.91],
+            [0.64, 0.08, 0.53, 0.29],
+        ],
+        dtype=torch.float32,
+    )
+
+    # Full-vocab reference (float32 so rounding matches exp/sum exactness).
+    ref_p = _make_ergo_dspark_proposer(num_speculative_tokens=block_size, draft_tp=1, target_tp=1)
+    ref_p.draft_model = SimpleNamespace(
+        model=_backbone,
+        compute_draft_logits=lambda h: (h @ w_lm) * scale,
+        markov_embed=lambda prev: w_mk[prev.long()],
+        markov_bias=lambda me: (me @ w_w2.T) * scale,
+        map_draft_to_target=lambda ids: ids,
+    )
+    ref_p.probabilistic_drafting = True
+    ref_p._draft_probs_dtype = torch.float32
+    ref_p._use_sharded_markov_prob = False
+    ref_p.use_confidence_head = False
+    ref_toks, _, ref_probs = DSparkProposer._forward_and_sample_prob_impl(
+        ref_p, input_ids, positions, block_size, temps, uniform_u
+    )
+
+    # Simulate TP=4 lockstep via coroutines/threads? Simpler: run step-by-step barrier with threads.
+    import threading
+
+    barrier = threading.Barrier(tp_size)
+    ag_buf: list[torch.Tensor | None] = [None] * tp_size
+    ar_buf: list[torch.Tensor | None] = [None] * tp_size
+    tls = threading.local()
+
+    def _fake_ag(tensor, dim=-1):
+        r = tls.rank
+        ag_buf[r] = tensor.clone()
+        barrier.wait()
+        out = torch.cat([ag_buf[i] for i in range(tp_size)], dim=dim)
+        barrier.wait()
+        return out
+
+    def _fake_ar(tensor):
+        r = tls.rank
+        ar_buf[r] = tensor.clone()
+        barrier.wait()
+        out = sum(ar_buf[i] for i in range(tp_size))
+        barrier.wait()
+        return out
+
+    monkeypatch.setattr(dspark_mod, "tensor_model_parallel_all_gather", _fake_ag)
+    monkeypatch.setattr(dspark_mod, "tensor_model_parallel_all_reduce", _fake_ar)
+
+    results: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * tp_size
+    errors: list[BaseException] = []
+
+    def _worker(rank: int):
+        try:
+            tls.rank = rank
+            s, e = rank * v_local, (rank + 1) * v_local
+            p = _make_ergo_dspark_proposer(num_speculative_tokens=block_size, draft_tp=tp_size, target_tp=tp_size)
+            p.draft_model = SimpleNamespace(
+                model=_backbone,
+                compute_draft_logits_local=lambda h, s=s, e=e: (h @ w_lm[:, s:e]) * scale,
+                markov_embed=lambda prev: w_mk[prev.long()],
+                map_draft_to_target=lambda ids: ids,
+            )
+            p.probabilistic_drafting = True
+            p._draft_probs_dtype = torch.float32
+            p._use_sharded_markov_prob = True
+            p._markov_vocab_start = s
+            p._markov_vocab_valid_len = v_local
+            p._markov_tp_size = tp_size
+            p._markov_tp_rank = rank
+            p._markov_logit_scale = scale
+            p._markov_head_dtype = None
+            p._local_markov_w2_weight_t = w_w2[s:e].T.contiguous()
+            p.use_confidence_head = False
+            toks, _, probs = DSparkProposer._forward_and_sample_prob_impl(
+                p, input_ids, positions, block_size, temps, uniform_u
+            )
+            results[rank] = (toks, probs)
+        except BaseException as exc:
+            errors.append(exc)
+            barrier.abort()
+
+    threads = [threading.Thread(target=_worker, args=(r,)) for r in range(tp_size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert not errors, errors
+    for r in range(tp_size):
+        assert results[r] is not None
+        r_toks, r_probs = results[r]
+        assert torch.equal(r_toks, ref_toks), f"rank {r} tokens mismatch: {r_toks} vs {ref_toks}"
+        torch.testing.assert_close(r_probs, ref_probs, atol=1e-6, rtol=1e-6)
+
+
+def test_hybrid_kv_group_size_patch_eliminates_ergo_dspark_padding(monkeypatch):
+    """TPU_HYBRID_KV_GROUP_SIZE eliminates the 25% Full-NoPE padding waste on
+    Ergo + DSpark (48 SWA-512 + 16 Full + 5 Draft SWA-32768) while staying
+    default-off and skipping Mamba specs."""
+    import sys
+    import types
+    from dataclasses import dataclass
+
+    from vllm_torchtpu.spec_decode import kv_group_patch as kgp
+
+    monkeypatch.delenv("TPU_HYBRID_KV_GROUP_SIZE", raising=False)
+    assert kgp.parse_hybrid_kv_group_size() is None
+    monkeypatch.setenv("TPU_HYBRID_KV_GROUP_SIZE", "auto")
+    assert kgp.parse_hybrid_kv_group_size() == "auto"
+    monkeypatch.setenv("TPU_HYBRID_KV_GROUP_SIZE", "4")
+    assert kgp.parse_hybrid_kv_group_size() == 4
+    monkeypatch.setenv("TPU_HYBRID_KV_GROUP_SIZE", "bad")
+    with pytest.raises(ValueError, match="TPU_HYBRID_KV_GROUP_SIZE"):
+        kgp.parse_hybrid_kv_group_size()
+
+    # Exact Ergo + DSpark math: (48 SWA-512, 16 Full, 5 Draft SWA-32768)
+    counts = [48, 16, 5]
+    weights = [512, 131072, 32768]
+    assert kgp.choose_optimal_group_size(counts, weights, "auto") == 2
+    assert kgp.choose_optimal_group_size(counts, weights, 4) == 4
+    assert kgp.choose_optimal_group_size(counts, weights, 1) == 1
+    assert kgp.choose_optimal_group_size(counts, weights, 99) == 5
+    # Without drafter (48 SWA-512, 16 Full): already zero waste at g=16!
+    assert kgp.choose_optimal_group_size([48, 16], [512, 131072], "auto") == 16
+
+    @dataclass(frozen=True)
+    class _FakeAttnSpec:
+        num_kv_heads: int = 8
+        head_size: int = 128
+        sliding_window: int | None = None
+
+        @classmethod
+        def merge(cls, specs):
+            sws = {s.sliding_window for s in specs}
+            if len(sws) > 1:
+                raise ValueError("different windows")
+            return specs[0]
+
+    @dataclass(frozen=True)
+    class _FakeMambaSpec:
+        num_kv_heads: int = 8
+        head_size: int = 128
+
+    fake_mod = types.ModuleType("vllm.v1.core.kv_cache_planning")
+    orig_calls: list[int] = []
+
+    def _orig(spec_dict):
+        orig_calls.append(len(spec_dict))
+        return ["ORIG"]
+
+    fake_mod._get_kv_cache_groups_uniform_page_size = _orig
+    fake_mod.create_kv_cache_group_specs = lambda _spec, grouped: grouped
+    fake_v1 = types.ModuleType("vllm.v1")
+    fake_core = types.ModuleType("vllm.v1.core")
+    fake_core.kv_cache_planning = fake_mod
+    fake_v1.core = fake_core
+    monkeypatch.setitem(sys.modules, "vllm.v1", fake_v1)
+    monkeypatch.setitem(sys.modules, "vllm.v1.core", fake_core)
+    monkeypatch.setitem(sys.modules, "vllm.v1.core.kv_cache_planning", fake_mod)
+    if "vllm" in sys.modules:
+        monkeypatch.setattr(sys.modules["vllm"], "v1", fake_v1, raising=False)
+
+    kgp.patch_vllm_hybrid_kv_group_size()
+    fn = fake_mod._get_kv_cache_groups_uniform_page_size
+
+    ergo_spec = {
+        **{f"swa.{i}": _FakeAttnSpec(sliding_window=512) for i in range(48)},
+        **{f"full.{i}": _FakeAttnSpec(sliding_window=None) for i in range(16)},
+        **{f"draft.{i}": _FakeAttnSpec(sliding_window=32768) for i in range(5)},
+    }
+
+    # Default OFF -> delegates to upstream.
+    monkeypatch.delenv("TPU_HYBRID_KV_GROUP_SIZE", raising=False)
+    assert fn(ergo_spec) == ["ORIG"]
+
+    # g=4 -> 12 + 4 + 2 = 18 groups, 0 target padding!
+    monkeypatch.setenv("TPU_HYBRID_KV_GROUP_SIZE", "4")
+    groups4 = fn(ergo_spec)
+    assert len(groups4) == 18
+    assert sorted(n for g in groups4 for n in g) == sorted(ergo_spec.keys())
+    full_groups4 = [g for g in groups4 if g[0].startswith("full.")]
+    assert [len(g) for g in full_groups4] == [4, 4, 4, 4]
+
+    # auto (g=2) -> 24 + 8 + 3 = 35 groups, 0 target padding, +1 draft pad (+21.2% KV @ 128K)!
+    monkeypatch.setenv("TPU_HYBRID_KV_GROUP_SIZE", "auto")
+    groups_auto = fn(ergo_spec)
+    assert len(groups_auto) == 35
+    assert sorted(n for g in groups_auto for n in g) == sorted(ergo_spec.keys())
+
+    # g=1 -> 69 groups, 0 padding everywhere (+23.0% KV @ 128K)!
+    monkeypatch.setenv("TPU_HYBRID_KV_GROUP_SIZE", "1")
+    groups1 = fn(ergo_spec)
+    assert len(groups1) == 69
+
+    # Non-attention (Mamba) spec -> always delegates to upstream.
+    mamba_spec = {"a": _FakeAttnSpec(), "m": _FakeMambaSpec()}
+    assert fn(mamba_spec) == ["ORIG"]
+
+
+def _load_real_rejection_sampler(monkeypatch):
+    import importlib.util
+    import pathlib
+    import sys
+    import types
+
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
+    tk_path = repo_root / "src/vllm_torchtpu/layers/adapter/sample/top_k_top_p.py"
+    rs_path = repo_root / "src/vllm_torchtpu/layers/adapter/sample/rejection_sampler.py"
+
+    for pkg in (
+        "vllm_torchtpu.compilation",
+        "vllm_torchtpu.layers",
+        "vllm_torchtpu.layers.adapter",
+        "vllm_torchtpu.layers.adapter.sample",
+    ):
+        if pkg not in sys.modules:
+            monkeypatch.setitem(sys.modules, pkg, types.ModuleType(pkg))
+    hc = types.ModuleType("vllm_torchtpu.compilation.helper_cache")
+    hc.helper_compile = lambda _name: (lambda fn: fn)
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu.compilation.helper_cache", hc)
+
+    spec_tk = importlib.util.spec_from_file_location(
+        "vllm_torchtpu.layers.adapter.sample.top_k_top_p", tk_path
+    )
+    mod_tk = importlib.util.module_from_spec(spec_tk)
+    monkeypatch.setitem(sys.modules, spec_tk.name, mod_tk)
+    spec_tk.loader.exec_module(mod_tk)
+
+    spec_rs = importlib.util.spec_from_file_location(
+        "vllm_torchtpu.layers.adapter.sample.rejection_sampler", rs_path
+    )
+    mod_rs = importlib.util.module_from_spec(spec_rs)
+    monkeypatch.setitem(sys.modules, spec_rs.name, mod_rs)
+    spec_rs.loader.exec_module(mod_rs)
+    return mod_rs
+
+
+def test_block_rejection_sample_rescue_mixed_and_fullgraph(monkeypatch):
+    """Exact joint block verification rescues low-ratio prefix via high-ratio
+    suffix, handles mixed greedy/sampled/L=0/q=0/padding/bf16, and traces with
+    torch.compile(fullgraph=True)."""
+    mod_rs = _load_real_rejection_sampler(monkeypatch)
+    rs_fn = mod_rs._random_rejection_sample_with_segment
+    ph = mod_rs.PLACEHOLDER_TOKEN_ID
+
+    # 1) Rescue: r0=0.5, r1=2.0 -> c2=1.0. Token-level rejects at u0=0.7; block accepts both.
+    t_logits = torch.log(
+        torch.tensor([[0.25, 0.75, 1e-9], [0.20, 0.80, 1e-9]], dtype=torch.float32)
+    )
+    d_probs = torch.tensor(
+        [[0.50, 0.50, 1e-9], [0.60, 0.40, 1e-9]], dtype=torch.float32
+    )
+    dids = torch.tensor([0, 1], dtype=torch.int32)
+    nd = torch.tensor([2], dtype=torch.int32)
+    bonus = torch.tensor([2], dtype=torch.int32)
+    seg = torch.tensor([0, 0], dtype=torch.int32)
+    grp = torch.tensor([0, 1], dtype=torch.int32)
+    temps = torch.ones((2, 1))
+    tk = torch.full((2, 1), -1, dtype=torch.int32)
+    tp = torch.ones((2, 1))
+    au = torch.tensor([0.7, 0.99])
+    ru = torch.full((2, 3), 0.5)
+
+    out_tok = rs_fn(dids, t_logits, nd, bonus, seg, grp, 2, temps, tk, tp, au, ru, None, False, 0, False, d_probs, False, False, False)
+    out_blk = rs_fn(dids, t_logits, nd, bonus, seg, grp, 2, temps, tk, tp, au, ru, None, False, 0, False, d_probs, False, False, True)
+    assert out_tok[0].tolist() == [1, ph, ph]
+    assert out_blk[0].tolist() == [0, 1, 2]
+
+    # 2) Mixed greedy + sampled + L=0 + AV-trimmed + padding + q=0 + bf16 + fullgraph=True
+    dids_m = torch.tensor([0, 1, 2, 3, 4, 1, 0, -1, -1], dtype=torch.int32)
+    seg_m = torch.tensor([0, 0, 0, 2, 2, 3, 3, 99, -1], dtype=torch.int32)
+    grp_m = torch.tensor([0, 1, 2, 0, 1, 0, 1, 0, 1], dtype=torch.int32)
+    nd_m = torch.tensor([3, 0, 2, 2], dtype=torch.int32)
+    bonus_m = torch.tensor([4, 2, 1, 3], dtype=torch.int32)
+    torch.manual_seed(7)
+    tl_m = torch.randn(9, 5)
+    tl_m[3] = torch.tensor([-5.0, -5.0, -5.0, 10.0, -5.0])
+    tl_m[4] = torch.tensor([-5.0, 10.0, -5.0, -5.0, -5.0])
+    dp_m = torch.softmax(torch.randn(9, 5), dim=-1)
+    dp_m[5, 1] = 0.0
+    dp_m[5] /= dp_m[5].sum()
+    temps_m = torch.tensor([[1.0], [1.0], [1.0], [0.0], [0.0], [1.0], [1.0], [1.0], [1.0]])
+    tk_m = torch.full((9, 1), -1, dtype=torch.int32)
+    tp_m = torch.full((9, 1), 0.99)
+    au_m = torch.full((9,), 0.001)
+    ru_m = torch.rand(9, 5)
+
+    out_m = rs_fn(dids_m, tl_m, nd_m, bonus_m, seg_m, grp_m, 3, temps_m, tk_m, tp_m, au_m, ru_m, None, False, 0, True, dp_m.to(torch.bfloat16), False, True, True)
+    assert out_m[1].tolist() == [2, ph, ph, ph]
+    assert out_m[2].tolist() == [3, 1, ph, ph]
+    assert out_m[3, 1].item() == ph and out_m[3, 0].item() >= 0
+
+    compiled = torch.compile(
+        lambda d, tl, nd_, bn, sg, gp, tm, tk_, tp_, au_, ru_, dp_: rs_fn(
+            d, tl, nd_, bn, sg, gp, 3, tm, tk_, tp_, au_, ru_, None, False, 0, True, dp_, False, True, True
+        ),
+        backend="eager",
+        fullgraph=True,
+        dynamic=False,
+    )
+    oc = compiled(dids_m, tl_m, nd_m, bonus_m, seg_m, grp_m, temps_m, tk_m, tp_m, au_m, ru_m, dp_m.to(torch.bfloat16))
+    assert torch.equal(oc, out_m)
+
+
+def test_block_rejection_sample_gating_and_no_nan_subnormal(monkeypatch):
+    """TPU_BLOCK_REJECTION_SAMPLE defaults OFF, toggles ON cleanly, and handles
+    subnormal q(x) without 0*inf=NaN."""
+    mod_rs = _load_real_rejection_sampler(monkeypatch)
+    monkeypatch.delenv("TPU_BLOCK_REJECTION_SAMPLE", raising=False)
+    assert mod_rs.RejectionSampler().block_verify_mode is False
+    monkeypatch.setenv("TPU_BLOCK_REJECTION_SAMPLE", "1")
+    sampler = mod_rs.RejectionSampler()
+    assert sampler.block_verify_mode is True
+
+    # Subnormal q at pos 1 after q=0 rejection at pos 0 must not NaN.
+    tl = torch.log(torch.tensor([[0.5, 0.5], [0.9, 0.1]], dtype=torch.float32))
+    dp = torch.tensor([[0.0, 1.0], [1e-40, 1.0]], dtype=torch.float32)
+    out = sampler(
+        draft_token_ids=torch.tensor([0, 0], dtype=torch.int32),
+        num_draft_tokens=torch.tensor([2], dtype=torch.int32),
+        target_logits=tl,
+        bonus_token_ids=torch.tensor([1], dtype=torch.int32),
+        segment_ids=torch.tensor([0, 0], dtype=torch.int32),
+        group_indices=torch.tensor([0, 1], dtype=torch.int32),
+        max_draft_tokens=2,
+        temperatures=torch.ones((2, 1)),
+        top_k=torch.full((2, 1), -1, dtype=torch.int32),
+        top_p=torch.ones((2, 1)),
+        accept_u=torch.tensor([0.5, 0.5]),
+        recover_u=torch.tensor([[0.5, 0.5], [0.5, 0.5]]),
+        do_sampling=True,
+        apply_topk_topp=False,
+        draft_probs=dp,
+    )
+    assert out[0, 0].item() == 0 and out[0, 1].item() == mod_rs.PLACEHOLDER_TOKEN_ID

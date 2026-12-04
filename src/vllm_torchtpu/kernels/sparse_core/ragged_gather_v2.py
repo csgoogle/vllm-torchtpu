@@ -200,14 +200,16 @@ def main_kernel_v2(
             ),
         )(in_hbm_i32, out_hbm_i32)
 
-    pltpu.emit_pipeline(
-        outer_pipeline,
-        grid=(num_blocks,),
-        in_specs=pl.BlockSpec(
-            (row_chunk_size,),
-            lambda b: ((b + block_start) * num_cores + core_index,),
-        ),
-    )(indices_hbm_ref)
+    @pl.when(num_blocks > 0)
+    def _run_outer_pipeline():
+        pltpu.emit_pipeline(
+            outer_pipeline,
+            grid=(num_blocks,),
+            in_specs=pl.BlockSpec(
+                (row_chunk_size,),
+                lambda b: ((b + block_start) * num_cores + core_index,),
+            ),
+        )(indices_hbm_ref)
 
 
 @jax.jit

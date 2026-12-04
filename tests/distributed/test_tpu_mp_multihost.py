@@ -34,6 +34,7 @@ def isolated_environment(monkeypatch):
         "TORCH_TPU_SLICEBUILDER_ADDRESSES",
         "TORCH_TPU_TOPOLOGY",
         "TORCH_TPU_XPROF_SESSION_ID",
+        "TORCH_TPU_DP_MASTER_PORT",
         "TPU_NUM_HOSTS",
         "NODE_RANK",
         "LWS_LEADER_ADDRESS",
@@ -193,9 +194,11 @@ def test_dp_rejects_uneven_host_partition(bootstrap):
 
 @pytest.mark.parametrize("start_rank,peer", [(0, 0), (2, 1)])
 def test_dp_bootstrap_sets_slice_and_reapplies_master_ports(
-    bootstrap, start_rank, peer
+    monkeypatch, bootstrap, start_rank, peer
 ):
     rendezvous, topology = bootstrap
+    # Simulate per-host random port picked by tpu_platform.py before DP bootstrap.
+    monkeypatch.setenv("TORCH_TPU_DP_MASTER_PORT", str(40000 + peer))
     config = SimpleNamespace(
         data_parallel_size=4,
         data_parallel_size_local=2,
@@ -219,11 +222,16 @@ def test_dp_bootstrap_sets_slice_and_reapplies_master_ports(
         "10.0.0.2:8070,10.0.0.2:8071,10.0.0.2:8072,10.0.0.2:8073"
     )
     assert os.environ["TORCH_TPU_TOPOLOGY"] == "1,2,2,2"
+    assert os.environ["TPU_NUM_HOSTS"] == "2"
+    assert os.environ["NODE_RANK"] == str(peer)
     assert os.environ["TORCH_TPU_XPROF_SESSION_ID"] == "session"
+    assert os.environ["TORCH_TPU_DP_MASTER_PORT"] == "9105"
     assert config._data_parallel_master_port_list == [9100, 9101, 9102, 9103, 9104]
     config._data_parallel_master_port_list = [42]
+    monkeypatch.setenv("TORCH_TPU_DP_MASTER_PORT", "99999")
     assert mp.prepare_mp_multihost_dp_env(config, 8)
     assert config._data_parallel_master_port_list == [9100, 9101, 9102, 9103, 9104]
+    assert os.environ["TORCH_TPU_DP_MASTER_PORT"] == "9105"
     assert rendezvous.call_count == 1
 
 
