@@ -453,6 +453,10 @@ def _ragged_paged_attention_kernel_loop(
     debug_print("[RPA debug] cur_seq_start_bkv_idx={}", cur_seq_start_bkv_idx)
     debug_print("[RPA debug] next_seq_start_bkv_idx={}", next_seq_start_bkv_idx)
 
+    use_fast_interior_exp2 = os.environ.get(
+        "TPU_RPA_FAST_INTERIOR_EXP2", "0"
+    ).strip().lower() in ("1", "true", "yes")
+
     def flash_attention_step1_qk_softmax(
         q,  # [actual_bq_csz * num_q_heads_per_kv_head, head_dim]
         k,  # [bkv_csz, head_dim]
@@ -463,6 +467,7 @@ def _ragged_paged_attention_kernel_loop(
         processed_q_len,
         processed_kv_len,
         effective_kv_len,
+        apply_mask: bool = True,
     ):
         assert len(q.shape) == 2
         assert q.shape[0] % num_q_heads_per_kv_head == 0
@@ -485,65 +490,81 @@ def _ragged_paged_attention_kernel_loop(
             q = q.astype(k.dtype)
 
         s = jnp.matmul(q, k.T, preferred_element_type=jnp.float32).astype(out_dtype)
-        s *= sm_scale
+        _LOG2E = 1.4426950408889634
+        if use_fast_interior_exp2 and soft_cap is None:
+            s *= sm_scale * _LOG2E
+        else:
+            s *= sm_scale
         if k_scale is not None:
             s *= k_scale
         if q_scale is not None:
             s *= q_scale
         if soft_cap is not None:
             s = soft_cap * jnp.tanh(s / soft_cap)
+            if use_fast_interior_exp2:
+                s *= _LOG2E
 
-        max_kv_len = pages_per_seq * page_size
-        # A window at least as long as any sequence masks nothing (q_span and
-        # k_span both lie in [0, max_kv_len)), so drop it. Otherwise the
-        # `k_span + sliding_window` sum must also fit the narrow index type:
-        # e.g. DSpark drafts use sliding_window=32768, which as an int16
-        # constant wraps to -32768 and silently masks every key.
-        eff_sliding_window = (
-            sliding_window
-            if sliding_window is not None and sliding_window < max_kv_len
-            else None
-        )
-        span_bound = align_to(max_kv_len, bkv_sz) + (eff_sliding_window or 0)
-        int_ty = jnp.int32
-        if (
-            get_dtype_packing(q_dtype) != 1
-            and get_tpu_version() >= 6
-            and span_bound <= jnp.iinfo(jnp.int16).max
-        ):
-            int_ty = jnp.int16
-        processed_q_len_int = processed_q_len.astype(int_ty)
-        processed_kv_len_int = processed_kv_len.astype(int_ty)
-        effective_kv_len_int = effective_kv_len.astype(int_ty)
-        q_span = processed_q_len_int + (
-            lax.broadcasted_iota(jnp.int32, s.shape, 0) // num_q_heads_per_kv_head
-        ).astype(int_ty)
-        k_span = processed_kv_len_int + lax.broadcasted_iota(int_ty, s.shape, 1)
-        v_span = processed_kv_len_int + lax.broadcasted_iota(int_ty, v.shape, 0)
+        if apply_mask:
+            max_kv_len = pages_per_seq * page_size
+            # A window at least as long as any sequence masks nothing (q_span and
+            # k_span both lie in [0, max_kv_len)), so drop it. Otherwise the
+            # `k_span + sliding_window` sum must also fit the narrow index type:
+            # e.g. DSpark drafts use sliding_window=32768, which as an int16
+            # constant wraps to -32768 and silently masks every key.
+            eff_sliding_window = (
+                sliding_window
+                if sliding_window is not None and sliding_window < max_kv_len
+                else None
+            )
+            span_bound = align_to(max_kv_len, bkv_sz) + (eff_sliding_window or 0)
+            int_ty = jnp.int32
+            if (
+                get_dtype_packing(q_dtype) != 1
+                and get_tpu_version() >= 6
+                and span_bound <= jnp.iinfo(jnp.int16).max
+            ):
+                int_ty = jnp.int16
+            processed_q_len_int = processed_q_len.astype(int_ty)
+            processed_kv_len_int = processed_kv_len.astype(int_ty)
+            effective_kv_len_int = effective_kv_len.astype(int_ty)
+            q_span = processed_q_len_int + (
+                lax.broadcasted_iota(jnp.int32, s.shape, 0)
+                // num_q_heads_per_kv_head
+            ).astype(int_ty)
+            k_span = processed_kv_len_int + lax.broadcasted_iota(
+                int_ty, s.shape, 1
+            )
+            v_span = processed_kv_len_int + lax.broadcasted_iota(
+                int_ty, v.shape, 0
+            )
 
-        mask = None
-        if use_causal_mask:
-            assert not skip_kv_mask
-            mask = mask_and(mask, q_span >= k_span)
+            mask = None
+            if use_causal_mask:
+                assert not skip_kv_mask
+                mask = mask_and(mask, q_span >= k_span)
 
-        if not skip_kv_mask:
-            mask = mask_and(mask, k_span < effective_kv_len_int)
-            v = jnp.where(v_span < effective_kv_len_int, v, 0.0)
+            if not skip_kv_mask:
+                mask = mask_and(mask, k_span < effective_kv_len_int)
+                v = jnp.where(v_span < effective_kv_len_int, v, 0.0)
 
-        if eff_sliding_window is not None:
-            mask = mask_and(mask, q_span < k_span + eff_sliding_window)
+            if eff_sliding_window is not None:
+                mask = mask_and(mask, q_span < k_span + eff_sliding_window)
 
-        if mask is not None:
-            s = jnp.where(mask, s, cast(float, mask_value))
+            if mask is not None:
+                s = jnp.where(mask, s, cast(float, mask_value))
 
         s_rowmax = jnp.max(s, axis=1, keepdims=True)
         m_prev = m_ref[...]
         m_curr = jnp.maximum(m_prev, s_rowmax)
         m_ref[...] = m_curr
-        p = jnp.exp(s - broadcast_minor(m_curr, s.shape))
-
-        p_rowsum = jnp.sum(p, axis=1, keepdims=True, dtype=out_dtype)
-        exp_m_diff = jnp.exp(m_prev - m_curr)
+        if use_fast_interior_exp2:
+            p = jnp.exp2(s - broadcast_minor(m_curr, s.shape))
+            p_rowsum = jnp.sum(p, axis=1, keepdims=True, dtype=out_dtype)
+            exp_m_diff = jnp.exp2(m_prev - m_curr)
+        else:
+            p = jnp.exp(s - broadcast_minor(m_curr, s.shape))
+            p_rowsum = jnp.sum(p, axis=1, keepdims=True, dtype=out_dtype)
+            exp_m_diff = jnp.exp(m_prev - m_curr)
         l_prev = l_ref[...]
         l_ref[...] = exp_m_diff * l_prev + p_rowsum
 
@@ -1022,8 +1043,7 @@ def _ragged_paged_attention_kernel_loop(
 
                 num_loops = cdiv(effective_bkv_sz, bkv_csz)
 
-                @pl.loop(0, num_loops, unroll=False)
-                def attention_loop(idx):
+                def _run_attention_tile(idx, *, apply_mask: bool):
                     prev_lm_slice = None
                     prev_p = None
                     prev_v = None
@@ -1065,6 +1085,7 @@ def _ragged_paged_attention_kernel_loop(
                                     processed_q_len=processed_q_len + bq_start,
                                     processed_kv_len=processed_kv_len + bkv_start,
                                     effective_kv_len=effective_kv_len,
+                                    apply_mask=apply_mask,
                                 )
                             )
                             if prev_lm_slice is not None:
@@ -1087,6 +1108,33 @@ def _ragged_paged_attention_kernel_loop(
                         prev_exp_m_diff,
                         acc_ref.at[*prev_lm_slice],
                     )
+
+                if use_fast_interior_exp2 and sliding_window is None:
+                    # 2-stage loop split (zero inner lax.cond): tiles with
+                    # processed_kv_len + (idx+1)*bkv_csz <= min(processed_q_len,
+                    # effective_kv_len) are strictly interior and skip all
+                    # causal/kv_len iota+mask ops at compile time.
+                    interior_bound = effective_kv_len
+                    if use_causal_mask:
+                        interior_bound = jnp.minimum(interior_bound, processed_q_len)
+                    interior_loops = jnp.clip(
+                        (interior_bound - processed_kv_len) // bkv_csz,
+                        0,
+                        num_loops,
+                    )
+
+                    @pl.loop(0, interior_loops, unroll=False)
+                    def attention_loop_interior(idx):
+                        _run_attention_tile(idx, apply_mask=False)
+
+                    @pl.loop(interior_loops, num_loops, unroll=False)
+                    def attention_loop_edge(idx):
+                        _run_attention_tile(idx, apply_mask=True)
+                else:
+
+                    @pl.loop(0, num_loops, unroll=False)
+                    def attention_loop(idx):
+                        _run_attention_tile(idx, apply_mask=True)
 
             # Load acc and calculate final output.
             acc = acc_ref[...]
@@ -1562,6 +1610,7 @@ def get_default_block_sizes(
     pages_per_seq,
     *,
     case: RpaCase = RpaCase.MIXED,
+    sliding_window: int | None = None,
 ):
     """Get (bq, bkv_sz, bq_csz, bkv_csz) by some heuristic formulas.
 
@@ -1604,11 +1653,65 @@ def get_default_block_sizes(
                 bkv_sz = min(2048, max_kv)
                 bq_csz = min(1024 // num_q_heads_per_kv_head, max_q // 2)
                 bkv_csz = min(512, align_to(max_kv // 2, page_size))
+                # Opt-in spec-decode verify RPAm tuning for TPU v7x:
+                # For small/medium decode-verify buckets (max_num_tokens <=
+                # TPU_RPA_MIXED_SPEC_MAX_TOKENS, e.g. 512), requests have tiny
+                # q_len (e.g. K+1=9 or draft K=8) against 32K-256K KV caches.
+                # Stock RPAm pads q_len=9 to bq=64..256 (7-28x waste), double-
+                # scans KV at T=9 (bq=8 -> cdiv(9,8)=2), and uses tiny
+                # bkv=2048/512 tiles (~11.8x HBM SoL). Shrinking bq to 16 (and
+                # keeping >=9 in a single tile) while scaling full-attn / large-
+                # SW bkv to 8192/1024 (and capping short-SW layers to their
+                # window) recovers ~3-4x on 16x NoPE and 5x draft attention
+                # without disturbing large prefill buckets (> max_tokens) or
+                # default compile-cache keys when unset.
+                raw_spec_max = os.environ.get(
+                    "TPU_RPA_MIXED_SPEC_MAX_TOKENS", ""
+                ).strip()
+                if case == RpaCase.MIXED and raw_spec_max:
+                    spec_max_tokens = int(raw_spec_max)
+                    if spec_max_tokens > 0 and max_num_tokens <= spec_max_tokens:
+                        spec_bq = int(
+                            os.environ.get("TPU_RPA_MIXED_SPEC_BQ", "16").strip()
+                            or "16"
+                        )
+                        spec_bkv = int(
+                            os.environ.get("TPU_RPA_MIXED_SPEC_BKV", "8192").strip()
+                            or "8192"
+                        )
+                        spec_bkv_csz = int(
+                            os.environ.get(
+                                "TPU_RPA_MIXED_SPEC_BKV_CSZ", "2048"
+                            ).strip()
+                            or "2048"
+                        )
+                        bq_sz = min(
+                            2048 // num_q_heads_per_kv_head,
+                            max(1, spec_bq),
+                            max_q,
+                        )
+                        bq_csz = min(1024 // num_q_heads_per_kv_head, bq_sz)
+                        bkv_limit = min(min_bkv_sz_to_peak, max_kv)
+                        if sliding_window is not None and sliding_window > 0:
+                            sw_cap = next_power_of_2(max(page_size, sliding_window))
+                            bkv_limit = min(bkv_limit, sw_cap)
+                        bkv_sz = max(
+                            page_size,
+                            (min(spec_bkv, bkv_limit) // page_size) * page_size,
+                        )
+                        bkv_csz = max(
+                            page_size,
+                            (min(spec_bkv_csz, bkv_sz) // page_size) * page_size,
+                        )
         case _:
             raise NotImplementedError(f"Unsupported {tpu_version=}.")
 
-    # The query compute block should never exceed the query fetch block.
-    bq_csz = min(bq_csz, bq_sz)
+    # The query compute block should never exceed the query fetch block, and
+    # must divide it cleanly.
+    bq_sz = max(1, bq_sz)
+    bq_csz = max(1, min(bq_csz, bq_sz))
+    while bq_csz > 1 and bq_sz % bq_csz != 0:
+        bq_csz //= 2
 
     # Opt-in cap on the KV fetch/compute tile size (tokens). On TPU v7x with
     # 512 B/tok KV packing (e.g. TP=4 FP8 or TP>=8 BF16/FP8) and max_kv >= 64K,
@@ -1624,11 +1727,18 @@ def get_default_block_sizes(
             bkv_sz = min(bkv_sz, cap_tokens)
             bkv_csz = min(bkv_csz, bkv_sz)
 
+    bkv_sz = align_to(max(page_size, bkv_sz), page_size)
+    bkv_csz = align_to(max(page_size, min(bkv_csz, bkv_sz)), page_size)
+    while bkv_csz > page_size and bkv_sz % bkv_csz != 0:
+        bkv_csz = max(page_size, (bkv_csz // 2 // page_size) * page_size)
+    if bkv_sz % bkv_csz != 0:
+        bkv_csz = page_size
+
     return {
-        "bq_sz": max(1, bq_sz),
-        "bkv_sz": align_to(bkv_sz, page_size),
-        "bq_csz": max(1, bq_csz),
-        "bkv_csz": align_to(bkv_csz, page_size),
+        "bq_sz": bq_sz,
+        "bkv_sz": bkv_sz,
+        "bq_csz": bq_csz,
+        "bkv_csz": bkv_csz,
     }
 
 
@@ -1815,6 +1925,7 @@ def ragged_paged_attention(
         bkv_csz,
         static_q_len=None,
         case: RpaCase = RpaCase.MIXED,
+        dist_override=None,
     ):
         in_specs = [
             pl.BlockSpec(memory_space=pltpu.HBM),
@@ -1871,7 +1982,7 @@ def ragged_paged_attention(
             # TODO(jevinjiang): can we use ragged page_indices to save some smem?
             page_indices,
             cu_q_lens,
-            distribution,
+            distribution if dist_override is None else dist_override,
             init_sem_ids,
             init_bo_ids,
             init_bkv_update_ids,
@@ -1965,6 +2076,7 @@ def ragged_paged_attention(
                 max_num_seqs,
                 pages_per_seq,
                 case=case,
+                sliding_window=sliding_window,
             )
         return {
             "bq_sz": block_sizes[0],
@@ -1990,14 +2102,123 @@ def ragged_paged_attention(
             static_q_len=chunk_prefill_size,
             case=RpaCase.PREFILL,
         )
-    # Mixed
-    q, kv_cache = run_rpa_kernel(
-        q,
-        kv_cache,
-        **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
-        static_q_len=None,
-        case=RpaCase.MIXED,
-    )
+    # Mixed (with opt-in dual-pass spec-verify / prefill split on large buckets).
+    # In TPU ModelRunner, `_reorder_batch_for_rpa` places contiguous spec-verify
+    # windows (`q_len <= 1 + K`) immediately before chunked-prefill requests in
+    # `[distribution[1], distribution[2])`. On mixed prefill+decode steps (e.g.
+    # 15x q=9 + 1x q=1024 in an mbt=2048 bucket), running a single bq=256 pass
+    # pads every q=9 sequence 28x (~192 ms/16L @64K). Setting
+    # `TPU_RPA_MIXED_SPLIT_SPEC_Q_THRESH=16` splits `[d1, d2)` at the first
+    # sequence with `q_len > thresh`, running `[d1, split_mid)` with small-bq /
+    # large-bkv spec tiles (~13 ms) and `[split_mid, d2)` with large-bq prefill
+    # tiles (~40 ms) — cutting mixed steps ~3.6x with zero overhead on pure
+    # prefill (`split_mid == d1`) or pure decode (`split_mid == d2`).
+    raw_split_thresh = os.environ.get(
+        "TPU_RPA_MIXED_SPLIT_SPEC_Q_THRESH", ""
+    ).strip()
+    split_q_thresh = int(raw_split_thresh) if raw_split_thresh else 0
+    raw_spec_max = os.environ.get("TPU_RPA_MIXED_SPEC_MAX_TOKENS", "").strip()
+    spec_max_tokens = int(raw_spec_max) if raw_spec_max else 0
+    if (
+        split_q_thresh > 0
+        and tpu_version >= 7
+        and m_block_sizes is None
+        and (spec_max_tokens <= 0 or max_num_tokens > spec_max_tokens)
+    ):
+        q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
+        seq_ids = jnp.arange(max_num_seqs, dtype=jnp.int32)
+        in_mixed = (seq_ids >= distribution[1]) & (seq_ids < distribution[2])
+        is_large_q = in_mixed & (q_lens > split_q_thresh)
+        split_mid = jnp.where(
+            jnp.any(is_large_q),
+            jnp.argmax(is_large_q).astype(jnp.int32),
+            distribution[2],
+        )
+        spec_dist = jnp.stack([distribution[0], distribution[1], split_mid])
+        prefill_dist = jnp.stack([distribution[0], split_mid, distribution[2]])
+        # Compute spec-verify block sizes using an effective small token budget
+        # so the leading `[d1, split_mid)` verify windows get small bq + large
+        # bkv (and short-SW capping), while `[split_mid, d2)` keeps prefill bq.
+        spec_probe_tokens = (
+            min(spec_max_tokens, split_q_thresh)
+            if spec_max_tokens > 0
+            else split_q_thresh
+        )
+        if spec_max_tokens > 0:
+            spec_bs = get_default_block_sizes(
+                q.dtype,
+                kv_cache.dtype,
+                actual_num_q_heads,
+                actual_num_kv_heads,
+                head_dim,
+                page_size,
+                spec_probe_tokens,
+                max_num_seqs,
+                pages_per_seq,
+                case=RpaCase.MIXED,
+                sliding_window=sliding_window,
+            )
+        else:
+            spec_bq = max(
+                1, int(os.environ.get("TPU_RPA_MIXED_SPEC_BQ", "9").strip() or "9")
+            )
+            spec_bkv = int(
+                os.environ.get("TPU_RPA_MIXED_SPEC_BKV", "8192").strip() or "8192"
+            )
+            spec_bkv_csz = int(
+                os.environ.get("TPU_RPA_MIXED_SPEC_BKV_CSZ", "2048").strip() or "2048"
+            )
+            kv_packing = get_dtype_packing(kv_cache.dtype)
+            num_kv_heads_x2 = next_power_of_2(
+                align_to(actual_num_kv_heads * 2, kv_packing)
+            )
+            min_bkv_to_peak = (
+                16 * 1024 * 1024 * kv_packing // 4 // head_dim // num_kv_heads_x2
+            )
+            bkv_limit = min(min_bkv_to_peak, pages_per_seq * page_size)
+            if sliding_window is not None and sliding_window > 0:
+                bkv_limit = min(bkv_limit, next_power_of_2(max(page_size, sliding_window)))
+            raw_max_bkv = os.environ.get("TPU_RPA_MAX_BKV_SZ", "").strip()
+            if raw_max_bkv and int(raw_max_bkv) > 0:
+                bkv_limit = min(
+                    bkv_limit, max(page_size, (int(raw_max_bkv) // page_size) * page_size)
+                )
+            bkv_s = max(page_size, (min(spec_bkv, bkv_limit) // page_size) * page_size)
+            bkv_c = max(page_size, (min(spec_bkv_csz, bkv_s) // page_size) * page_size)
+            while bkv_c > page_size and bkv_s % bkv_c != 0:
+                bkv_c = max(page_size, (bkv_c // 2 // page_size) * page_size)
+            if bkv_s % bkv_c != 0:
+                bkv_c = page_size
+            spec_bs = {
+                "bq_sz": spec_bq,
+                "bkv_sz": bkv_s,
+                "bq_csz": spec_bq,
+                "bkv_csz": bkv_c,
+            }
+        q, kv_cache = run_rpa_kernel(
+            q,
+            kv_cache,
+            **spec_bs,
+            static_q_len=None,
+            case=RpaCase.MIXED,
+            dist_override=spec_dist,
+        )
+        q, kv_cache = run_rpa_kernel(
+            q,
+            kv_cache,
+            **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
+            static_q_len=None,
+            case=RpaCase.MIXED,
+            dist_override=prefill_dist,
+        )
+    else:
+        q, kv_cache = run_rpa_kernel(
+            q,
+            kv_cache,
+            **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
+            static_q_len=None,
+            case=RpaCase.MIXED,
+        )
 
     return (
         prepare_outputs(

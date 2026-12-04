@@ -82,8 +82,8 @@ def main_kernel_v2(
 
     recv_sem = sem_ref.at[0]
 
-    copy_start = pltpu.make_async_copy(start_ref, start_vmem_ref.at[:1], recv_sem)
-    copy_end = pltpu.make_async_copy(end_ref, end_vmem_ref.at[:1], recv_sem)
+    copy_start = pltpu.make_async_copy(start_ref, start_vmem_ref, recv_sem)
+    copy_end = pltpu.make_async_copy(end_ref, end_vmem_ref, recv_sem)
     copy_start.start()
     copy_end.start()
     copy_start.wait()
@@ -225,6 +225,10 @@ def ragged_gather_v2(
         start = start[None]
     if jnp.isscalar(end):
         end = end[None]
+    # Broadcast 1-element bounds to shape (16,) matching start_vmem_ref/end_vmem_ref
+    # so XLA's loop scalarizer cannot lower 1xi32 into scalar i32 inside while_loop.
+    start = jnp.broadcast_to(start.reshape((1,)).astype(jnp.int32), (16,))
+    end = jnp.broadcast_to(end.reshape((1,)).astype(jnp.int32), (16,))
 
     dtype = x.dtype
     if dtype not in (jnp.bfloat16, jnp.float32, jnp.int8, jnp.int4):
@@ -239,6 +243,11 @@ def ragged_gather_v2(
 
     dtype_bits = jax.dtypes.itemsize_bits(dtype)
     packing = 32 // dtype_bits
+    # SparseCore row-packing bitcasts `x` to int32 (grouping `packing` rows per
+    # i32 row); pad the leading dim to a multiple of `packing` so odd/unaligned
+    # row counts (e.g. small TP-sharded token buckets) lower cleanly.
+    if x.shape[0] % packing != 0:
+        x = jnp.pad(x, ((0, packing - (x.shape[0] % packing)), (0, 0)))
     col_size = calculate_col_size(hidden_size, packing)
 
     aligned_hidden_size = ((hidden_size + col_size - 1) // col_size) * col_size

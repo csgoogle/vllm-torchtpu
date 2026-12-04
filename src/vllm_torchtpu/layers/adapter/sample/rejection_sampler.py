@@ -37,6 +37,25 @@ def unconditional_to_conditional_rates(rates: list[float]) -> list[float]:
     return [p / q if q > 0.0 else 0.0 for p, q in zip(rates, [1.0, *rates[:-1]])]
 
 
+def _stateless_uniform_open(seed_u: torch.Tensor, vocab_size: int) -> torch.Tensor:
+    """Expand per-row scalar seeds ``f32[T, 1]`` into i.i.d. open-interval
+    uniforms ``f32[T, V]`` in ``[2^-25, 1 - 2^-25]`` inside XLA via 3-round
+    MurmurHash3 ``fmix32`` in pure ``int32`` arithmetic.
+
+    Replaces eager ``torch.rand_like(target_logits)`` (134-268 MB HBM R+W per
+    verify step at c=16..32) with a fused 1 KB seed + VPU-computed noise.
+    """
+    t = seed_u.shape[0]
+    row_ids = torch.arange(t, dtype=torch.int32, device=seed_u.device).unsqueeze(-1)
+    tok_ids = torch.arange(vocab_size, dtype=torch.int32, device=seed_u.device).unsqueeze(0)
+    seed_i32 = seed_u.to(torch.float32).contiguous().view(torch.int32)
+    h = (seed_i32 ^ (row_ids * 668265261) ^ 374761393) ^ (tok_ids * (-1640531527))
+    h = (h ^ ((h >> 16) & 0xFFFF)) * (-2048144789)
+    h = (h ^ ((h >> 13) & 0x7FFFF)) * (-1028477387)
+    h = h ^ ((h >> 16) & 0xFFFF)
+    return ((h & 0x00FFFFFF).to(torch.float32) + 0.5) * (1.0 / 16777216.0)
+
+
 # Placeholder token ID for rejected tokens
 PLACEHOLDER_TOKEN_ID = -1
 # Keep temperature scaling defined for greedy rows in mixed batches.
@@ -73,10 +92,15 @@ class RejectionSampler:
                 == "block"
             )
         )
+        self.stateless_recover_u = os.environ.get(
+            "TPU_REJECTION_STATELESS_RECOVER_U", "0"
+        ).strip().lower() in ("1", "true", "yes")
         if self.block_verify_mode:
             logger.info(
                 "RejectionSampler: exact joint block verification enabled "
-                "(Sun et al., ICLR 2025; active when draft_probs is provided)."
+                "(Sun et al., ICLR 2025; active when draft_probs is provided, "
+                "stateless_recover_u=%s).",
+                self.stateless_recover_u,
             )
 
     def __call__(
@@ -714,11 +738,14 @@ def _random_rejection_sample_with_segment(
             torch.tensor(0.0, dtype=target_probs.dtype, device=device),
             target_probs,
         )
-    recover_u = torch.clamp(
-        recover_u,
-        min=torch.finfo(target_probs.dtype).tiny,
-        max=1.0 - torch.finfo(target_probs.dtype).eps,
-    )
+    if recover_u.ndim == 2 and recover_u.shape[-1] == 1 and vocab_size > 1:
+        recover_u = _stateless_uniform_open(recover_u, vocab_size)
+    else:
+        recover_u = torch.clamp(
+            recover_u,
+            min=torch.finfo(target_probs.dtype).tiny,
+            max=1.0 - torch.finfo(target_probs.dtype).eps,
+        )
     exp_noise = -torch.log(recover_u)
     recovered_token_ids = torch.argmax(
         recovered_dist / (exp_noise + torch.finfo(target_probs.dtype).tiny),

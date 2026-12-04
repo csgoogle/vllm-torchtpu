@@ -14,6 +14,7 @@
 
 import functools
 import os
+from typing import Any
 
 import jax
 from jax import lax
@@ -2319,7 +2320,7 @@ def fused_moe_func(
         hidden_states,
         topk_ids,
         topk_weights,
-        local_num_experts=w1.shape[0],
+        local_num_experts=active_local_experts,
         topk=topk,
         use_ep=use_ep,
         use_sparse_core=use_sparse_core,
@@ -2327,6 +2328,8 @@ def fused_moe_func(
         skip_padded_tokens=skip_padded_tokens,
         row_info=row_info,
     )
+    if active_local_experts < w1.shape[0]:
+        group_sizes = jnp.pad(group_sizes, (0, w1.shape[0] - active_local_experts))
     x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
     if return_rows:
         rows = moe_gmm_rows(
@@ -2346,6 +2349,19 @@ def fused_moe_func(
             rhs_quant_dtype=rhs_quant_dtype,
         )
         return rows[..., :hidden_size]
+    expected_m = (
+        max(1, (num_tokens * topk + ep_size - 1) // ep_size)
+        if use_ep and ep_size > 1
+        else None
+    )
+    if expected_m is not None and active_local_experts < w1.shape[0]:
+        # Prefill routes only to primary [0..active_local_experts) experts while
+        # w1 retains [n_prim * R] shape to avoid a 59ms slice copy. Scale
+        # expected_m by R so gmm_v2's avg_g = eff_m / size_group matches R=1
+        # (preserving tile_m=64 and full-K prefill regime instead of decode!).
+        expected_m = min(
+            x.shape[0], expected_m * (w1.shape[0] // active_local_experts)
+        )
     x = moe_gmm(
         x,
         w1,
@@ -2368,11 +2384,7 @@ def fused_moe_func(
         rhs_quant_dtype=rhs_quant_dtype,
         expert_output_norm_scale=expert_output_norm_scale,
         expert_output_norm_eps=expert_output_norm_eps,
-        expected_m=(
-            max(1, (num_tokens * topk + ep_size - 1) // ep_size)
-            if use_ep and ep_size > 1
-            else None
-        ),
+        expected_m=expected_m,
     )
     return x[:num_tokens, :hidden_size]
 
@@ -2468,6 +2480,113 @@ def _dequantize_prefix_fp8_block(
         return lax.dynamic_update_slice(out_acc, ob, (row, 0))
 
     return lax.fori_loop(jnp.int32(0), nblk, _body, out0)
+
+
+_ERGO_HIST_STATE: dict[str, Any] = {}
+
+
+def _maybe_log_ergo_expert_hist(
+    all_e_counts: jax.Array | None,
+    ep_to_mesh_arr: jax.Array,
+    my_ep_rank: jax.Array | None,
+    *,
+    t_sp: int,
+    e_tot: int,
+    ep_num_replicas: int,
+    chunks_per_layer: int = 1,
+) -> None:
+    """Opt-in per-layer global expert routing histogram logger for static EPLB.
+
+    Active ONLY when ``ERGO_LOG_EXPERT_HIST_DIR`` is non-empty and
+    ``t_sp >= ERGO_LOG_EXPERT_HIST_MIN_T`` (default 64) with ``ep_num_replicas == 1``.
+    Zero ops are emitted into the JAX graph when disabled.
+
+    Touch ``<dir>/RESET`` at any time (e.g., right after precompile finishes)
+    to zero accumulators and collect pure AgentX prefill statistics.
+    """
+    hist_dir = os.environ.get("ERGO_LOG_EXPERT_HIST_DIR", "").strip()
+    if not hist_dir or all_e_counts is None or ep_num_replicas != 1:
+        return
+    min_t = int(os.environ.get("ERGO_LOG_EXPERT_HIST_MIN_T", "64"))
+    if t_sp < min_t:
+        return
+
+    num_moe_layers = int(os.environ.get("ERGO_LOG_EXPERT_HIST_NUM_LAYERS", "63"))
+    first_layer = int(os.environ.get("ERGO_LOG_EXPERT_HIST_FIRST_LAYER", "1"))
+    flush_every = max(1, int(os.environ.get("ERGO_LOG_EXPERT_HIST_FLUSH_STEPS", "20")))
+
+    # all_e_counts is [grp, grp, local_e] (or [2, grp, grp, local_e] for tbo2)
+    # where the destination axis is indexed by mesh slot. Re-index by
+    # ep_to_mesh_arr so the flattened [e_tot] vector is in exact logical
+    # checkpoint expert order 0..e_tot-1.
+    if all_e_counts.ndim == 4:
+        counts_by_slot = jnp.sum(all_e_counts, axis=(0, 1), dtype=jnp.int32)
+    else:
+        counts_by_slot = jnp.sum(all_e_counts, axis=0, dtype=jnp.int32)
+    logical_counts = counts_by_slot[ep_to_mesh_arr].reshape(-1)
+    rank_val = (
+        my_ep_rank.reshape(()).astype(jnp.int32)
+        if my_ep_rank is not None
+        else jnp.int32(0)
+    )
+
+    def _host_record(counts_np, rank_np):
+        if int(rank_np) != 0:
+            return
+        total = int(counts_np.sum())
+        if total <= 0:
+            return
+        import json as _json
+        from pathlib import Path as _Path
+
+        d = _Path(hist_dir)
+        state = _ERGO_HIST_STATE.get(hist_dir)
+        reset_flag = d / "RESET"
+        if state is None or reset_flag.exists():
+            d.mkdir(parents=True, exist_ok=True)
+            if reset_flag.exists():
+                try:
+                    reset_flag.unlink()
+                except OSError:
+                    pass
+            state = {
+                "call_idx": 0,
+                "steps": 0,
+                "num_experts": int(e_tot),
+                "layers": {
+                    str(first_layer + i): [0] * int(e_tot)
+                    for i in range(num_moe_layers)
+                },
+            }
+            _ERGO_HIST_STATE[hist_dir] = state
+
+        layer_offset = (state["call_idx"] // chunks_per_layer) % num_moe_layers
+        layer_key = str(first_layer + layer_offset)
+        acc = state["layers"][layer_key]
+        vals = counts_np.tolist()
+        for i in range(len(vals)):
+            acc[i] += int(vals[i])
+        state["call_idx"] += 1
+        if state["call_idx"] % (num_moe_layers * chunks_per_layer) == 0:
+            state["steps"] += 1
+            if state["steps"] % flush_every == 0 or state["steps"] in (1, 5, 10):
+                out_path = d / "hist_rank0.json"
+                tmp_path = d / "hist_rank0.json.tmp"
+                tmp_path.write_text(
+                    _json.dumps(
+                        {
+                            "num_experts": state["num_experts"],
+                            "num_moe_layers": num_moe_layers,
+                            "first_moe_layer": first_layer,
+                            "steps": state["steps"],
+                            "layers": state["layers"],
+                        },
+                        separators=(",", ":"),
+                    )
+                )
+                os.replace(tmp_path, out_path)
+
+    jax.debug.callback(_host_record, logical_counts, rank_val)
 
 
 def ergo_ep_ragged_a2a_moe_body(
@@ -2649,17 +2768,6 @@ def ergo_ep_ragged_a2a_moe_body(
     else:
         all_send = jax.lax.all_gather(send_sizes, axis_name=axis_name, axis=0)
     all_in_off = jnp.cumsum(all_send, axis=1, dtype=jnp.int32) - all_send
-    all_recv_off_raw = jnp.cumsum(all_send, axis=0, dtype=jnp.int32) - all_send
-    all_recv_off = jnp.minimum(all_recv_off_raw, jnp.int32(cap))
-    all_safe = jnp.maximum(
-        jnp.int32(0), jnp.minimum(all_send, jnp.int32(cap) - all_recv_off)
-    )
-    recv_offsets = all_recv_off[:, my_slot]
-    safe_recv_sizes = all_safe[:, my_slot]
-    output_offsets = all_recv_off[my_slot, :]
-    safe_send_sizes = all_safe[my_slot, :]
-    combine_output_offsets = all_in_off[:, my_slot]
-    total_recv = jnp.sum(safe_recv_sizes, dtype=jnp.int32)
 
     def _ra2a(op, out, io, ss, oo, rs):
         if a2a_groups is not None:
@@ -2668,175 +2776,360 @@ def ergo_ep_ragged_a2a_moe_body(
             )
         return jax.lax.ragged_all_to_all(op, out, io, ss, oo, rs, axis_name=axis_name)
 
-    # 3. Dispatch only routed tokens to owning EP ranks.
+    _maybe_log_ergo_expert_hist(
+        all_e_counts if use_no_local_e_ra2a else None,
+        ep_to_mesh_arr,
+        my_ep_rank,
+        t_sp=t_sp,
+        e_tot=e_tot,
+        ep_num_replicas=ep_num_replicas,
+    )
+
+    # 3. Prepare local dispatch buffer once (reused across any overflow waves).
+    # Silicon crossover on TPU v7x (H=8192): TC gather stays in VMEM up to
+    # m_local=4096 (47us vs 101us SC), then spills HBM at m_local>=8192
+    # (418us TC vs 11.7-194.6us SC = 2.15x-35.8x faster, +14..25.6 ms/63L).
+    use_sc_gather = (
+        use_sparse_core
+        and m_local >= 8192
+        and hidden_size >= 128
+        and hidden_size % 128 == 0
+        and os.environ.get("ERGO_EP_RAGGED_A2A_SC_GATHER", "1").strip().lower()
+        not in ("", "0", "false", "no", "off")
+    )
+    total_send = jnp.sum(send_sizes, dtype=jnp.int32)
+    nb = hidden_size // fp8_block_size if (use_fp8_dispatch or use_fp8_combine) else 0
     if use_fp8_dispatch:
         # Quantize once per unique token (t_sp) before top-k gather (8x less work).
         x_q, x_s = _quantize_rows_fp8_block(x_sp, block_size=fp8_block_size)
-        nb = hidden_size // fp8_block_size
-        recv_x_q = _ra2a(
-            x_q[src_tok],
-            jnp.zeros((cap, hidden_size), dtype=jnp.int8),
-            input_offsets,
-            safe_send_sizes,
-            output_offsets,
-            safe_recv_sizes,
-        )
-        recv_x_s = _ra2a(
-            x_s[src_tok],
-            jnp.ones((cap, nb), dtype=jnp.bfloat16),
-            input_offsets,
-            safe_send_sizes,
-            output_offsets,
-            safe_recv_sizes,
-        )
-        recv_x = _dequantize_prefix_fp8_block(
-            recv_x_q,
-            recv_x_s,
-            total_recv,
-            x_sp.dtype,
-            block_size=fp8_block_size,
-        )
+        if use_sc_gather:
+            send_x_q = ragged_gather_v2(
+                x_q, src_tok, jnp.array([0], dtype=jnp.int32), total_send[None]
+            )
+        else:
+            send_x_q = x_q[src_tok]
+        send_x_s = x_s[src_tok]
+        send_x = None
     else:
-        recv_x = _ra2a(
-            x_sp[src_tok],
-            jnp.zeros((cap, hidden_size), dtype=x_sp.dtype),
-            input_offsets,
-            safe_send_sizes,
-            output_offsets,
-            safe_recv_sizes,
-        )
+        if use_sc_gather and x_sp.dtype in (jnp.bfloat16, jnp.float32):
+            send_x = ragged_gather_v2(
+                x_sp, src_tok, jnp.array([0], dtype=jnp.int32), total_send[None]
+            )
+        else:
+            send_x = x_sp[src_tok]
+        send_x_q = None
+        send_x_s = None
+
     cap_iota = jnp.arange(cap, dtype=jnp.int32)
-    recv_valid = cap_iota < total_recv
-    if use_no_local_e_ra2a:
-        # Reconstruct expert ids purely locally from the gathered [grp, local_e]
-        # counts while recv_x is in flight (zero extra ICI ragged_all_to_all!).
-        my_in_e = all_e_counts[:, my_slot, :]  # [grp_size, local_e]
-        in_e_start = jnp.cumsum(my_in_e, axis=1, dtype=jnp.int32) - my_in_e
-        safe_in_e = jnp.maximum(
-            jnp.int32(0),
-            jnp.minimum(my_in_e, safe_recv_sizes[:, None] - in_e_start),
-        )
-        ends_flat = jnp.cumsum(safe_in_e.reshape(-1), dtype=jnp.int32)
-        seg = jnp.searchsorted(ends_flat, cap_iota, side="right")
-        recv_local_e = seg % jnp.int32(local_e)
-    else:
-        recv_local_e = _ra2a(
-            send_local_e,
-            jnp.full((cap,), local_e, dtype=jnp.int32),
-            input_offsets,
-            safe_send_sizes,
-            output_offsets,
-            safe_recv_sizes,
-        )
-
-    # 4. Sort received rows by local expert [0..local_e), run GMM1(relu2)+GMM2+RMSNorm.
-    e_key = jnp.where(recv_valid, recv_local_e, local_e)
-
-    revert_e, counts_e = _counting_sort_positions(e_key, local_e + 1)
-    if revert_e is not None and counts_e is not None:
-        group_sizes = counts_e[:local_e]
-        fwd_e = jnp.zeros((cap,), dtype=jnp.int32).at[revert_e].set(
-            cap_iota, unique_indices=True
-        )
-    else:
-        fwd_e = jnp.argsort(e_key, stable=False)
-        revert_e = jnp.zeros((cap,), dtype=jnp.int32).at[fwd_e].set(
-            cap_iota, unique_indices=True
-        )
-        safe_e = jnp.where(recv_valid, recv_local_e, 0)
-        group_sizes = (
-            jax.nn.one_hot(safe_e, local_e, dtype=jnp.int32)
-            * recv_valid[:, None].astype(jnp.int32)
-        ).sum(axis=0)
-
-    if use_sparse_core:
-        sorted_x = ragged_gather_v2(
-            recv_x, fwd_e, jnp.array([0], dtype=jnp.int32), total_recv[None]
-        )
-    else:
-        sorted_x = recv_x[fwd_e]
-
     group_offset = jnp.array([0], dtype=jnp.int32)
-    # sorted_x is statically sized to `cap = cap_factor * m_local`, while the
-    # expected valid row count per EP rank is `m_local = t_sp * top_k`. Pass
-    # `expected_m=m_local` so gmm_v2 picks decode bucket_base & streamed dequant
-    # for the true avg_g rather than the 3-8x inflated capacity pad.
-    gmm1_res = gmm_wrapper(
-        sorted_x,
-        w1,
-        w1_scale,
-        None,
-        group_sizes,
-        group_offset,
-        zero_initialize=False,
-        fuse_act="relu2_no_mul",
-        preferred_element_type=x_sp.dtype,
-        expected_m=m_local,
-    )
-    gmm2_res = gmm_wrapper(
-        gmm1_res,
-        w2,
-        w2_scale,
-        None,
-        group_sizes,
-        group_offset,
-        zero_initialize=False,
-        preferred_element_type=x_sp.dtype,
-        expected_m=m_local,
-    )
-    normed = expert_major_rms_norm(gmm2_res, norm_scale, group_sizes, eps)
-
-    if use_sparse_core:
-        out_recv = ragged_gather_v2(
-            normed, revert_e, jnp.array([0], dtype=jnp.int32), total_recv[None]
-        )
+    if use_no_local_e_ra2a:
+        my_in_e = all_e_counts[:, my_slot, :]  # [grp_size, local_e]
+        in_e_end = jnp.cumsum(my_in_e, axis=1, dtype=jnp.int32)
+        in_e_start = in_e_end - my_in_e
+        all_recv_me = all_send[:, my_slot]
     else:
-        out_recv = normed[revert_e]
+        in_e_end = None
+        in_e_start = None
+        all_recv_me = None
 
-    # 5. Combine: transpose of dispatch ragged_all_to_all (combine_output_offsets
-    # was already derived locally from the single Step-2 metadata all_gather).
+    def _run_wave(rem_in_off, rem_send, ret_state, *, fast_onewave: bool = False):
+        if fast_onewave:
+            step_recv_off = jnp.cumsum(rem_send, axis=0, dtype=jnp.int32) - rem_send
+            step_safe = rem_send
+        else:
+            step_recv_off_raw = (
+                jnp.cumsum(rem_send, axis=0, dtype=jnp.int32) - rem_send
+            )
+            step_recv_off = jnp.minimum(step_recv_off_raw, jnp.int32(cap))
+            step_safe = jnp.maximum(
+                jnp.int32(0), jnp.minimum(rem_send, jnp.int32(cap) - step_recv_off)
+            )
+        step_send_sizes = step_safe[my_slot, :]
+        step_recv_sizes = step_safe[:, my_slot]
+        step_in_off = jnp.where(
+            step_send_sizes > 0, rem_in_off[my_slot, :], jnp.int32(0)
+        )
+        step_out_off = jnp.where(
+            step_send_sizes > 0, step_recv_off[my_slot, :], jnp.int32(0)
+        )
+        step_recv_off_me = jnp.where(
+            step_recv_sizes > 0, step_recv_off[:, my_slot], jnp.int32(0)
+        )
+        step_comb_out_off = jnp.where(
+            step_recv_sizes > 0, rem_in_off[:, my_slot], jnp.int32(0)
+        )
+        step_total_recv = jnp.sum(step_recv_sizes, dtype=jnp.int32)
+
+        if use_fp8_dispatch:
+            recv_x_q = _ra2a(
+                send_x_q,
+                jnp.zeros((cap, hidden_size), dtype=jnp.int8),
+                step_in_off,
+                step_send_sizes,
+                step_out_off,
+                step_recv_sizes,
+            )
+            recv_x_s = _ra2a(
+                send_x_s,
+                jnp.ones((cap, nb), dtype=jnp.bfloat16),
+                step_in_off,
+                step_send_sizes,
+                step_out_off,
+                step_recv_sizes,
+            )
+            recv_x = _dequantize_prefix_fp8_block(
+                recv_x_q,
+                recv_x_s,
+                step_total_recv,
+                x_sp.dtype,
+                block_size=fp8_block_size,
+            )
+        else:
+            recv_x = _ra2a(
+                send_x,
+                jnp.zeros((cap, hidden_size), dtype=x_sp.dtype),
+                step_in_off,
+                step_send_sizes,
+                step_out_off,
+                step_recv_sizes,
+            )
+
+        recv_valid = cap_iota < step_total_recv
+        if use_no_local_e_ra2a:
+            if fast_onewave:
+                ends_flat = jnp.cumsum(my_in_e.reshape(-1), dtype=jnp.int32)
+            else:
+                # Reconstruct exact expert ids for this wave's [lo, hi) slice per
+                # sender purely locally from the Step-2 [grp, local_e] counts.
+                lo = all_recv_me - rem_send[:, my_slot]
+                hi = lo + step_recv_sizes
+                step_in_e = jnp.maximum(
+                    jnp.int32(0),
+                    jnp.minimum(in_e_end, hi[:, None])
+                    - jnp.maximum(in_e_start, lo[:, None]),
+                )
+                ends_flat = jnp.cumsum(step_in_e.reshape(-1), dtype=jnp.int32)
+            seg = jnp.searchsorted(ends_flat, cap_iota, side="right")
+            recv_local_e = seg % jnp.int32(local_e)
+        else:
+            recv_local_e = _ra2a(
+                send_local_e,
+                jnp.full((cap,), local_e, dtype=jnp.int32),
+                step_in_off,
+                step_send_sizes,
+                step_out_off,
+                step_recv_sizes,
+            )
+
+        # 4. Sort received rows by local expert [0..local_e), run GMM1(relu2)+GMM2+RMSNorm.
+        e_key = jnp.where(recv_valid, recv_local_e, local_e)
+
+        revert_e, counts_e = _counting_sort_positions(e_key, local_e + 1)
+        if revert_e is not None and counts_e is not None:
+            group_sizes = counts_e[:local_e]
+            fwd_e = jnp.zeros((cap,), dtype=jnp.int32).at[revert_e].set(
+                cap_iota, unique_indices=True
+            )
+        else:
+            fwd_e = jnp.argsort(e_key, stable=False)
+            revert_e = jnp.zeros((cap,), dtype=jnp.int32).at[fwd_e].set(
+                cap_iota, unique_indices=True
+            )
+            safe_e = jnp.where(recv_valid, recv_local_e, 0)
+            group_sizes = (
+                jax.nn.one_hot(safe_e, local_e, dtype=jnp.int32)
+                * recv_valid[:, None].astype(jnp.int32)
+            ).sum(axis=0)
+
+        if use_sparse_core:
+            sorted_x = ragged_gather_v2(
+                recv_x, fwd_e, jnp.array([0], dtype=jnp.int32), step_total_recv[None]
+            )
+        else:
+            sorted_x = recv_x[fwd_e]
+
+        # sorted_x is statically sized to `cap = cap_factor * m_local`, while the
+        # expected valid row count per EP rank is `m_local = t_sp * top_k`. Pass
+        # `expected_m=m_local` so gmm_v2 picks decode bucket_base & streamed dequant
+        # for the true avg_g rather than the 3-8x inflated capacity pad.
+        gmm1_res = gmm_wrapper(
+            sorted_x,
+            w1,
+            w1_scale,
+            None,
+            group_sizes,
+            group_offset,
+            zero_initialize=False,
+            fuse_act="relu2_no_mul",
+            preferred_element_type=x_sp.dtype,
+            expected_m=m_local,
+        )
+        gmm2_res = gmm_wrapper(
+            gmm1_res,
+            w2,
+            w2_scale,
+            None,
+            group_sizes,
+            group_offset,
+            zero_initialize=False,
+            preferred_element_type=x_sp.dtype,
+            expected_m=m_local,
+        )
+        normed = expert_major_rms_norm(gmm2_res, norm_scale, group_sizes, eps)
+
+        if use_sparse_core:
+            out_recv = ragged_gather_v2(
+                normed, revert_e, jnp.array([0], dtype=jnp.int32), step_total_recv[None]
+            )
+        else:
+            out_recv = normed[revert_e]
+
+        # 5. Combine: transpose of dispatch ragged_all_to_all into disjoint slices
+        # of `ret_state`, preserving rows written by earlier overflow waves.
+        if use_fp8_combine:
+            ret_q_acc, ret_s_acc = ret_state
+            out_q, out_s = _quantize_prefix_fp8_block(
+                out_recv,
+                step_total_recv,
+                block_size=fp8_block_size,
+            )
+            ret_q_next = _ra2a(
+                out_q,
+                ret_q_acc,
+                step_recv_off_me,
+                step_recv_sizes,
+                step_comb_out_off,
+                step_send_sizes,
+            )
+            ret_s_next = _ra2a(
+                out_s,
+                ret_s_acc,
+                step_recv_off_me,
+                step_recv_sizes,
+                step_comb_out_off,
+                step_send_sizes,
+            )
+            next_ret = (ret_q_next, ret_s_next)
+        else:
+            next_ret = _ra2a(
+                out_recv,
+                ret_state,
+                step_recv_off_me,
+                step_recv_sizes,
+                step_comb_out_off,
+                step_send_sizes,
+            )
+        return (rem_in_off + step_safe, rem_send - step_safe, next_ret)
+
+    def _make_ret_init():
+        if use_fp8_combine:
+            return (
+                jnp.zeros((m_local, hidden_size), dtype=jnp.int8),
+                jnp.ones((m_local, nb), dtype=jnp.bfloat16),
+            )
+        return jnp.zeros((m_local, hidden_size), dtype=x_sp.dtype)
+
+    # Strictly dropless MoE routing (default ON): whenever any EP rank receives
+    # more than `cap = cap_factor * m_local` rows, drain remaining slices in
+    # lockstep waves using the identical global `rem_send` matrix (0 extra
+    # metadata collectives, 1 wave in 99.5%+ common case, 0.0 dropped pairs!).
+    # At decode buckets (m_local <= 1024, ERGO_EP_RAGGED_A2A_FAST_ONEWAVE=auto),
+    # guard a straight-line 1-wave fast path under `lax.cond(all_fit, ...)` to
+    # eliminate ~18ms/63L of %while loop-carried copies/fusions (#570) while
+    # falling back to `while_loop` whenever any rank overflows `cap`.
+    use_dropless = os.environ.get(
+        "ERGO_EP_RAGGED_A2A_DROPLESS", "1"
+    ).strip().lower() not in ("", "0", "false", "no", "off")
+    unroll_w0 = os.environ.get(
+        "ERGO_EP_RAGGED_A2A_UNROLL_W0", "0"
+    ).strip().lower() not in ("", "0", "false", "no", "off")
+    fast_onewave_env = os.environ.get(
+        "ERGO_EP_RAGGED_A2A_FAST_ONEWAVE", "auto"
+    ).strip().lower()
+    use_fast_onewave = fast_onewave_env in ("1", "true", "yes", "always") or (
+        fast_onewave_env == "auto" and m_local <= 1024
+    )
+    if use_dropless and cap < grp_size * m_local:
+        if unroll_w0:
+            rem_io0, rem_s0, ret_w0 = _run_wave(
+                all_in_off, all_send, _make_ret_init()
+            )
+            _, _, ret_final = jax.lax.cond(
+                jnp.any(rem_s0 > 0),
+                lambda s: jax.lax.while_loop(
+                    lambda st: jnp.any(st[1] > 0),
+                    lambda st: _run_wave(st[0], st[1], st[2]),
+                    s,
+                ),
+                lambda s: s,
+                (rem_io0, rem_s0, ret_w0),
+            )
+        elif use_fast_onewave:
+            all_fit = jnp.all(
+                jnp.sum(all_send, axis=0, dtype=jnp.int32) <= jnp.int32(cap)
+            )
+            ret_final = jax.lax.cond(
+                all_fit,
+                lambda _: _run_wave(
+                    all_in_off, all_send, _make_ret_init(), fast_onewave=True
+                )[2],
+                lambda _: jax.lax.while_loop(
+                    lambda s: jnp.any(s[1] > 0),
+                    lambda s: _run_wave(s[0], s[1], s[2]),
+                    (all_in_off, all_send, _make_ret_init()),
+                )[2],
+                operand=None,
+            )
+        else:
+            _, _, ret_final = jax.lax.while_loop(
+                lambda s: jnp.any(s[1] > 0),
+                lambda s: _run_wave(s[0], s[1], s[2]),
+                (all_in_off, all_send, _make_ret_init()),
+            )
+    else:
+        _, _, ret_final = _run_wave(
+            all_in_off, all_send, _make_ret_init(), fast_onewave=True
+        )
+
     if use_fp8_combine:
-        nb = hidden_size // fp8_block_size
-        # Quantize only the valid prefix [0, total_recv); rows >= total_recv are
-        # never read by ragged_all_to_all (skips ~87.5% padded tail + where op).
-        out_q, out_s = _quantize_prefix_fp8_block(
-            out_recv,
-            total_recv,
-            block_size=fp8_block_size,
-        )
-        ret_q = _ra2a(
-            out_q,
-            jnp.zeros((m_local, hidden_size), dtype=jnp.int8),
-            recv_offsets,
-            safe_recv_sizes,
-            combine_output_offsets,
-            safe_send_sizes,
-        )
-        ret_s = _ra2a(
-            out_s,
-            jnp.ones((m_local, nb), dtype=jnp.bfloat16),
-            recv_offsets,
-            safe_recv_sizes,
-            combine_output_offsets,
-            safe_send_sizes,
-        )
         returned = _dequantize_rows_fp8_block(
-            ret_q, ret_s, x_sp.dtype, block_size=fp8_block_size
+            ret_final[0], ret_final[1], x_sp.dtype, block_size=fp8_block_size
         )
     else:
-        returned = _ra2a(
-            out_recv,
-            jnp.zeros((m_local, hidden_size), dtype=x_sp.dtype),
-            recv_offsets,
-            safe_recv_sizes,
-            combine_output_offsets,
-            safe_send_sizes,
-        )
+        returned = ret_final
 
     # 6. Restore [t_sp, top_k, H] on owner rank and perform FP32 weighted sum.
     inv_perm = jnp.zeros((m_local,), dtype=jnp.int32).at[perm].set(
         jnp.arange(m_local, dtype=jnp.int32), unique_indices=True
     )
+    use_sc_combine = (
+        use_sparse_core
+        and returned.dtype == jnp.bfloat16
+        and os.environ.get("ERGO_EP_RAGGED_A2A_SC_COMBINE", "1").strip().lower()
+        not in ("", "0", "false", "no", "off")
+    )
+    if use_sc_combine:
+        try:
+            tpu_info = pltpu.get_tpu_info()
+        except Exception:
+            tpu_info = None
+        sc_info = get_sparse_core_info(tpu_info)
+        if (
+            sc_info is not None
+            and sc_info.num_lanes == 16
+            and returned.shape[-1] % tpu_info.num_lanes == 0
+            and returned.size * 4 >= tpu_info.vmem_capacity_bytes * 0.6
+        ):
+            alignment = token_block_alignment(returned.shape[-1], tpu_info)
+            padded_tokens = -(-t_sp // alignment) * alignment
+            if t_sp >= alignment and padded_tokens * 2 <= t_sp * 3:
+                return ragged_gather_reduce_v3(
+                    returned,
+                    inv_perm,
+                    w_flat,
+                    valid,
+                    reduce_group_size=top_k,
+                ).astype(x_sp.dtype)
     rows_bf16 = returned[inv_perm].reshape(t_sp, top_k, hidden_size)
     valid_2d = valid.reshape(t_sp, top_k)
     weighted = jnp.where(
@@ -2845,3 +3138,592 @@ def ergo_ep_ragged_a2a_moe_body(
         0.0,
     )
     return jnp.sum(weighted, axis=1).astype(x_sp.dtype)
+
+
+def ergo_ep_ragged_a2a_moe_body_tbo2(
+    x_sp: jax.Array,
+    w_sp: jax.Array,
+    ids_sp: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    norm_scale: jax.Array,
+    *,
+    axis_name: str,
+    ep_size: int,
+    ep_to_mesh: tuple[int, ...],
+    eps: float = 1e-12,
+    cap_factor: int = 8,
+    use_sparse_core: bool = True,
+    fp8_mode: int = 0,
+    fp8_block_size: int = 128,
+    ep_num_replicas: int = 1,
+    my_ep_rank: jax.Array | None = None,
+    submesh_r2: bool | None = None,
+) -> jax.Array:
+    """Two-Batch Overlap (TBO-2) ping-pong ``ragged_all_to_all`` MoE body.
+
+    Splits ``x_sp [t_sp, H]`` into two equal microbatches ``c0, c1`` of length
+    ``t_half = t_sp // 2`` and explicitly interleaves their Wave-0 collectives
+    and GMM compute so XLA's Latency Hiding Scheduler overlaps:
+      - ONE fused metadata ``all_gather`` for both chunks (1 barrier vs 2),
+      - ``dispatch_ra2a(c1)`` in parallel with ``gmm1+gmm2+norm(c0)``,
+      - ``combine_ra2a(c0)`` in parallel with ``gmm1+gmm2+norm(c1)``,
+      - ``combine_ra2a(c1)`` in parallel with ``sc_combine/weighted_sum(c0)``.
+
+    Strictly 100% dropless: any overflow beyond ``cap = cap_factor * m_half``
+    in either microbatch is drained via lockstep ``jax.lax.cond(..., while_loop)``
+    with zero dropped pairs (bit-exact parity with ``ergo_ep_ragged_a2a_moe_body``).
+    """
+    if w1_scale is not None and w1_scale.ndim == 3 and w1_scale.dtype != jnp.uint8:
+        w1_scale = jnp.expand_dims(w1_scale, 2)
+    if w2_scale is not None and w2_scale.ndim == 3 and w2_scale.dtype != jnp.uint8:
+        w2_scale = jnp.expand_dims(w2_scale, 2)
+
+    t_total, hidden_size = x_sp.shape
+    assert t_total % 2 == 0 and t_total >= 2
+    t_half = t_total // 2
+    top_k = ids_sp.shape[1]
+    local_e = w1.shape[0]
+    n_prim = local_e // ep_num_replicas
+    e_tot = ep_size * n_prim
+    m_half = t_half * top_k
+
+    use_fp8_dispatch = (
+        fp8_mode >= 1
+        and x_sp.dtype == jnp.bfloat16
+        and hidden_size % fp8_block_size == 0
+    )
+    use_fp8_combine = (
+        fp8_mode >= 2
+        and x_sp.dtype == jnp.bfloat16
+        and hidden_size % fp8_block_size == 0
+    )
+    use_submesh_r2 = (
+        ep_num_replicas == 2
+        and ep_size >= 2
+        and ep_size % 2 == 0
+        and my_ep_rank is not None
+        and (_env_ergo_ep_submesh_r2() if submesh_r2 is None else bool(submesh_r2))
+    )
+    grp_size = ep_size // 2 if use_submesh_r2 else ep_size
+    cap = min(grp_size * m_half, max(cap_factor * m_half, m_half))
+    ep_to_mesh_arr = jnp.asarray(ep_to_mesh, dtype=jnp.int32)
+    a2a_groups: list[list[int]] | None = None
+    if use_submesh_r2:
+        half_ep = grp_size
+        g0 = sorted(ep_to_mesh[r] for r in range(half_ep))
+        g1 = sorted(ep_to_mesh[r] for r in range(half_ep, ep_size))
+        a2a_groups = [g0, g1]
+        mesh_to_slot = {m: i for i, m in enumerate(g0)}
+        mesh_to_slot.update({m: i for i, m in enumerate(g1)})
+        ep_to_slot_arr = jnp.asarray(
+            [mesh_to_slot[ep_to_mesh[r]] for r in range(ep_size)], dtype=jnp.int32
+        )
+        r_me = my_ep_rank.reshape(()).astype(jnp.int32)
+        my_half = r_me // jnp.int32(half_ep)
+        my_slot = ep_to_slot_arr[r_me]
+    else:
+        if my_ep_rank is not None:
+            my_slot = ep_to_mesh_arr[my_ep_rank.reshape(()).astype(jnp.int32)]
+        else:
+            my_slot = jax.lax.axis_index(axis_name)
+        ep_to_slot_arr = None
+        my_half = None
+
+    use_no_local_e_ra2a = os.environ.get(
+        "ERGO_EP_RAGGED_A2A_NO_LOCAL_E_RA2A", "1"
+    ).strip().lower() not in ("", "0", "false", "no", "off")
+    use_sc_gather = (
+        use_sparse_core
+        and m_half >= 8192
+        and hidden_size >= 128
+        and hidden_size % 128 == 0
+        and os.environ.get("ERGO_EP_RAGGED_A2A_SC_GATHER", "1").strip().lower()
+        not in ("", "0", "false", "no", "off")
+    )
+    nb = hidden_size // fp8_block_size if (use_fp8_dispatch or use_fp8_combine) else 0
+    owners_arr = (
+        jnp.asarray(
+            build_ergo_replica_owners(e_tot, ep_size, ep_num_replicas), dtype=jnp.int32
+        )
+        if (ep_num_replicas > 1 and not use_submesh_r2)
+        else None
+    )
+
+    def _ra2a(op, out, io, ss, oo, rs):
+        if a2a_groups is not None:
+            return jax.lax.ragged_all_to_all(
+                op, out, io, ss, oo, rs, axis_name=axis_name, axis_index_groups=a2a_groups
+            )
+        return jax.lax.ragged_all_to_all(op, out, io, ss, oo, rs, axis_name=axis_name)
+
+    def _prep_chunk(xc, wc, idsc, chunk_idx: int):
+        ids_flat = idsc.reshape(-1).astype(jnp.int32)
+        w_flat = wc.reshape(-1).astype(jnp.float32)
+        valid = (ids_flat >= 0) & (ids_flat < e_tot) & (w_flat != 0.0)
+        safe_ids = jnp.where(valid, ids_flat, 0)
+        if use_submesh_r2:
+            assert ep_to_slot_arr is not None and my_half is not None
+            prim_owner = safe_ids // jnp.int32(n_prim)
+            in_my_half = (prim_owner // jnp.int32(grp_size)) == my_half
+            target_ep = jnp.where(
+                in_my_half,
+                prim_owner,
+                (prim_owner + jnp.int32(grp_size)) % jnp.int32(ep_size),
+            )
+            dst_slot = ep_to_slot_arr[target_ep]
+            dst_local_e = jnp.where(
+                in_my_half, safe_ids % n_prim, n_prim + (safe_ids % n_prim)
+            )
+        elif ep_num_replicas > 1:
+            assert owners_arr is not None
+            rank_off = (
+                my_ep_rank.reshape(()).astype(jnp.int32)
+                if my_ep_rank is not None
+                else jnp.int32(0)
+            )
+            tok_off = jnp.int32(chunk_idx * t_half)
+            rep_k = (
+                (tok_off + (jnp.arange(m_half, dtype=jnp.int32) // top_k)) + rank_off
+            ) % ep_num_replicas
+            dst_slot = ep_to_mesh_arr[owners_arr[safe_ids, rep_k]]
+            dst_local_e = rep_k * n_prim + (safe_ids % n_prim)
+        else:
+            dst_slot = ep_to_mesh_arr[safe_ids // local_e]
+            dst_local_e = safe_ids % local_e
+
+        if use_no_local_e_ra2a:
+            num_slot_e = grp_size * local_e
+            pair_key = dst_slot * local_e + dst_local_e
+            sort_key = jnp.where(valid, pair_key, num_slot_e)
+            perm = jnp.argsort(sort_key, stable=False)
+            src_tok = perm // top_k
+            safe_pair = jnp.where(valid, pair_key, 0)
+            send_e_counts = (
+                jnp.zeros((num_slot_e,), dtype=jnp.int32)
+                .at[safe_pair]
+                .add(valid.astype(jnp.int32))
+                .reshape(grp_size, local_e)
+            )
+            send_sizes = jnp.sum(send_e_counts, axis=1, dtype=jnp.int32)
+            send_local_e = None
+        else:
+            sort_key = jnp.where(valid, dst_slot, grp_size)
+            perm = jnp.argsort(sort_key, stable=False)
+            src_tok = perm // top_k
+            send_local_e = dst_local_e[perm]
+            send_e_counts = None
+            send_sizes = jnp.sum(
+                jax.nn.one_hot(dst_slot, grp_size, dtype=jnp.int32)
+                * valid[:, None].astype(jnp.int32),
+                axis=0,
+            )
+
+        total_send = jnp.sum(send_sizes, dtype=jnp.int32)
+        if use_fp8_dispatch:
+            x_q, x_s = _quantize_rows_fp8_block(xc, block_size=fp8_block_size)
+            if use_sc_gather:
+                send_x_q = ragged_gather_v2(
+                    x_q, src_tok, jnp.array([0], dtype=jnp.int32), total_send[None]
+                )
+            else:
+                send_x_q = x_q[src_tok]
+            send_x_s = x_s[src_tok]
+            send_x = None
+        else:
+            if use_sc_gather and xc.dtype in (jnp.bfloat16, jnp.float32):
+                send_x = ragged_gather_v2(
+                    xc, src_tok, jnp.array([0], dtype=jnp.int32), total_send[None]
+                )
+            else:
+                send_x = xc[src_tok]
+            send_x_q = None
+            send_x_s = None
+
+        return {
+            "w_sp": wc,
+            "w_flat": w_flat,
+            "valid": valid,
+            "perm": perm,
+            "send_e_counts": send_e_counts,
+            "send_sizes": send_sizes,
+            "send_local_e": send_local_e,
+            "send_x": send_x,
+            "send_x_q": send_x_q,
+            "send_x_s": send_x_s,
+        }
+
+    p0 = _prep_chunk(x_sp[:t_half], w_sp[:t_half], ids_sp[:t_half], 0)
+    p1 = _prep_chunk(x_sp[t_half:], w_sp[t_half:], ids_sp[t_half:], 1)
+
+    # Single fused metadata all_gather for BOTH chunks (1 collective barrier).
+    if use_no_local_e_ra2a:
+        both_e = jnp.stack([p0["send_e_counts"], p1["send_e_counts"]], axis=0)
+        if a2a_groups is not None:
+            all_both_e = jax.lax.all_gather(
+                both_e,
+                axis_name=axis_name,
+                axis=1,
+                axis_index_groups=a2a_groups,
+            )
+        else:
+            all_both_e = jax.lax.all_gather(both_e, axis_name=axis_name, axis=1)
+        _maybe_log_ergo_expert_hist(
+            all_both_e,
+            ep_to_mesh_arr,
+            my_ep_rank,
+            t_sp=t_total,
+            e_tot=e_tot,
+            ep_num_replicas=ep_num_replicas,
+            chunks_per_layer=1,
+        )
+        all_e_0, all_e_1 = all_both_e[0], all_both_e[1]
+        all_send_0 = jnp.sum(all_e_0, axis=2, dtype=jnp.int32)
+        all_send_1 = jnp.sum(all_e_1, axis=2, dtype=jnp.int32)
+    else:
+        both_s = jnp.stack([p0["send_sizes"], p1["send_sizes"]], axis=0)
+        if a2a_groups is not None:
+            all_both_s = jax.lax.all_gather(
+                both_s,
+                axis_name=axis_name,
+                axis=1,
+                axis_index_groups=a2a_groups,
+            )
+        else:
+            all_both_s = jax.lax.all_gather(both_s, axis_name=axis_name, axis=1)
+        all_e_0 = all_e_1 = None
+        all_send_0, all_send_1 = all_both_s[0], all_both_s[1]
+
+    for p, all_e, all_send in ((p0, all_e_0, all_send_0), (p1, all_e_1, all_send_1)):
+        p["all_send"] = all_send
+        p["all_in_off"] = jnp.cumsum(all_send, axis=1, dtype=jnp.int32) - all_send
+        if use_no_local_e_ra2a:
+            my_in_e = all_e[:, my_slot, :]
+            in_e_end = jnp.cumsum(my_in_e, axis=1, dtype=jnp.int32)
+            p["in_e_end"] = in_e_end
+            p["in_e_start"] = in_e_end - my_in_e
+            p["all_recv_me"] = all_send[:, my_slot]
+        else:
+            p["in_e_end"] = p["in_e_start"] = p["all_recv_me"] = None
+
+    cap_iota = jnp.arange(cap, dtype=jnp.int32)
+    group_offset = jnp.array([0], dtype=jnp.int32)
+
+    def _wave_dispatch(p, rem_in_off, rem_send):
+        step_recv_off_raw = jnp.cumsum(rem_send, axis=0, dtype=jnp.int32) - rem_send
+        step_recv_off = jnp.minimum(step_recv_off_raw, jnp.int32(cap))
+        step_safe = jnp.maximum(
+            jnp.int32(0), jnp.minimum(rem_send, jnp.int32(cap) - step_recv_off)
+        )
+        step_send_sizes = step_safe[my_slot, :]
+        step_recv_sizes = step_safe[:, my_slot]
+        step_in_off = jnp.where(
+            step_send_sizes > 0, rem_in_off[my_slot, :], jnp.int32(0)
+        )
+        step_out_off = jnp.where(
+            step_send_sizes > 0, step_recv_off[my_slot, :], jnp.int32(0)
+        )
+        step_recv_off_me = jnp.where(
+            step_recv_sizes > 0, step_recv_off[:, my_slot], jnp.int32(0)
+        )
+        step_comb_out_off = jnp.where(
+            step_recv_sizes > 0, rem_in_off[:, my_slot], jnp.int32(0)
+        )
+        step_total_recv = jnp.sum(step_recv_sizes, dtype=jnp.int32)
+
+        if use_fp8_dispatch:
+            recv_q = _ra2a(
+                p["send_x_q"],
+                jnp.zeros((cap, hidden_size), dtype=jnp.int8),
+                step_in_off,
+                step_send_sizes,
+                step_out_off,
+                step_recv_sizes,
+            )
+            recv_s = _ra2a(
+                p["send_x_s"],
+                jnp.ones((cap, nb), dtype=jnp.bfloat16),
+                step_in_off,
+                step_send_sizes,
+                step_out_off,
+                step_recv_sizes,
+            )
+            recv_payload = (recv_q, recv_s)
+        else:
+            recv_payload = _ra2a(
+                p["send_x"],
+                jnp.zeros((cap, hidden_size), dtype=x_sp.dtype),
+                step_in_off,
+                step_send_sizes,
+                step_out_off,
+                step_recv_sizes,
+            )
+
+        recv_local_e_ra2a = None
+        if not use_no_local_e_ra2a:
+            recv_local_e_ra2a = _ra2a(
+                p["send_local_e"],
+                jnp.full((cap,), local_e, dtype=jnp.int32),
+                step_in_off,
+                step_send_sizes,
+                step_out_off,
+                step_recv_sizes,
+            )
+
+        meta = (
+            step_safe,
+            step_send_sizes,
+            step_recv_sizes,
+            step_recv_off_me,
+            step_comb_out_off,
+            step_total_recv,
+            rem_send[:, my_slot],
+            recv_local_e_ra2a,
+        )
+        return recv_payload, meta
+
+    def _wave_compute(p, recv_payload, meta):
+        (
+            _step_safe,
+            _step_send_sizes,
+            step_recv_sizes,
+            _step_recv_off_me,
+            _step_comb_out_off,
+            step_total_recv,
+            rem_recv_me,
+            recv_local_e_ra2a,
+        ) = meta
+        if use_fp8_dispatch:
+            recv_x = _dequantize_prefix_fp8_block(
+                recv_payload[0],
+                recv_payload[1],
+                step_total_recv,
+                x_sp.dtype,
+                block_size=fp8_block_size,
+            )
+        else:
+            recv_x = recv_payload
+
+        recv_valid = cap_iota < step_total_recv
+        if use_no_local_e_ra2a:
+            lo = p["all_recv_me"] - rem_recv_me
+            hi = lo + step_recv_sizes
+            step_in_e = jnp.maximum(
+                jnp.int32(0),
+                jnp.minimum(p["in_e_end"], hi[:, None])
+                - jnp.maximum(p["in_e_start"], lo[:, None]),
+            )
+            ends_flat = jnp.cumsum(step_in_e.reshape(-1), dtype=jnp.int32)
+            seg = jnp.searchsorted(ends_flat, cap_iota, side="right")
+            recv_local_e = seg % jnp.int32(local_e)
+        else:
+            recv_local_e = recv_local_e_ra2a
+
+        e_key = jnp.where(recv_valid, recv_local_e, local_e)
+        revert_e, counts_e = _counting_sort_positions(e_key, local_e + 1)
+        if revert_e is not None and counts_e is not None:
+            group_sizes = counts_e[:local_e]
+            fwd_e = jnp.zeros((cap,), dtype=jnp.int32).at[revert_e].set(
+                cap_iota, unique_indices=True
+            )
+        else:
+            fwd_e = jnp.argsort(e_key, stable=False)
+            revert_e = jnp.zeros((cap,), dtype=jnp.int32).at[fwd_e].set(
+                cap_iota, unique_indices=True
+            )
+            safe_e = jnp.where(recv_valid, recv_local_e, 0)
+            group_sizes = (
+                jax.nn.one_hot(safe_e, local_e, dtype=jnp.int32)
+                * recv_valid[:, None].astype(jnp.int32)
+            ).sum(axis=0)
+
+        if use_sparse_core:
+            sorted_x = ragged_gather_v2(
+                recv_x, fwd_e, jnp.array([0], dtype=jnp.int32), step_total_recv[None]
+            )
+        else:
+            sorted_x = recv_x[fwd_e]
+
+        gmm1_res = gmm_wrapper(
+            sorted_x,
+            w1,
+            w1_scale,
+            None,
+            group_sizes,
+            group_offset,
+            zero_initialize=False,
+            fuse_act="relu2_no_mul",
+            preferred_element_type=x_sp.dtype,
+            expected_m=m_half,
+        )
+        gmm2_res = gmm_wrapper(
+            gmm1_res,
+            w2,
+            w2_scale,
+            None,
+            group_sizes,
+            group_offset,
+            zero_initialize=False,
+            preferred_element_type=x_sp.dtype,
+            expected_m=m_half,
+        )
+        normed = expert_major_rms_norm(gmm2_res, norm_scale, group_sizes, eps)
+        if use_sparse_core:
+            out_recv = ragged_gather_v2(
+                normed, revert_e, jnp.array([0], dtype=jnp.int32), step_total_recv[None]
+            )
+        else:
+            out_recv = normed[revert_e]
+        return out_recv
+
+    def _wave_combine(out_recv, rem_in_off, rem_send, ret_state, meta):
+        (
+            step_safe,
+            step_send_sizes,
+            step_recv_sizes,
+            step_recv_off_me,
+            step_comb_out_off,
+            step_total_recv,
+            _rem_recv_me,
+            _recv_local_e_ra2a,
+        ) = meta
+        if use_fp8_combine:
+            ret_q_acc, ret_s_acc = ret_state
+            out_q, out_s = _quantize_prefix_fp8_block(
+                out_recv, step_total_recv, block_size=fp8_block_size
+            )
+            ret_q_next = _ra2a(
+                out_q,
+                ret_q_acc,
+                step_recv_off_me,
+                step_recv_sizes,
+                step_comb_out_off,
+                step_send_sizes,
+            )
+            ret_s_next = _ra2a(
+                out_s,
+                ret_s_acc,
+                step_recv_off_me,
+                step_recv_sizes,
+                step_comb_out_off,
+                step_send_sizes,
+            )
+            next_ret = (ret_q_next, ret_s_next)
+        else:
+            next_ret = _ra2a(
+                out_recv,
+                ret_state,
+                step_recv_off_me,
+                step_recv_sizes,
+                step_comb_out_off,
+                step_send_sizes,
+            )
+        return (rem_in_off + step_safe, rem_send - step_safe, next_ret)
+
+    def _run_full_wave(p, st):
+        rem_io, rem_s, ret_st = st
+        recv_p, meta = _wave_dispatch(p, rem_io, rem_s)
+        out_r = _wave_compute(p, recv_p, meta)
+        return _wave_combine(out_r, rem_io, rem_s, ret_st, meta)
+
+    def _make_ret_init():
+        if use_fp8_combine:
+            return (
+                jnp.zeros((m_half, hidden_size), dtype=jnp.int8),
+                jnp.ones((m_half, nb), dtype=jnp.bfloat16),
+            )
+        return jnp.zeros((m_half, hidden_size), dtype=x_sp.dtype)
+
+    # Wave 0: explicit ping-pong interleave exposing independent collectives
+    # and GMM compute to XLA's Latency Hiding Scheduler:
+    #   dispatch(c0) -> [dispatch(c1) || compute(c0)]
+    #                -> [combine(c0)  || compute(c1)]
+    #                -> [combine(c1)  || finalize(c0)]
+    ret0_init = _make_ret_init()
+    ret1_init = _make_ret_init()
+    recv0, meta0 = _wave_dispatch(p0, p0["all_in_off"], p0["all_send"])
+    recv1, meta1 = _wave_dispatch(p1, p1["all_in_off"], p1["all_send"])
+    out_recv0 = _wave_compute(p0, recv0, meta0)
+    st0 = _wave_combine(out_recv0, p0["all_in_off"], p0["all_send"], ret0_init, meta0)
+    out_recv1 = _wave_compute(p1, recv1, meta1)
+    st1 = _wave_combine(out_recv1, p1["all_in_off"], p1["all_send"], ret1_init, meta1)
+
+    # Strictly 100% dropless overflow draining for either microbatch.
+    use_dropless = os.environ.get(
+        "ERGO_EP_RAGGED_A2A_DROPLESS", "1"
+    ).strip().lower() not in ("", "0", "false", "no", "off")
+    if use_dropless and cap < grp_size * m_half:
+        st0 = jax.lax.cond(
+            jnp.any(st0[1] > 0),
+            lambda s: jax.lax.while_loop(
+                lambda cur: jnp.any(cur[1] > 0),
+                lambda cur: _run_full_wave(p0, cur),
+                s,
+            ),
+            lambda s: s,
+            st0,
+        )
+        st1 = jax.lax.cond(
+            jnp.any(st1[1] > 0),
+            lambda s: jax.lax.while_loop(
+                lambda cur: jnp.any(cur[1] > 0),
+                lambda cur: _run_full_wave(p1, cur),
+                s,
+            ),
+            lambda s: s,
+            st1,
+        )
+
+    use_sc_combine = (
+        use_sparse_core
+        and x_sp.dtype == jnp.bfloat16
+        and os.environ.get("ERGO_EP_RAGGED_A2A_SC_COMBINE", "1").strip().lower()
+        not in ("", "0", "false", "no", "off")
+    )
+    try:
+        tpu_info = pltpu.get_tpu_info() if use_sc_combine else None
+    except Exception:
+        tpu_info = None
+    sc_info = get_sparse_core_info(tpu_info) if tpu_info is not None else None
+
+    def _finalize(p, ret_final):
+        if use_fp8_combine:
+            returned = _dequantize_rows_fp8_block(
+                ret_final[0], ret_final[1], x_sp.dtype, block_size=fp8_block_size
+            )
+        else:
+            returned = ret_final
+        inv_perm = jnp.zeros((m_half,), dtype=jnp.int32).at[p["perm"]].set(
+            jnp.arange(m_half, dtype=jnp.int32), unique_indices=True
+        )
+        if (
+            use_sc_combine
+            and sc_info is not None
+            and sc_info.num_lanes == 16
+            and returned.shape[-1] % tpu_info.num_lanes == 0
+            and returned.size * 4 >= tpu_info.vmem_capacity_bytes * 0.6
+        ):
+            alignment = token_block_alignment(returned.shape[-1], tpu_info)
+            padded_tokens = -(-t_half // alignment) * alignment
+            if t_half >= alignment and padded_tokens * 2 <= t_half * 3:
+                return ragged_gather_reduce_v3(
+                    returned,
+                    inv_perm,
+                    p["w_flat"],
+                    p["valid"],
+                    reduce_group_size=top_k,
+                ).astype(x_sp.dtype)
+        rows_bf16 = returned[inv_perm].reshape(t_half, top_k, hidden_size)
+        valid_2d = p["valid"].reshape(t_half, top_k)
+        weighted = jnp.where(
+            valid_2d[:, :, None],
+            rows_bf16.astype(jnp.float32) * p["w_sp"][:, :, None].astype(jnp.float32),
+            0.0,
+        )
+        return jnp.sum(weighted, axis=1).astype(x_sp.dtype)
+
+    out0 = _finalize(p0, st0[2])
+    out1 = _finalize(p1, st1[2])
+    return jnp.concatenate([out0, out1], axis=0)

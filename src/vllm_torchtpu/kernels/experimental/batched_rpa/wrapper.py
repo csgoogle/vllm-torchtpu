@@ -481,10 +481,14 @@ def calculate_block_sizes(
     prefill_batch_size = 2
 
     # Decode visits about bkv_sz + W - 1 KV rows per sequence, so growing decode
-    # bkv_sz past W // 2 mostly adds masked MXU rows. Gated to the measured
-    # case: TPU v7x with W=1024 (Gemma 4).
+    # bkv_sz past W // 2 mostly adds masked MXU rows and can exceed v7x VMEM on
+    # short sliding windows (e.g. W=512 at q=9). Cap bkv_sz for W <= 4096.
     decode_max_bkv_sz: int | None = None
-    if tpu_info.generation == 7 and model_cfgs.sliding_window == 1024:
+    if (
+        tpu_info.generation == 7
+        and model_cfgs.sliding_window is not None
+        and model_cfgs.sliding_window <= 4096
+    ):
         decode_bkv_stride = utils.align_to(mxu_column_size, serve_cfgs.page_size)
         decode_max_bkv_sz = utils.align_to(
             max(decode_bkv_stride, model_cfgs.sliding_window // 2),

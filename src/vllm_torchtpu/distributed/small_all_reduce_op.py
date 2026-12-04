@@ -1,0 +1,198 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Opt-in PyTorch custom op wrapper for low-latency 8-core Pallas ICI all-reduce.
+
+Enabled via ``TPU_SMALL_ALL_REDUCE=1`` (default OFF) and configured with
+``TPU_SMALL_ALL_REDUCE_MAX_ROWS`` (default 128). Beats XLA all-reduce on 8-core
+single-host TPU v7x (``4c TP=8``) by ~10-15 us/op (~1.3-1.9 ms per verify cycle
+across 129 all-reduces).
+"""
+
+import contextlib
+import os
+
+import jax
+import torch
+from jax.sharding import PartitionSpec
+
+from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.distributed.ep_mesh import (
+    EP_AXIS_NAME,
+    build_ep_mesh,
+    ep_mesh_index,
+    get_ep_group,
+)
+from vllm_torchtpu.distributed.sharded_jax_op import sharded_jax_op
+from vllm_torchtpu.distributed.small_collectives import all_reduce
+from vllm_torchtpu.distributed.small_collectives.common import LANES
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
+_AR_OP = None
+_RANK = None
+_CORES = 0
+_MESH_RANKS: tuple[int, ...] = ()
+MAX_ROWS = 128
+_FORCE_SMALL_AR = False
+
+
+def is_enabled() -> bool:
+    return os.environ.get("TPU_SMALL_ALL_REDUCE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def _configured_max_rows() -> int:
+    raw = os.environ.get("TPU_SMALL_ALL_REDUCE_MAX_ROWS", "128").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 128
+
+
+@contextlib.contextmanager
+def force_small_all_reduce(enabled: bool = True):
+    global _FORCE_SMALL_AR
+    prev = _FORCE_SMALL_AR
+    _FORCE_SMALL_AR = bool(enabled)
+    try:
+        yield
+    finally:
+        _FORCE_SMALL_AR = prev
+
+
+def reset() -> None:
+    """Drop cached op/rank state when a communicator is torn down."""
+    global _AR_OP, _RANK, _CORES, _MESH_RANKS
+    _AR_OP = None
+    _RANK = None
+    _CORES = 0
+    _MESH_RANKS = ()
+
+
+def _build_all_reduce(mesh):
+    n = mesh.shape[EP_AXIS_NAME]
+    spec = PartitionSpec(EP_AXIS_NAME)
+
+    def body(block, rank):
+        if block.shape[0] > MAX_ROWS:
+            return jax.lax.psum(block, axis_name=EP_AXIS_NAME)
+        return all_reduce.small_all_reduce(
+            block, num_cores=n, axis=EP_AXIS_NAME, rank=rank
+        )
+
+    def fn(x: jax.Array, rank: jax.Array) -> jax.Array:
+        return jax.shard_map(
+            body, mesh=mesh, in_specs=(spec, spec), out_specs=spec, check_vma=False
+        )(x, rank)
+
+    def fake(x, rank):
+        return torch.empty_like(x)
+
+    return sharded_jax_op(
+        "pallas::small_all_reduce",
+        fn,
+        mesh=mesh,
+        input_partition_specs=(spec, spec),
+        output_partition_specs=spec,
+        fake=fake,
+    )
+
+
+def prebuild() -> bool:
+    """Build the Pallas small all-reduce op outside traced regions.
+
+    No-op unless ``TPU_SMALL_ALL_REDUCE=1``. Only arms when the EP mesh equals
+    the TP group and has ``num_cores == 8`` (single-host 4-chip TPU v7x), so
+    multi-host or DP>1 topologies safely keep XLA all-reduce.
+    """
+    global _AR_OP, _RANK, _CORES, _MESH_RANKS, MAX_ROWS
+    if not is_enabled():
+        return False
+    if _AR_OP is not None:
+        return True
+    MAX_ROWS = _configured_max_rows()
+    mesh = build_ep_mesh()
+    if mesh is None:
+        logger.warning("TPU_SMALL_ALL_REDUCE=1 skipped: no EP mesh available.")
+        return False
+    from vllm.distributed.parallel_state import get_tp_group
+
+    cores = mesh.shape[EP_AXIS_NAME]
+    ep_ranks = tuple(int(r) for r in get_ep_group().ranks)
+    tp_ranks = tuple(int(r) for r in get_tp_group().ranks)
+    if tp_ranks != ep_ranks:
+        logger.info(
+            "TPU_SMALL_ALL_REDUCE=1 skipped: TP group (%d) != EP mesh (%d).",
+            len(tp_ranks),
+            len(ep_ranks),
+        )
+        return False
+    if cores != 8:
+        logger.info(
+            "TPU_SMALL_ALL_REDUCE=1 skipped: optimized for 8-core single-host "
+            "TP=8 (got %d cores).",
+            cores,
+        )
+        return False
+
+    _CORES = cores
+    _MESH_RANKS = ep_ranks
+    _RANK = torch.tensor([ep_mesh_index()], dtype=torch.int32, device="tpu")
+    _AR_OP = _build_all_reduce(mesh)
+    logger.info(
+        "Small collectives armed | cores=%d | max_rows=%d | one_shot_max_bytes=%d",
+        _CORES,
+        MAX_ROWS,
+        all_reduce.ONE_SHOT_MAX_BYTES,
+    )
+    return True
+
+
+def _in_warmup() -> bool:
+    return shape_variants.aot_cache_tag() is not None
+
+
+def _fits(
+    x: torch.Tensor, width_multiple: int, *, allow_forced: bool = False
+) -> bool:
+    return (
+        torch.compiler.is_compiling()
+        and (_in_warmup() or (allow_forced and _FORCE_SMALL_AR))
+        and x.dim() == 2
+        and x.dtype == torch.bfloat16
+        and x.shape[1] % width_multiple == 0
+    )
+
+
+def retain(out: torch.Tensor) -> torch.Tensor:
+    """Keep the rank buffer lifted across shape-variant traces."""
+    if _RANK is None or not _in_warmup():
+        return out
+    value = _RANK[0].to(out.dtype)
+    return out + (value - value)
+
+
+def all_reduce_or(x: torch.Tensor, ranks, fallback) -> torch.Tensor:
+    """Run Pallas small_all_reduce when eligible, else ``fallback(x)``."""
+    if _AR_OP is None or tuple(ranks) != _MESH_RANKS:
+        return fallback(x)
+    if not _fits(x, _CORES * LANES, allow_forced=True):
+        return fallback(x)
+    if _FORCE_SMALL_AR or x.shape[0] <= MAX_ROWS:
+        return _AR_OP(x, _RANK)
+    return retain(fallback(x))

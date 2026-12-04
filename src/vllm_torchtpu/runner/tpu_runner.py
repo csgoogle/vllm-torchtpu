@@ -5815,9 +5815,17 @@ class TPUModelRunner(GPUModelRunner):
             topk_candidates = params.topk_candidates
             apply_topk, apply_topp = self._sampler_apply_topk_topp_flags()
             apply_topk_topp = apply_topk or apply_topp
-            recover_u = torch.rand_like(
-                target_logits, dtype=torch.float32, generator=sampling_generator
-            )
+            if getattr(self.rejection_sampler, "stateless_recover_u", False):
+                recover_u = torch.rand(
+                    (target_logits.shape[0], 1),
+                    dtype=torch.float32,
+                    device=target_logits.device,
+                    generator=sampling_generator,
+                )
+            else:
+                recover_u = torch.rand_like(
+                    target_logits, dtype=torch.float32, generator=sampling_generator
+                )
         draft_probs = None
         if (
             do_sampling
@@ -6583,19 +6591,43 @@ class TPUModelRunner(GPUModelRunner):
                 assert self.speculative_config is not None
                 tp_size = get_tensor_model_parallel_world_size()
                 tp_rank = get_tensor_model_parallel_rank()
-                # Pin confidences to TP rank 0 over the intra-DP CPU group after
-                # D2H rather than via an on-TPU all_reduce: _run_dp_idle_pairing
-                # does not replay confidence pinning on idle EP-DP ranks (which
-                # deadlocked DP>1 + AV on step 2), and avoids 1 TPU collective/step.
+                dp_size = int(self.parallel_config.data_parallel_size)
+                av_sync_mode = (
+                    os.environ.get("TPU_AV_SYNC_MODE", "cpu").strip().lower()
+                )
+                use_tpu_av_sync = (
+                    av_sync_mode == "tpu" and tp_size > 1 and dp_size == 1
+                )
+                # Default pins confidences to TP rank 0 over the intra-DP CPU
+                # group after D2H (safe for DP>1 where _run_dp_idle_pairing
+                # does not replay on-TPU confidence pinning). On multi-node
+                # DP=1 TP=16, cross-node Gloo TCP all_reduce stalls execute_model
+                # by 3.1-6.4 ms/step; opt-in TPU_AV_SYNC_MODE=tpu pins via a
+                # 25 us on-TPU rank-0 all_reduce instead (zero CPU sync).
                 self._adaptive_verification = AdaptiveVerificationManager(
                     self.speculative_config.num_speculative_tokens,
                     draft_block_size=self.drafter.block_size,
                     async_scheduling=bool(self.scheduler_config.async_scheduling),
                     calibrate_overhead=tp_size == 1,
-                    tp_cpu_group=get_tp_group().cpu_group if tp_size > 1 else None,
+                    tp_cpu_group=(
+                        None
+                        if (tp_size <= 1 or use_tpu_av_sync)
+                        else get_tp_group().cpu_group
+                    ),
                     tp_rank=tp_rank,
                 )
-                self._tp_rank0_confidence_mask = None
+                if use_tpu_av_sync:
+                    self._tp_rank0_confidence_mask = torch.tensor(
+                        1.0 if tp_rank == 0 else 0.0,
+                        dtype=self.model_config.dtype,
+                        device=self.device,
+                    )
+                    logger.info(
+                        "Adaptive verification: TPU_AV_SYNC_MODE=tpu enabled "
+                        "(on-TPU rank-0 confidence pin, zero CPU Gloo sync)."
+                    )
+                else:
+                    self._tp_rank0_confidence_mask = None
 
         if rope_in_graph_flag.in_graph_enabled(self.vllm_config):
             # After any draft loads, so the sweep also covers the draft model.
@@ -7767,14 +7799,26 @@ class TPUModelRunner(GPUModelRunner):
                 # random path picks from (random_sampler_variants; per step,
                 # _sampler_topk_candidates and _sampler_applies_topk_topp
                 # choose), then the all-greedy one (_greedy_sample).
-                variants = [
-                    (False, *variant)
-                    for variant in random_sampler_variants(
-                        self._topk_candidate_blocks()
+                split_mask = os.environ.get(
+                    "TPU_TOPK_TOPP_SPLIT_MASK", "0"
+                ).strip().lower() in ("1", "true", "yes")
+                variants: list[tuple[bool, int, bool, bool, bool]] = []
+                for topk_candidates, apply_topk_topp in random_sampler_variants(
+                    self._topk_candidate_blocks()
+                ):
+                    variants.append(
+                        (False, topk_candidates, apply_topk_topp, True, True)
                     )
-                ]
-                variants.append((True, 0, True))
-                for all_greedy, topk_candidates, apply_topk_topp in variants:
+                    if split_mask and apply_topk_topp and topk_candidates == 0:
+                        variants.append((False, 0, True, False, True))
+                variants.append((True, 0, True, True, True))
+                for (
+                    all_greedy,
+                    topk_candidates,
+                    apply_topk_topp,
+                    apply_topk_v,
+                    apply_topp_v,
+                ) in variants:
                     out = self.sample_from_logits_func(
                         dummy_logits,
                         dummy_temperatures,
@@ -7784,6 +7828,8 @@ class TPUModelRunner(GPUModelRunner):
                         all_greedy=all_greedy,
                         topk_candidates=topk_candidates,
                         apply_topk_topp=apply_topk_topp,
+                        apply_topk=apply_topk_v,
+                        apply_topp=apply_topp_v,
                     )
                     synchronize_tensors(out)
                 logger.info("  -- num_seqs: %d", num_reqs)
@@ -8007,15 +8053,33 @@ class TPUModelRunner(GPUModelRunner):
                 warm_top_p = torch.ones((num_tokens, 1), dtype=torch.float32).to(
                     self.device
                 )
+                recover_cols = (
+                    1
+                    if getattr(self.rejection_sampler, "stateless_recover_u", False)
+                    else self.vocab_size
+                )
                 warm_recover_u = torch.zeros(
-                    (num_tokens, self.vocab_size),
+                    (num_tokens, recover_cols),
                     dtype=torch.float32,
                 ).to(self.device)
-                # Each graph the random path picks from, as in
-                # _precompile_sample_from_logits.
+                split_mask = os.environ.get(
+                    "TPU_TOPK_TOPP_SPLIT_MASK", "0"
+                ).strip().lower() in ("1", "true", "yes")
+                rej_variants: list[tuple[int, bool, bool, bool]] = []
                 for topk_candidates, apply_topk_topp in random_sampler_variants(
                     self._topk_candidate_blocks()
                 ):
+                    rej_variants.append((topk_candidates, apply_topk_topp, True, True))
+                    if split_mask and apply_topk_topp and topk_candidates == 0:
+                        rej_variants.append((0, True, False, True))
+                # Each graph the random path picks from, as in
+                # _precompile_sample_from_logits.
+                for (
+                    topk_candidates,
+                    apply_topk_topp,
+                    apply_topk_v,
+                    apply_topp_v,
+                ) in rej_variants:
                     out = self.rejection_sampler(
                         draft_token_ids=draft_token_ids,
                         num_draft_tokens=draft_lengths,
@@ -8032,6 +8096,8 @@ class TPUModelRunner(GPUModelRunner):
                         do_sampling=True,
                         topk_candidates=topk_candidates,
                         apply_topk_topp=apply_topk_topp,
+                        apply_topk=apply_topk_v if apply_topk_topp else False,
+                        apply_topp=apply_topp_v if apply_topk_topp else False,
                     )
                     synchronize_tensors(out)
                 if (
@@ -8044,9 +8110,12 @@ class TPUModelRunner(GPUModelRunner):
                         dtype=self.drafter._draft_probs_dtype,
                         device=self.device,
                     )
-                    for topk_candidates, apply_topk_topp in random_sampler_variants(
-                        self._topk_candidate_blocks()
-                    ):
+                    for (
+                        topk_candidates,
+                        apply_topk_topp,
+                        apply_topk_v,
+                        apply_topp_v,
+                    ) in rej_variants:
                         out = self.rejection_sampler(
                             draft_token_ids=draft_token_ids,
                             num_draft_tokens=draft_lengths,
@@ -8064,6 +8133,8 @@ class TPUModelRunner(GPUModelRunner):
                             topk_candidates=topk_candidates,
                             apply_topk_topp=apply_topk_topp,
                             draft_probs=warm_draft_probs,
+                            apply_topk=apply_topk_v if apply_topk_topp else False,
+                            apply_topp=apply_topp_v if apply_topk_topp else False,
                         )
                         synchronize_tensors(out)
                     del warm_draft_probs

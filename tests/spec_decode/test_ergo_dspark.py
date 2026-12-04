@@ -29,6 +29,7 @@ Covers:
 from __future__ import annotations
 
 import contextlib
+import pathlib
 from types import SimpleNamespace
 from unittest import mock
 
@@ -559,6 +560,12 @@ def test_sharded_markov_argmax_exact_parity_with_full_vocab(
             weights=weights,
         )
         pr.use_confidence_head = True
+        monkeypatch.setattr(
+            dspark_mod,
+            "get_tensor_model_parallel_rank",
+            lambda _r=r: _r,
+            raising=False,
+        )
         pr._init_sharded_markov_argmax()
         assert pr._use_sharded_markov_argmax is True
         proposers.append(pr)
@@ -1320,6 +1327,12 @@ def test_sharded_markov_end_to_end_parity_all_reduce_modes(monkeypatch, mode: st
             logit_scale=logit_scale, weights=weights,
         )
         pr.use_confidence_head = True
+        monkeypatch.setattr(
+            dspark_mod,
+            "get_tensor_model_parallel_rank",
+            lambda _r=r: _r,
+            raising=False,
+        )
         pr._init_sharded_markov_argmax()
         assert pr._use_sharded_markov_argmax is True
         assert pr._markov_collective == mode
@@ -1578,8 +1591,13 @@ def test_fused_ctx_and_draft_parity_and_fullgraph_dynamo(monkeypatch):
     # 3. Fused under real torch.compile(backend="eager", fullgraph=True, dynamic=False)!
     p_dyn, _, _ = _make_setup()
     sw1_mask_dyn = p_dyn._prepare_sw1_layer_mask()
+    raw_fused_fn = getattr(
+        DFlashProposer._tpu_fused_ctx_and_draft,
+        "__wrapped__",
+        DFlashProposer._tpu_fused_ctx_and_draft,
+    )
     compiled = torch.compile(
-        lambda a, cp, ids, dp: DFlashProposer._tpu_fused_ctx_and_draft.__wrapped__(
+        lambda a, cp, ids, dp: raw_fused_fn(
             p_dyn, a, cp, ctx_mds, ids, dp, block_size, sw1_mask_dyn
         ),
         backend="eager",
@@ -1947,7 +1965,7 @@ def test_forward_and_sample_prob_mixed_batch_markov_and_fullgraph(monkeypatch):
     under torch.compile(fullgraph=True)."""
     from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 
-    torch.manual_seed(7)
+    torch.default_generator.manual_seed(7)
     vocab, hidden_dim, block_size = 16, 8, 4
     w_lm = torch.randn(hidden_dim, vocab) * 0.4
     w_mk = torch.randn(vocab, hidden_dim) * 0.6
@@ -2254,10 +2272,10 @@ def test_top_k_top_p_radix_bit_exact_and_fullgraph(monkeypatch):
     import sys
 
     mod_name = "vllm_torchtpu_test_top_k_top_p"
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
     spec = importlib.util.spec_from_file_location(
         mod_name,
-        "/usr/local/google/home/sagarchapara/repos/vllm-torchtpu/src/"
-        "vllm_torchtpu/layers/adapter/sample/top_k_top_p.py",
+        str(repo_root / "src/vllm_torchtpu/layers/adapter/sample/top_k_top_p.py"),
     )
     assert spec is not None and spec.loader is not None
     m = importlib.util.module_from_spec(spec)
@@ -2270,7 +2288,7 @@ def test_top_k_top_p_radix_bit_exact_and_fullgraph(monkeypatch):
     with pytest.raises(ValueError, match="TPU_TOPK_TOPP_RADIX_BITS"):
         m._radix_bits()
 
-    torch.manual_seed(0)
+    torch.default_generator.manual_seed(0)
     logits = torch.cat(
         [
             torch.randn(8, 128) * 3.0,
@@ -2320,7 +2338,7 @@ def test_sharded_probabilistic_markov_matches_full_vocab_across_tp4(monkeypatch)
     from vllm_torchtpu.spec_decode import dspark as dspark_mod
     from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 
-    torch.manual_seed(11)
+    torch.default_generator.manual_seed(11)
     tp_size, v_local, hidden_dim, r_dim, block_size = 4, 8, 6, 4, 4
     vocab = tp_size * v_local
     w_lm = torch.randn(hidden_dim, vocab) * 0.4
@@ -2617,7 +2635,7 @@ def test_block_rejection_sample_rescue_mixed_and_fullgraph(monkeypatch):
     grp_m = torch.tensor([0, 1, 2, 0, 1, 0, 1, 0, 1], dtype=torch.int32)
     nd_m = torch.tensor([3, 0, 2, 2], dtype=torch.int32)
     bonus_m = torch.tensor([4, 2, 1, 3], dtype=torch.int32)
-    torch.manual_seed(7)
+    torch.default_generator.manual_seed(7)
     tl_m = torch.randn(9, 5)
     tl_m[3] = torch.tensor([-5.0, -5.0, -5.0, 10.0, -5.0])
     tl_m[4] = torch.tensor([-5.0, 10.0, -5.0, -5.0, -5.0])
@@ -2678,3 +2696,459 @@ def test_block_rejection_sample_gating_and_no_nan_subnormal(monkeypatch):
         draft_probs=dp,
     )
     assert out[0, 0].item() == 0 and out[0, 1].item() == mod_rs.PLACEHOLDER_TOKEN_ID
+
+
+def test_rpa_v3_mixed_spec_block_sizes(monkeypatch):
+    """TPU_RPA_MIXED_SPEC_MAX_TOKENS tunes RPAm for small/medium spec-verify
+    buckets (bq=16, large bkv for full/large-SW, window-capped bkv for short-SW)
+    while leaving prefill buckets and default-OFF behavior untouched."""
+    import importlib.util
+    import sys
+    import types
+
+    # Load v3/kernel.py in isolation with lightweight jax/pallas stubs if needed.
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
+    kernel_path = str(
+        repo_root / "src/vllm_torchtpu/kernels/ragged_paged_attention/v3/kernel.py"
+    )
+    util_path = str(
+        repo_root / "src/vllm_torchtpu/kernels/ragged_paged_attention/v3/util.py"
+    )
+    # Extract get_default_block_sizes & RpaCase cleanly via AST/exec on pure helpers
+    # when JAX is absent from the lightweight unit-test venv.
+    try:
+        import jax.numpy  # noqa: F401
+        from jax.experimental.pallas import tpu as _pltpu  # noqa: F401
+        has_jax = True
+    except ImportError:
+        has_jax = False
+
+    if not has_jax:
+        fake_jax = types.ModuleType("jax")
+        fake_jax.Array = object
+        fake_jax.jit = lambda *a, **kw: (lambda fn: fn)
+        fake_jnp = types.ModuleType("jax.numpy")
+        fake_jnp.bfloat16 = "bf16"
+        fake_jnp.float8_e4m3fn = "fp8"
+        fake_jnp.float32 = "f32"
+        fake_jax.numpy = fake_jnp
+        fake_jax.lax = types.ModuleType("jax.lax")
+        fake_exp = types.ModuleType("jax.experimental")
+        fake_pl = types.ModuleType("jax.experimental.pallas")
+        fake_pl.tpu = types.ModuleType("jax.experimental.pallas.tpu")
+        fake_exp.pallas = fake_pl
+        fake_jax.experimental = fake_exp
+        for k, v in {
+            "jax": fake_jax,
+            "jax.numpy": fake_jnp,
+            "jax.lax": fake_jax.lax,
+            "jax.experimental": fake_exp,
+            "jax.experimental.pallas": fake_pl,
+            "jax.experimental.pallas.tpu": fake_pl.tpu,
+        }.items():
+            monkeypatch.setitem(sys.modules, k, v)
+
+    fake_util = types.ModuleType("vllm_torchtpu.kernels.ragged_paged_attention.v3.util")
+    fake_util.align_to = lambda x, a: ((x + a - 1) // a) * a
+    fake_util.cdiv = lambda a, b: (a + b - 1) // b
+    fake_util.next_power_of_2 = lambda n: 1 if n <= 1 else 1 << (n - 1).bit_length()
+    fake_util.get_tpu_version = lambda: 7
+    fake_util.get_dtype_packing = lambda dt: 4 if "8" in str(dt) else (2 if "16" in str(dt) else 1)
+    monkeypatch.setitem(
+        sys.modules, "vllm_torchtpu.kernels.ragged_paged_attention.v3.util", fake_util
+    )
+    fake_envs = types.ModuleType("vllm_torchtpu.envs")
+    fake_envs.USE_RPA_PIPELINED_DMA_STAGING = False
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu.envs", fake_envs)
+
+    spec = importlib.util.spec_from_file_location("vllm_torchtpu_test_rpa_v3", kernel_path)
+    assert spec is not None and spec.loader is not None
+    km = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(km)
+
+    bf16 = "bfloat16"
+    fp8 = "float8_e4m3fn"
+    # Default-OFF: exact legacy v7x RPAm values (bq=8 on T=9, bq=64 on T=128, bkv=2048/512)
+    monkeypatch.delenv("TPU_RPA_MIXED_SPEC_MAX_TOKENS", raising=False)
+    monkeypatch.delenv("TPU_RPA_MAX_BKV_SZ", raising=False)
+    d_t9 = km.get_default_block_sizes(bf16, bf16, 4, 1, 128, 128, 9, 32, 1024, case=km.RpaCase.MIXED)
+    assert d_t9 == {"bq_sz": 8, "bkv_sz": 2048, "bq_csz": 8, "bkv_csz": 512}
+    d_t128 = km.get_default_block_sizes(bf16, fp8, 32, 4, 128, 128, 128, 32, 1024, case=km.RpaCase.MIXED)
+    assert d_t128 == {"bq_sz": 64, "bkv_sz": 2048, "bq_csz": 64, "bkv_csz": 512}
+
+    # Opt-in ON: TPU_RPA_MIXED_SPEC_MAX_TOKENS=512
+    monkeypatch.setenv("TPU_RPA_MIXED_SPEC_MAX_TOKENS", "512")
+    monkeypatch.delenv("TPU_RPA_MIXED_SPEC_BQ", raising=False)
+    monkeypatch.delenv("TPU_RPA_MIXED_SPEC_BKV", raising=False)
+    monkeypatch.delenv("TPU_RPA_MIXED_SPEC_BKV_CSZ", raising=False)
+
+    # 1) TP=16 BF16 T=9 (1r K=8 verify): bq_sz=16 fixes cdiv(9,8)=2 double-scan!
+    r_t9_nope = km.get_default_block_sizes(
+        bf16, bf16, 4, 1, 128, 128, 9, 32, 1024, case=km.RpaCase.MIXED, sliding_window=None
+    )
+    assert r_t9_nope == {"bq_sz": 16, "bkv_sz": 8192, "bq_csz": 16, "bkv_csz": 2048}
+
+    # 2) TP=16 BF16 T=8 (1r draft sw=32768): bq_sz=8, bkv_sz=8192/2048
+    r_t8_draft = km.get_default_block_sizes(
+        bf16, bf16, 4, 1, 128, 128, 8, 32, 1024, case=km.RpaCase.MIXED, sliding_window=32768
+    )
+    assert r_t8_draft == {"bq_sz": 8, "bkv_sz": 8192, "bq_csz": 8, "bkv_csz": 2048}
+
+    # 3) TP=2 FP8 T=72/144/288/512: NoPE gets bq=16, bkv=8192/2048; SWA-512 capped at 512/512; sw=1 capped at 128/128
+    for tok in (72, 144, 288, 512):
+        r_nope = km.get_default_block_sizes(
+            bf16, fp8, 32, 4, 128, 128, tok, 32, 2048, case=km.RpaCase.MIXED, sliding_window=None
+        )
+        assert r_nope == {"bq_sz": 16, "bkv_sz": 8192, "bq_csz": 16, "bkv_csz": 2048}
+        r_swa = km.get_default_block_sizes(
+            bf16, fp8, 32, 4, 128, 128, tok, 32, 2048, case=km.RpaCase.MIXED, sliding_window=512
+        )
+        assert r_swa == {"bq_sz": 16, "bkv_sz": 512, "bq_csz": 16, "bkv_csz": 512}
+        r_sw1 = km.get_default_block_sizes(
+            bf16, fp8, 32, 4, 128, 128, tok, 32, 2048, case=km.RpaCase.MIXED, sliding_window=1
+        )
+        assert r_sw1 == {"bq_sz": 16, "bkv_sz": 128, "bq_csz": 16, "bkv_csz": 128}
+
+    # 4) Prefill buckets (> 512) are UNTOUCHED!
+    r_pf = km.get_default_block_sizes(
+        bf16, fp8, 32, 4, 128, 128, 2048, 32, 2048, case=km.RpaCase.MIXED, sliding_window=None
+    )
+    assert r_pf == {"bq_sz": 256, "bkv_sz": 2048, "bq_csz": 128, "bkv_csz": 512}
+
+    # 5) TPU_RPA_MAX_BKV_SZ still clamps cleanly and preserves divisibility
+    monkeypatch.setenv("TPU_RPA_MIXED_SPEC_BKV", "16384")
+    monkeypatch.setenv("TPU_RPA_MIXED_SPEC_BKV_CSZ", "2048")
+    monkeypatch.setenv("TPU_RPA_MAX_BKV_SZ", "4096")
+    r_cap = km.get_default_block_sizes(
+        bf16, bf16, 4, 1, 128, 128, 72, 32, 2048, case=km.RpaCase.MIXED, sliding_window=None
+    )
+    assert r_cap == {"bq_sz": 16, "bkv_sz": 4096, "bq_csz": 16, "bkv_csz": 2048}
+    assert r_cap["bkv_sz"] % r_cap["bkv_csz"] == 0 and r_cap["bq_sz"] % r_cap["bq_csz"] == 0
+
+    # 6) Non-power-of-2 spec_bq=9 passes through directly on both TP<=8 and TP=16
+    #    (live TPU v7x silicon verified), while T=8 clamps to max_q=8.
+    monkeypatch.delenv("TPU_RPA_MAX_BKV_SZ", raising=False)
+    monkeypatch.setenv("TPU_RPA_MIXED_SPEC_BQ", "9")
+    monkeypatch.setenv("TPU_RPA_MIXED_SPEC_BKV", "8192")
+    monkeypatch.setenv("TPU_RPA_MIXED_SPEC_BKV_CSZ", "2048")
+    r_tp2_bq9 = km.get_default_block_sizes(
+        bf16, fp8, 32, 4, 128, 128, 144, 32, 2048, case=km.RpaCase.MIXED, sliding_window=None
+    )
+    assert r_tp2_bq9 == {"bq_sz": 9, "bkv_sz": 8192, "bq_csz": 9, "bkv_csz": 2048}
+    r_tp16_bq9 = km.get_default_block_sizes(
+        bf16, bf16, 4, 1, 128, 128, 9, 32, 2048, case=km.RpaCase.MIXED, sliding_window=None
+    )
+    assert r_tp16_bq9 == {"bq_sz": 9, "bkv_sz": 8192, "bq_csz": 9, "bkv_csz": 2048}
+    r_tp16_t8 = km.get_default_block_sizes(
+        bf16, bf16, 4, 1, 128, 128, 8, 32, 2048, case=km.RpaCase.MIXED, sliding_window=32768
+    )
+    assert r_tp16_t8 == {"bq_sz": 8, "bkv_sz": 8192, "bq_csz": 8, "bkv_csz": 2048}
+
+
+def test_stateless_gumbel_properties_and_categorical_exactness():
+    """_stateless_gumbel produces finite, independent Gumbel(0,1) noise whose
+    argmax matches exact torch.softmax categorical distribution."""
+    from vllm_torchtpu.spec_decode.dspark import _stateless_gumbel
+
+    gen = torch.Generator().manual_seed(42)
+    tok_ids = torch.arange(0, 16, dtype=torch.int32).unsqueeze(0)
+    # Check extreme edge uniform inputs (0.0 and ~1.0) produce finite Gumbel values.
+    edge_u = torch.tensor([[0.0], [0.5], [1.0 - 1e-7]], dtype=torch.float32)
+    g_edge = _stateless_gumbel(edge_u, tok_ids, step_idx=0)
+    assert g_edge.shape == (3, 16) and g_edge.dtype == torch.float32
+    assert torch.isfinite(g_edge).all()
+    # Different steps & different shards produce distinct noise.
+    g_s1 = _stateless_gumbel(edge_u, tok_ids, step_idx=1)
+    assert not torch.allclose(g_edge, g_s1)
+
+    # Monte Carlo check: N=40,000 draws over 8-class categorical distribution.
+    logits = torch.tensor([1.7, 0.9, 0.2, -0.4, -1.1, 0.5, -0.8, 1.2], dtype=torch.float32)
+    true_p = torch.softmax(logits, dim=-1)
+    n_draws = 40_000
+    seeds = torch.rand((n_draws, 1), dtype=torch.float32, generator=gen)
+    g = _stateless_gumbel(seeds, torch.arange(8, dtype=torch.int32).unsqueeze(0), step_idx=3)
+    draws = (logits.unsqueeze(0) + g).argmax(dim=-1)
+    emp_p = torch.bincount(draws, minlength=8).float() / n_draws
+    tv = 0.5 * (emp_p - true_p).abs().sum().item()
+    assert tv < 0.015, f"Gumbel-Max TV={tv:.4f} too large (emp={emp_p}, true={true_p})"
+
+
+def test_sharded_probabilistic_markov_gumbel_1coll_matches_softmax_tp4(monkeypatch):
+    """TPU_DSPARK_SHARDED_PROB_GUMBEL=1 runs 1 TP collective per Markov step
+    (both all_gather and all_reduce_sum), matches full-vocab softmax to <1e-6,
+    preserves exact greedy rows, and agrees identically across all TP ranks."""
+    import threading
+
+    from vllm_torchtpu.spec_decode import dspark as dspark_mod
+    from vllm_torchtpu.spec_decode.dspark import DSparkProposer
+
+    torch.default_generator.manual_seed(23)
+    tp_size, v_local, hidden_dim, r_dim, block_size = 4, 8, 6, 4, 4
+    vocab = tp_size * v_local
+    w_lm = torch.randn(hidden_dim, vocab) * 0.5
+    w_mk = torch.randn(vocab, r_dim) * 0.5
+    w_w2 = torch.randn(vocab, r_dim) * 0.4
+    scale = 0.8
+
+    def _backbone(input_ids, positions):
+        return torch.sin(
+            input_ids.float().unsqueeze(-1) * 0.4
+            + positions.float().unsqueeze(-1) * 0.3
+            + torch.arange(hidden_dim, dtype=torch.float32) * 0.2
+        )
+
+    B = 3  # row 0 greedy, row 1 temp=1.0, row 2 temp=0.7
+    input_ids = torch.randint(0, vocab, (B * block_size,), dtype=torch.int32)
+    positions = torch.arange(block_size, dtype=torch.int32).repeat(B)
+    temps = torch.tensor([[0.0], [1.0], [0.7]], dtype=torch.float32)
+    uniform_u = torch.rand((B, block_size), dtype=torch.float32)
+
+    for collective_mode in ("all_gather", "all_reduce_sum"):
+        barrier = threading.Barrier(tp_size)
+        ag_buf: list[torch.Tensor | None] = [None] * tp_size
+        ar_buf: list[torch.Tensor | None] = [None] * tp_size
+        tls = threading.local()
+        coll_counts = [0] * tp_size
+
+        def _fake_ag(tensor, dim=-1):
+            r = tls.rank
+            coll_counts[r] += 1
+            ag_buf[r] = tensor.clone()
+            barrier.wait()
+            out = torch.cat([ag_buf[i] for i in range(tp_size)], dim=dim)
+            barrier.wait()
+            return out
+
+        def _fake_ar(tensor):
+            r = tls.rank
+            coll_counts[r] += 1
+            ar_buf[r] = tensor.clone()
+            barrier.wait()
+            out = sum(ar_buf[i] for i in range(tp_size))
+            barrier.wait()
+            return out
+
+        monkeypatch.setattr(dspark_mod, "tensor_model_parallel_all_gather", _fake_ag)
+        monkeypatch.setattr(dspark_mod, "tensor_model_parallel_all_reduce", _fake_ar)
+
+        results: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * tp_size
+        errors: list[BaseException] = []
+
+        def _worker(rank: int):
+            try:
+                tls.rank = rank
+                s, e = rank * v_local, (rank + 1) * v_local
+                p = _make_ergo_dspark_proposer(
+                    num_speculative_tokens=block_size, draft_tp=tp_size, target_tp=tp_size
+                )
+                p.draft_model = SimpleNamespace(
+                    model=_backbone,
+                    compute_draft_logits_local=lambda h, s=s, e=e: (h @ w_lm[:, s:e]) * scale,
+                    markov_embed=lambda prev: w_mk[prev.long()],
+                    map_draft_to_target=lambda ids: ids,
+                )
+                p.probabilistic_drafting = True
+                p._draft_probs_dtype = torch.float32
+                p._use_sharded_markov_prob = True
+                p._use_sharded_markov_prob_gumbel = True
+                p._markov_vocab_start = s
+                p._markov_vocab_valid_len = v_local
+                p._markov_tp_size = tp_size
+                p._markov_tp_rank = rank
+                p._markov_collective = collective_mode
+                mask = torch.zeros((1, tp_size, 1), dtype=torch.bool)
+                mask[0, rank, 0] = True
+                p._markov_rank_mask = mask
+                p._markov_global_tok_ids = torch.arange(s, e, dtype=torch.int32).unsqueeze(0)
+                p._markov_logit_scale = scale
+                p._markov_head_dtype = None
+                p._local_markov_w2_weight_t = w_w2[s:e].T.contiguous()
+                p.use_confidence_head = False
+                toks, _, probs = DSparkProposer._forward_and_sample_prob_impl(
+                    p, input_ids, positions, block_size, temps, uniform_u
+                )
+                results[rank] = (toks, probs)
+            except BaseException as exc:
+                errors.append(exc)
+                barrier.abort()
+
+        threads = [threading.Thread(target=_worker, args=(r,)) for r in range(tp_size)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        assert not errors, errors
+        # Exactly K collectives in Markov loop + 1 final probs all_gather = K + 1!
+        assert all(c == block_size + 1 for c in coll_counts), coll_counts
+        tok0, prob0 = results[0]
+        for r in range(1, tp_size):
+            assert torch.equal(results[r][0], tok0)
+            torch.testing.assert_close(results[r][1], prob0, atol=1e-6, rtol=1e-6)
+
+        # Verify exact full-vocab softmax probabilities along the sampled trajectory!
+        hidden = _backbone(input_ids, positions)
+        full_logits = ((hidden @ w_lm) * scale).view(B, block_size, vocab)
+        prev = input_ids.view(B, block_size)[:, 0]
+        for step_idx in range(block_size):
+            bias = (w_mk[prev.long()] @ w_w2.T) * scale
+            step_l = full_logits[:, step_idx] + bias
+            # Row 0 (greedy): exact argmax + one-hot
+            assert tok0[0, step_idx].item() == step_l[0].argmax().item()
+            assert prob0[0, step_idx, tok0[0, step_idx]].item() == 1.0
+            # Rows 1, 2 (sampled): exact softmax parity
+            for b_idx in (1, 2):
+                ref_p = torch.softmax(step_l[b_idx] / (temps[b_idx, 0] + 1e-9), dim=-1)
+                torch.testing.assert_close(prob0[b_idx, step_idx], ref_p, atol=1e-6, rtol=1e-6)
+            prev = tok0[:, step_idx]
+
+
+def test_dspark_propose_prob_uses_fused_ctx_kv_and_zero_copy_gather(monkeypatch):
+    """TPU_DFLASH_FUSE_CTX_KV=1 routes probabilistic DSpark propose() through
+    _tpu_fused_ctx_and_draft_prob, and identity-aligned gather_draft_probs_for_chunk
+    takes the zero-copy fast path."""
+    import contextlib
+
+    import numpy as np
+    from vllm_torchtpu.spec_decode import dspark as dspark_mod
+
+    monkeypatch.setattr(dspark_mod, "set_forward_context", lambda *_a, **_kw: contextlib.nullcontext())
+    monkeypatch.setattr(dspark_mod, "set_vllm_model_wrapper_context", lambda **_kw: contextlib.nullcontext())
+    monkeypatch.setattr(dspark_mod.token_padding, "mark_padding", lambda *_a: None)
+    monkeypatch.setenv("TPU_DFLASH_DEBUG", "0")
+
+    K, V = 4, 8
+    gen = torch.Generator().manual_seed(7)
+    p = _make_ergo_dspark_proposer(num_speculative_tokens=K, draft_tp=1, target_tp=1)
+    p.probabilistic_drafting = True
+    p._draft_probs_dtype = torch.bfloat16
+    p._last_draft_probs = None
+    p._unmatched_draft_probs_warned = False
+    p._fuse_ctx_kv_enabled = lambda: True
+    p._fused_pairs_set = {(5, 4)}  # 1 req: ctx=5 (K+1), draft=4 (K)
+    p._prepare_sw1_layer_mask = lambda: (True,)
+    p._build_draft_layer_metadata = lambda _md: ("md0",)
+    p.runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        mesh=None,
+        input_batch=SimpleNamespace(
+            num_reqs=1,
+            all_greedy=False,
+            req_ids=["req-0"],
+            temperature_cpu_tensor=torch.tensor([1.0], dtype=torch.float32),
+        ),
+        _get_sampling_generator=lambda: gen,
+        _dp_num_tokens_across_dp=lambda n: n,
+    )
+    p.draft_chunks = [
+        SimpleNamespace(
+            start_index=0,
+            num_reqs=1,
+            aux_hidden_states=(torch.zeros(5, 8),),
+            position_ids=torch.arange(5, dtype=torch.int32),
+            attn_metadata={},
+        )
+    ]
+    p._prepare_dflash_inputs = lambda *_a, **_kw: (
+        torch.zeros(K, dtype=torch.int32),
+        torch.zeros(K, dtype=torch.int32),
+        torch.ones(1, dtype=torch.int32),
+    )
+    p._build_draft_attn_metadata = lambda *_a, **_kw: {}
+    p._observe_draft_aux = lambda *_a, **_kw: None
+    p._update_context_kv = lambda *_a: (_ for _ in ()).throw(
+        AssertionError("should not call unfused _update_context_kv on fused pair")
+    )
+
+    fake_probs = torch.softmax(torch.randn(1, K, V), dim=-1).to(torch.bfloat16)
+    fused_called = []
+
+    def _fake_fused(*args):
+        fused_called.append(len(args))
+        return torch.arange(K, dtype=torch.int64).view(1, K), torch.zeros(1, K), fake_probs
+
+    p._tpu_fused_ctx_and_draft_prob = _fake_fused
+    out = p.propose(None, [], None, None, return_device=True)
+    assert fused_called == [9]
+    assert len(out) == 1 and out[0].shape == (1, K)
+
+    # Zero-copy identity fast path: exact same underlying storage!
+    gathered = p.gather_draft_probs_for_chunk(
+        req_ids=["req-0"],
+        cur_start_idx=0,
+        cur_end_idx=1,
+        draft_lengths_cpu=np.array([K], dtype=np.int32),
+        padded_logits_length=K,
+        draft_token_ids=torch.zeros(K, dtype=torch.int32),
+        device=torch.device("cpu"),
+    )
+    assert gathered is not None and gathered.shape == (K, V)
+    assert gathered.data_ptr() == fake_probs.data_ptr()
+
+
+def test_rejection_sampler_stateless_recover_u_exact_and_fullgraph(monkeypatch):
+    """TPU_REJECTION_STATELESS_RECOVER_U=1 expands f32[T, 1] seeds in-graph to
+    exact open-interval uniforms, matching residual categorical distribution and
+    tracing torch.compile(fullgraph=True)."""
+    mod_rs = _load_real_rejection_sampler(monkeypatch)
+    monkeypatch.delenv("TPU_REJECTION_STATELESS_RECOVER_U", raising=False)
+    assert mod_rs.RejectionSampler().stateless_recover_u is False
+    monkeypatch.setenv("TPU_REJECTION_STATELESS_RECOVER_U", "1")
+    monkeypatch.setenv("TPU_BLOCK_REJECTION_SAMPLE", "1")
+    sampler = mod_rs.RejectionSampler()
+    assert sampler.stateless_recover_u is True
+
+    # Monte Carlo check: always reject pos 0 (q(0)=1, p=[0, 0.2, 0.5, 0.3]),
+    # recover from residual p - q = [0, 0.2, 0.5, 0.3] over N=20,000 draws.
+    n_draws = 20_000
+    gen = torch.Generator().manual_seed(123)
+    target_p = torch.tensor([0.0, 0.2, 0.5, 0.3], dtype=torch.float32)
+    target_logits = torch.log(target_p.clamp(min=1e-12)).unsqueeze(0).expand(n_draws, -1)
+    draft_probs = torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32).expand(n_draws, -1)
+    seeds = torch.rand((n_draws, 1), dtype=torch.float32, generator=gen)
+    u = mod_rs._stateless_uniform_open(seeds, 4)
+    assert u.shape == (n_draws, 4) and (u > 0.0).all() and (u < 1.0).all()
+    residual = torch.clamp(target_p.unsqueeze(0) - draft_probs, min=0.0)
+    draws = torch.argmax(residual / (-torch.log(u)), dim=-1)
+    emp = torch.bincount(draws, minlength=4).float() / n_draws
+    tv = 0.5 * (emp - target_p).abs().sum().item()
+    assert tv < 0.015, f"Stateless recover_u TV={tv:.4f} (emp={emp}, target={target_p})"
+
+    # End-to-end RejectionSampler call with [T, 1] recover_u + torch.compile(fullgraph=True).
+    rs_fn = mod_rs._random_rejection_sample_with_segment
+    tl = torch.log(torch.tensor([[0.1, 0.6, 0.3], [0.4, 0.4, 0.2]], dtype=torch.float32))
+    dp = torch.tensor([[0.8, 0.1, 0.1], [0.3, 0.5, 0.2]], dtype=torch.float32)
+    dids = torch.tensor([0, 1], dtype=torch.int32)
+    nd = torch.tensor([2], dtype=torch.int32)
+    bonus = torch.tensor([2], dtype=torch.int32)
+    seg = torch.tensor([0, 0], dtype=torch.int32)
+    grp = torch.tensor([0, 1], dtype=torch.int32)
+    temps = torch.ones((2, 1))
+    tk = torch.full((2, 1), -1, dtype=torch.int32)
+    tp = torch.ones((2, 1))
+    au = torch.tensor([0.99, 0.99])
+    ru_scalar = torch.tensor([[0.37], [0.81]], dtype=torch.float32)
+    ref_out = rs_fn(dids, tl, nd, bonus, seg, grp, 2, temps, tk, tp, au, ru_scalar, None, False, 0, False, dp, False, False, True)
+    compiled = torch.compile(
+        lambda d, t, n, b, s, g, tm, k_, p_, a, r, q: rs_fn(
+            d, t, n, b, s, g, 2, tm, k_, p_, a, r, None, False, 0, False, q, False, False, True
+        ),
+        backend="eager",
+        fullgraph=True,
+        dynamic=False,
+    )
+    assert torch.equal(compiled(dids, tl, nd, bonus, seg, grp, temps, tk, tp, au, ru_scalar, dp), ref_out)
+
+
+def test_av_sync_mode_tpu_gates_on_dp1():
+    """Verify TPU_AV_SYNC_MODE=tpu disables CPU Gloo sync only on DP=1 TP>1."""
+    import pathlib
+
+    src = (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "src/vllm_torchtpu/runner/tpu_runner.py"
+    ).read_text()
+    assert 'os.environ.get("TPU_AV_SYNC_MODE", "cpu")' in src
+    assert 'av_sync_mode == "tpu" and tp_size > 1 and dp_size == 1' in src
+    assert "if (tp_size <= 1 or use_tpu_av_sync)" in src
+    assert "self._tp_rank0_confidence_mask = torch.tensor(" in src
+

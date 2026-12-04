@@ -604,6 +604,10 @@ class ErgoEPRaggedA2AMoE:
         self.armed = False
         self._op_scaled: Any = None
         self._op_scaled_fp8: Any = None
+        self._op_with_shared: Any = None
+        self._op_with_shared_fp8: Any = None
+        self._op_sp_scaled: Any = None
+        self._op_sp_scaled_fp8: Any = None
         self._op_unscaled: Any = None
 
     def arm(self, device: torch.device) -> bool:
@@ -622,6 +626,7 @@ class ErgoEPRaggedA2AMoE:
         )
         from vllm_torchtpu.layers.core.fused_moe_gmm import (
             ergo_ep_ragged_a2a_moe_body,
+            ergo_ep_ragged_a2a_moe_body_tbo2,
             fused_moe_func,
             resolve_onehot_permute_threshold,
         )
@@ -675,20 +680,86 @@ class ErgoEPRaggedA2AMoE:
         ep_num_replicas = self.ep_num_replicas
         onehot_threshold = resolve_onehot_permute_threshold()
 
-        def _small_bucket(x, w, ids, w1, w2, w1_scale, w2_scale, norm_scale, meta):
-            # T_local < min_tokens: gather this rank's DP tokens, run the local
-            # experts (VMEM MoE / gmm_v2 via fused_moe_func), sum over EP.
-            t_orig, hidden = x.shape
-            if dp_size > 1:
-                x_dp, w_dp, ids_dp = (
-                    jax.lax.all_gather(
-                        a, EP_AXIS_NAME, axis=0, tiled=True,
-                        axis_index_groups=dp_groups_list,
-                    )
-                    for a in (x, w, ids)
+        pack_dp_ag = os.environ.get(
+            "ERGO_EP_RAGGED_A2A_PACK_DP_AG", "1"
+        ).strip().lower() not in ("", "0", "false", "no", "off")
+        pack_shared = (
+            tp_size > 1
+            and os.environ.get("ERGO_EP_RAGGED_A2A_PACK_SHARED", "1")
+            .strip()
+            .lower()
+            not in ("", "0", "false", "no", "off")
+        )
+
+        def _dp_all_gather_inputs(x, w, ids):
+            if dp_size <= 1:
+                return x, w, ids
+            if pack_dp_ag and x.dtype == jnp.bfloat16:
+                hidden = x.shape[1]
+                top_k = ids.shape[1]
+                w_f32 = w.astype(jnp.float32)
+                w0 = w_f32.astype(jnp.bfloat16)
+                rem1 = w_f32 - w0.astype(jnp.float32)
+                w1 = rem1.astype(jnp.bfloat16)
+                w2 = (rem1 - w1.astype(jnp.float32)).astype(jnp.bfloat16)
+                ids_i32 = ids.astype(jnp.int32)
+                id_lo = (ids_i32 & 255).astype(jnp.bfloat16)
+                id_hi = ((ids_i32 >> 8) & 255).astype(jnp.bfloat16)
+                packed = jnp.concatenate([x, w0, w1, w2, id_lo, id_hi], axis=1)
+                gathered = jax.lax.all_gather(
+                    packed,
+                    EP_AXIS_NAME,
+                    axis=0,
+                    tiled=True,
+                    axis_index_groups=dp_groups_list,
                 )
-            else:
-                x_dp, w_dp, ids_dp = x, w, ids
+                x_dp = gathered[:, :hidden]
+                gw0 = gathered[:, hidden : hidden + top_k].astype(jnp.float32)
+                gw1 = gathered[:, hidden + top_k : hidden + 2 * top_k].astype(
+                    jnp.float32
+                )
+                gw2 = gathered[:, hidden + 2 * top_k : hidden + 3 * top_k].astype(
+                    jnp.float32
+                )
+                w_dp = gw0 + gw1 + gw2
+                glo = gathered[:, hidden + 3 * top_k : hidden + 4 * top_k].astype(
+                    jnp.int32
+                )
+                ghi = gathered[:, hidden + 4 * top_k : hidden + 5 * top_k].astype(
+                    jnp.int32
+                )
+                ids_dp = ((ghi * 256 + glo) << 16) >> 16
+                return x_dp, w_dp, ids_dp
+            return tuple(
+                jax.lax.all_gather(
+                    a,
+                    EP_AXIS_NAME,
+                    axis=0,
+                    tiled=True,
+                    axis_index_groups=dp_groups_list,
+                )
+                for a in (x, w, ids)
+            )
+
+        def _small_bucket(
+            x,
+            w,
+            ids,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            norm_scale,
+            meta,
+            shared_partial=None,
+        ):
+            # T_local < min_tokens: gather this rank's DP tokens (packed into
+            # one BF16 collective when enabled), run local experts (VMEM MoE /
+            # gmm_v2 via fused_moe_func), and sum over EP. When shared_partial
+            # is supplied, pack it with the routed partial into ONE TP psum
+            # (-63 TP all-reduces/step on decode!).
+            t_orig, hidden = x.shape
+            x_dp, w_dp, ids_dp = _dp_all_gather_inputs(x, w, ids)
             n_prim = w1.shape[0] // ep_num_replicas
             experts_start = meta[0, 2] * n_prim
             part = fused_moe_func(
@@ -713,17 +784,42 @@ class ErgoEPRaggedA2AMoE:
                     tiled=True,
                     axis_index_groups=dp_groups_list,
                 )
+                if shared_partial is not None:
+                    packed = jnp.concatenate(
+                        [reduced, shared_partial.astype(x.dtype)], axis=0
+                    )
+                    if tp_size > 1:
+                        return jax.lax.psum(
+                            packed, EP_AXIS_NAME, axis_index_groups=tp_groups_list
+                        )
+                    return packed
                 if tp_size > 1:
                     reduced = jax.lax.psum(
                         reduced, EP_AXIS_NAME, axis_index_groups=tp_groups_list
                     )
                 return reduced
+            if dp_size == 1 and shared_partial is not None:
+                # TP == EP: routed and shared_partial sum over the exact same
+                # EP_AXIS_NAME, so one packed psum replaces two full ARs.
+                packed = jnp.concatenate(
+                    [part, shared_partial.astype(x.dtype)], axis=0
+                )
+                return jax.lax.psum(packed, EP_AXIS_NAME)
             total = jax.lax.psum(part, EP_AXIS_NAME)
             if dp_size > 1:
-                return jax.lax.dynamic_slice(
+                routed = jax.lax.dynamic_slice(
                     total, (meta[0, 1] * t_orig, 0), (t_orig, hidden)
                 )
-            return total
+            else:
+                routed = total
+            if shared_partial is not None:
+                shared = shared_partial.astype(x.dtype)
+                if tp_size > 1:
+                    shared = jax.lax.psum(
+                        shared, EP_AXIS_NAME, axis_index_groups=tp_groups_list
+                    )
+                return jnp.concatenate([routed, shared], axis=0)
+            return routed
 
         def _body_scaled(
             x: jax.Array,
@@ -762,7 +858,33 @@ class ErgoEPRaggedA2AMoE:
                 x_sp, w_sp, ids_sp = x, w, ids
 
             t_sp_cur = x_sp.shape[0]
-            if (
+            use_tbo2 = (
+                a2a_chunks == 2
+                and t_sp_cur >= 256
+                and t_sp_cur % 2 == 0
+                and os.environ.get("ERGO_EP_RAGGED_A2A_TBO2", "1").strip().lower()
+                not in ("", "0", "false", "no", "off")
+            )
+            if use_tbo2:
+                routed_sp = ergo_ep_ragged_a2a_moe_body_tbo2(
+                    x_sp,
+                    w_sp,
+                    ids_sp,
+                    w1,
+                    w2,
+                    w1_scale,
+                    w2_scale,
+                    norm_scale,
+                    axis_name=EP_AXIS_NAME,
+                    ep_size=ep_size,
+                    ep_to_mesh=ep_to_mesh_t,
+                    eps=eps,
+                    cap_factor=cap_factor,
+                    fp8_mode=fp8_mode,
+                    ep_num_replicas=ep_num_replicas,
+                    my_ep_rank=meta[0, 2],
+                )
+            elif (
                 a2a_chunks > 1
                 and t_sp_cur >= a2a_chunks * 128
                 and t_sp_cur % a2a_chunks == 0
@@ -858,9 +980,24 @@ class ErgoEPRaggedA2AMoE:
             not in ("", "0", "false", "no", "off")
             else ""
         )
+        tbo_tag = (
+            "_tbo2"
+            if a2a_chunks == 2
+            and os.environ.get("ERGO_EP_RAGGED_A2A_TBO2", "1").strip().lower()
+            not in ("", "0", "false", "no", "off")
+            else ""
+        )
+        uw0_tag = (
+            "_uw0"
+            if os.environ.get("ERGO_EP_RAGGED_A2A_UNROLL_W0", "0").strip().lower()
+            not in ("", "0", "false", "no", "off")
+            else ""
+        )
+        pdag_tag = "_pdag" if pack_dp_ag else ""
         base_name = (
             f"pallas::ergo_ep_ragged_a2a_ep{ep_size}_tp{tp_size}_cf{cap_factor}"
-            f"_mt{min_tokens}_fp8m{fp8_mode}_ch{a2a_chunks}_r{ep_num_replicas}{sm_tag}"
+            f"_mt{min_tokens}_fp8m{fp8_mode}_ch{a2a_chunks}_r{ep_num_replicas}"
+            f"{sm_tag}{tbo_tag}{uw0_tag}{pdag_tag}"
         )
         op_scaled = pallas.jax_op(
             base_name,
@@ -882,8 +1019,309 @@ class ErgoEPRaggedA2AMoE:
         )
         op_scaled_fp8.register_fake(lambda x, *args, **kwargs: torch.empty_like(x))
         self._op_scaled_fp8 = op_scaled_fp8
+
+        if pack_shared:
+            def _body_with_shared(
+                x: jax.Array,
+                w: jax.Array,
+                ids: jax.Array,
+                shared_partial: jax.Array,
+                w1: jax.Array,
+                w2: jax.Array,
+                w1_scale: jax.Array,
+                w2_scale: jax.Array,
+                norm_scale: jax.Array,
+                meta: jax.Array,
+            ) -> jax.Array:
+                t_orig = x.shape[0]
+                if t_orig < min_tokens:
+                    return _small_bucket(
+                        x,
+                        w,
+                        ids,
+                        w1,
+                        w2,
+                        w1_scale,
+                        w2_scale,
+                        norm_scale,
+                        meta,
+                        shared_partial=shared_partial,
+                    )
+                # Large-T RAGGED_A2A path: run shared TP psum inside the same
+                # shard_map HLO so XLA overlaps it with MoE gmm_v2.
+                shared = jax.lax.psum(
+                    shared_partial.astype(x.dtype),
+                    EP_AXIS_NAME,
+                    axis_index_groups=tp_groups_list,
+                )
+                routed = _body_scaled(
+                    x, w, ids, w1, w2, w1_scale, w2_scale, norm_scale, meta
+                )
+                return jnp.concatenate([routed, shared], axis=0)
+
+            in_specs_sh = (spec,) * 10
+            sharded_with_shared = jax.shard_map(
+                _body_with_shared,
+                mesh=mesh,
+                in_specs=in_specs_sh,
+                out_specs=spec,
+                check_vma=False,
+            )
+
+            def _fn_with_shared(
+                x: jax.Array,
+                w: jax.Array,
+                ids: jax.Array,
+                shared_partial: jax.Array,
+                w1: jax.Array,
+                w2: jax.Array,
+                w1_scale: jax.Array,
+                w2_scale: jax.Array,
+                norm_scale: jax.Array,
+                meta: jax.Array,
+            ) -> jax.Array:
+                args = (
+                    x,
+                    w,
+                    ids,
+                    shared_partial,
+                    w1,
+                    w2,
+                    w1_scale,
+                    w2_scale,
+                    norm_scale,
+                    meta,
+                )
+                return sharded_with_shared(
+                    *(jax.device_put(a, NamedSharding(mesh, spec)) for a in args)
+                )
+
+            op_sh = pallas.jax_op(
+                f"{base_name}_sh",
+                _fn_with_shared,
+                mesh=mesh,
+                input_partition_specs=in_specs_sh,
+                output_partition_specs=spec,
+            )
+            op_sh.register_fake(
+                lambda x, *args, **kwargs: x.new_empty((x.shape[0] * 2, x.shape[1]))
+            )
+            self._op_with_shared = op_sh
+            op_sh_fp8 = pallas.jax_op(
+                f"{base_name}_sh_wfp8",
+                _fn_with_shared,
+                mesh=mesh,
+                input_partition_specs=in_specs_sh,
+                output_partition_specs=spec,
+            )
+            op_sh_fp8.register_fake(
+                lambda x, *args, **kwargs: x.new_empty((x.shape[0] * 2, x.shape[1]))
+            )
+            self._op_with_shared_fp8 = op_sh_fp8
+
+        # Pre-sharded sequence-parallel variant (ERGO_SP_RESIDUAL=1): consumes
+        # already-sharded [t_sp, H] activations/routes directly and returns
+        # [t_sp, H] without input slicing or the 32 MB output TP all_gather.
+        if (
+            tp_size > 1
+            and os.environ.get("ERGO_SP_RESIDUAL", "0").strip().lower()
+            not in ("", "0", "false", "no", "off")
+        ):
+
+            def _body_sp_scaled(
+                x_sp: jax.Array,
+                w_sp: jax.Array,
+                ids_sp: jax.Array,
+                w1: jax.Array,
+                w2: jax.Array,
+                w1_scale: jax.Array,
+                w2_scale: jax.Array,
+                norm_scale: jax.Array,
+                meta: jax.Array,
+            ) -> jax.Array:
+                t_sp_cur = x_sp.shape[0]
+                use_tbo2 = (
+                    a2a_chunks == 2
+                    and t_sp_cur >= 256
+                    and t_sp_cur % 2 == 0
+                    and os.environ.get("ERGO_EP_RAGGED_A2A_TBO2", "1").strip().lower()
+                    not in ("", "0", "false", "no", "off")
+                )
+                if use_tbo2:
+                    return ergo_ep_ragged_a2a_moe_body_tbo2(
+                        x_sp,
+                        w_sp,
+                        ids_sp,
+                        w1,
+                        w2,
+                        w1_scale,
+                        w2_scale,
+                        norm_scale,
+                        axis_name=EP_AXIS_NAME,
+                        ep_size=ep_size,
+                        ep_to_mesh=ep_to_mesh_t,
+                        eps=eps,
+                        cap_factor=cap_factor,
+                        fp8_mode=fp8_mode,
+                        ep_num_replicas=ep_num_replicas,
+                        my_ep_rank=meta[0, 2],
+                    )
+                if (
+                    a2a_chunks > 1
+                    and t_sp_cur >= a2a_chunks * 128
+                    and t_sp_cur % a2a_chunks == 0
+                ):
+                    cs = t_sp_cur // a2a_chunks
+                    return jnp.concatenate(
+                        [
+                            ergo_ep_ragged_a2a_moe_body(
+                                x_sp[c * cs : (c + 1) * cs],
+                                w_sp[c * cs : (c + 1) * cs],
+                                ids_sp[c * cs : (c + 1) * cs],
+                                w1,
+                                w2,
+                                w1_scale,
+                                w2_scale,
+                                norm_scale,
+                                axis_name=EP_AXIS_NAME,
+                                ep_size=ep_size,
+                                ep_to_mesh=ep_to_mesh_t,
+                                eps=eps,
+                                cap_factor=cap_factor,
+                                fp8_mode=fp8_mode,
+                                ep_num_replicas=ep_num_replicas,
+                                my_ep_rank=meta[0, 2],
+                            )
+                            for c in range(a2a_chunks)
+                        ],
+                        axis=0,
+                    )
+                return ergo_ep_ragged_a2a_moe_body(
+                    x_sp,
+                    w_sp,
+                    ids_sp,
+                    w1,
+                    w2,
+                    w1_scale,
+                    w2_scale,
+                    norm_scale,
+                    axis_name=EP_AXIS_NAME,
+                    ep_size=ep_size,
+                    ep_to_mesh=ep_to_mesh_t,
+                    eps=eps,
+                    cap_factor=cap_factor,
+                    fp8_mode=fp8_mode,
+                    ep_num_replicas=ep_num_replicas,
+                    my_ep_rank=meta[0, 2],
+                )
+
+            sharded_sp_scaled = jax.shard_map(
+                _body_sp_scaled,
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=spec,
+                check_vma=False,
+            )
+
+            def _fn_sp_scaled(
+                x: jax.Array,
+                w: jax.Array,
+                ids: jax.Array,
+                w1: jax.Array,
+                w2: jax.Array,
+                w1_scale: jax.Array,
+                w2_scale: jax.Array,
+                norm_scale: jax.Array,
+                meta: jax.Array,
+            ) -> jax.Array:
+                args = (x, w, ids, w1, w2, w1_scale, w2_scale, norm_scale, meta)
+                return sharded_sp_scaled(
+                    *(jax.device_put(a, NamedSharding(mesh, spec)) for a in args)
+                )
+
+            op_sp = pallas.jax_op(
+                f"{base_name}_sp",
+                _fn_sp_scaled,
+                mesh=mesh,
+                input_partition_specs=in_specs,
+                output_partition_specs=spec,
+            )
+            op_sp.register_fake(lambda x, *args, **kwargs: torch.empty_like(x))
+            self._op_sp_scaled = op_sp
+            op_sp_fp8 = pallas.jax_op(
+                f"{base_name}_sp_wfp8",
+                _fn_sp_scaled,
+                mesh=mesh,
+                input_partition_specs=in_specs,
+                output_partition_specs=spec,
+            )
+            op_sp_fp8.register_fake(lambda x, *args, **kwargs: torch.empty_like(x))
+            self._op_sp_scaled_fp8 = op_sp_fp8
         self.armed = True
         return True
+
+    @property
+    def has_packed_shared(self) -> bool:
+        return self._op_with_shared is not None
+
+    def call_with_shared(
+        self,
+        x_sp: torch.Tensor,
+        w_sp: torch.Tensor,
+        ids_sp: torch.Tensor,
+        shared_partial: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        w1_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        norm_scale: torch.Tensor,
+    ) -> torch.Tensor:
+        if w1.dtype == torch.float8_e4m3fn and self._op_with_shared_fp8 is not None:
+            return self._op_with_shared_fp8(
+                x_sp,
+                w_sp,
+                ids_sp,
+                shared_partial,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                norm_scale,
+                self._meta,
+            )
+        assert self._op_with_shared is not None
+        return self._op_with_shared(
+            x_sp,
+            w_sp,
+            ids_sp,
+            shared_partial,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            norm_scale,
+            self._meta,
+        )
+
+    def call_sp(
+        self,
+        x_sp: torch.Tensor,
+        w_sp: torch.Tensor,
+        ids_sp: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        w1_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        norm_scale: torch.Tensor,
+    ) -> torch.Tensor:
+        if w1.dtype == torch.float8_e4m3fn and self._op_sp_scaled_fp8 is not None:
+            return self._op_sp_scaled_fp8(
+                x_sp, w_sp, ids_sp, w1, w2, w1_scale, w2_scale, norm_scale, self._meta
+            )
+        assert self._op_sp_scaled is not None
+        return self._op_sp_scaled(
+            x_sp, w_sp, ids_sp, w1, w2, w1_scale, w2_scale, norm_scale, self._meta
+        )
 
     def __call__(
         self,

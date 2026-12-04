@@ -50,6 +50,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
     tensor_model_parallel_all_reduce,
+    tensor_model_parallel_reduce_scatter,
 )
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, RoutedExperts
@@ -77,7 +78,12 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.sequence import IntermediateTensors
 
 import vllm_torchtpu.envs as envs
-from vllm_torchtpu.layers.adapter import moe_routing, token_padding
+from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.layers.adapter import (
+    dense_sequence_parallel,
+    moe_routing,
+    token_padding,
+)
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
     fused_moe_gmm,
@@ -144,6 +150,7 @@ class ErgoAttention(nn.Module):
         rotary_emb: nn.Module | None,
         prefix: str,
         direct_tp_ar: ErgoDirectTPAllReduce | None = None,
+        sp_capable: bool = False,
     ) -> None:
         super().__init__()
         self.head_dim = config.head_dim
@@ -151,6 +158,7 @@ class ErgoAttention(nn.Module):
         self._direct_tp_ar = (
             direct_tp_ar if direct_tp_ar is not None and direct_tp_ar.armed else None
         )
+        self._sp_capable = bool(sp_capable)
         is_local = config.is_local_layer(layer_id)
         self.wqkv = QKVParallelLinear(
             config.hidden_size,
@@ -166,7 +174,7 @@ class ErgoAttention(nn.Module):
             config.hidden_size,
             bias=False,
             quant_config=quant_config,
-            reduce_results=self._direct_tp_ar is None,
+            reduce_results=(self._direct_tp_ar is None and not self._sp_capable),
             prefix=f"{prefix}.wo",
         )
         self.num_heads = self.wqkv.num_heads
@@ -193,7 +201,13 @@ class ErgoAttention(nn.Module):
             prefix=f"{prefix}.attn",
         )
 
-    def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        positions: torch.Tensor,
+        x: torch.Tensor,
+        *,
+        sp_reduce_scatter: bool = False,
+    ) -> torch.Tensor:
         qkv, _ = self.wqkv(x)
         q, k, v = qkv.split((self.q_size, self.kv_size, self.kv_size), dim=-1)
         q = q.reshape(-1, self.num_heads, self.head_dim)
@@ -210,8 +224,12 @@ class ErgoAttention(nn.Module):
             k = self.k_norm(k, out_dtype=x.dtype)
         attn_out = self.attn(q.flatten(1), k.flatten(1), v)
         output, _ = self.wo(attn_out)
-        if self._direct_tp_ar is not None:
+        if sp_reduce_scatter:
+            output = tensor_model_parallel_reduce_scatter(output.contiguous(), 0)
+        elif self._direct_tp_ar is not None:
             output = self._direct_tp_ar(output)
+        elif self._sp_capable:
+            output = tensor_model_parallel_all_reduce(output.contiguous())
         return output
 
 
@@ -223,9 +241,11 @@ class ErgoMLP(nn.Module):
         config: ErgoConfig,
         quant_config: QuantizationConfig | None,
         prefix: str,
+        sp_capable: bool = False,
     ) -> None:
         super().__init__()
         assert config.first_dense_intermediate_size is not None
+        self._sp_capable = bool(sp_capable)
         self.up = ColumnParallelLinear(
             config.hidden_size,
             config.first_dense_intermediate_size,
@@ -238,13 +258,20 @@ class ErgoMLP(nn.Module):
             config.hidden_size,
             bias=False,
             quant_config=quant_config,
+            reduce_results=not self._sp_capable,
             prefix=f"{prefix}.down",
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, *, sp_reduce_scatter: bool = False
+    ) -> torch.Tensor:
         up, _ = self.up(x)
         activated = F.relu(up.float()).square().to(x.dtype)
         output, _ = self.down(activated)
+        if sp_reduce_scatter:
+            output = tensor_model_parallel_reduce_scatter(output.contiguous(), 0)
+        elif self._sp_capable:
+            output = tensor_model_parallel_all_reduce(output.contiguous())
         return output
 
 
@@ -746,6 +773,21 @@ class ErgoMoE(nn.Module):
                     ids, weights = token_padding.zero_routing_weights_for_padding(
                         ids, weights, is_local_tensor=True
                     )
+                if self._pack_tp_ar and self._ep_ragged_a2a.has_packed_shared:
+                    shared_partial = self._shared_expert(x)
+                    packed_out = self._ep_ragged_a2a.call_with_shared(
+                        x.contiguous(),
+                        weights.contiguous(),
+                        ids.contiguous(),
+                        shared_partial.contiguous(),
+                        layer.w13_weight,
+                        layer.w2_weight,
+                        w1_scale,
+                        w2_scale,
+                        self.expert_output_norm.scale,
+                    )
+                    routed, shared = packed_out.split(x.shape[0], dim=0)
+                    return routed.to(x.dtype), shared
                 routed = self._ep_ragged_a2a(
                     x.contiguous(),
                     weights.contiguous(),
@@ -886,6 +928,78 @@ class ErgoMoE(nn.Module):
                 routed = tensor_model_parallel_all_reduce(routed.contiguous())
         return routed.to(x.dtype), shared
 
+    def forward_sp(
+        self,
+        x_sp: torch.Tensor,
+        num_tokens: int | torch.SymInt,
+        tp_rank_buf: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Sequence-parallel prefill MoE on pre-sharded ``x_sp [T/TP, H]``.
+
+        Eliminates the 32 MB output TP ``all_gather`` inside ``_ep_ragged_a2a``,
+        runs router gate/top-k on ``1/TP`` rows, and replaces the 32 MB
+        ``shared_down_proj`` TP ``all_reduce`` with a 16 MB ``reduce_scatter``.
+        """
+        assert self._ep_ragged_a2a is not None
+        layer = cast("TpuRoutedExperts", self.experts)
+        w1_scale = getattr(layer, "w13_weight_scale", None)
+        w2_scale = getattr(layer, "w2_weight_scale", None)
+        assert w1_scale is not None and w2_scale is not None
+
+        weights_sp, ids_sp = self.route(x_sp)
+        if self.skip_padded_tokens and token_padding._padding_state is not None:
+            pad_mask = dense_sequence_parallel.slice_token_shard(
+                token_padding._padding_state.get_local_padding_mask(num_tokens),
+                num_tokens,
+                tp_rank_buf,
+                self.tp_size,
+            )
+            weights_sp = torch.where(
+                pad_mask[:, None], torch.zeros_like(weights_sp), weights_sp
+            )
+        if self._pack_tp_ar and self._ep_ragged_a2a.has_packed_shared:
+            # Match ErgoMoE.forward's FX parameter lift order (shared weights
+            # before expert weights) so SP and non-SP shape_variants traces
+            # share an identical FX input signature.
+            x_full = dense_sequence_parallel.all_gather_tokens(
+                x_sp.contiguous(), num_tokens
+            )
+            shared_partial = self._shared_expert(x_full)
+            routed_sp = self._ep_ragged_a2a.call_sp(
+                x_sp.contiguous(),
+                weights_sp.contiguous(),
+                ids_sp.contiguous(),
+                layer.w13_weight,
+                layer.w2_weight,
+                w1_scale,
+                w2_scale,
+                self.expert_output_norm.scale,
+            )
+        else:
+            routed_sp = self._ep_ragged_a2a.call_sp(
+                x_sp.contiguous(),
+                weights_sp.contiguous(),
+                ids_sp.contiguous(),
+                layer.w13_weight,
+                layer.w2_weight,
+                w1_scale,
+                w2_scale,
+                self.expert_output_norm.scale,
+            )
+            x_full = dense_sequence_parallel.all_gather_tokens(
+                x_sp.contiguous(), num_tokens
+            )
+            shared_partial = self._shared_expert(x_full)
+        if self._pack_tp_ar:
+            shared_sp = tensor_model_parallel_reduce_scatter(
+                shared_partial.contiguous(), 0
+            )
+        else:
+            shared_sp = dense_sequence_parallel.slice_token_shard(
+                shared_partial, num_tokens, tp_rank_buf, self.tp_size
+            )
+        return routed_sp, shared_sp
+
 
 class ErgoDecoderLayer(nn.Module):
     def __init__(
@@ -896,6 +1010,7 @@ class ErgoDecoderLayer(nn.Module):
         prefix: str,
         direct_tp_ar: ErgoDirectTPAllReduce | None = None,
         ep_ragged_a2a: ErgoEPRaggedA2AMoE | None = None,
+        sp_capable: bool = False,
     ) -> None:
         super().__init__()
         config = cast("ErgoConfig", vllm_config.model_config.hf_config)
@@ -912,6 +1027,7 @@ class ErgoDecoderLayer(nn.Module):
             rotary_emb=rotary_emb,
             prefix=f"{prefix}.attention",
             direct_tp_ar=direct_tp_ar,
+            sp_capable=sp_capable,
         )
         self.post_attention_norm = ErgoRMSNorm(hidden_size, eps)
         self.post_attention_residual = ErgoResidual(hidden_size)
@@ -933,6 +1049,7 @@ class ErgoDecoderLayer(nn.Module):
                 config,
                 linear_quant_config,
                 prefix=f"{prefix}.feed_forward",
+                sp_capable=sp_capable,
             )
         self.post_ffn_norm = ErgoRMSNorm(hidden_size, eps)
         self.post_ffn_residual = ErgoResidual(hidden_size)
@@ -943,7 +1060,52 @@ class ErgoDecoderLayer(nn.Module):
         residual: torch.Tensor,
         attention_input: torch.Tensor,
         next_norm: ErgoRMSNorm,
+        *,
+        sp_active: bool = False,
+        num_tokens: int | torch.SymInt = 0,
+        tp_rank_buf: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if sp_active:
+            assert tp_rank_buf is not None
+            attn_sp = self.attention(
+                positions, attention_input, sp_reduce_scatter=True
+            )
+            residual, ffn_input_sp = ergo_residual_norm(
+                attn_sp,
+                residual,
+                self.post_attention_norm.weight,
+                self.post_attention_residual.branch_coefficient,
+                self.post_attention_residual.residual_coefficient,
+                self.ffn_norm.weight,
+                self.post_attention_norm.variance_epsilon,
+            )
+            shared_sp = shared_scale = None
+            if isinstance(self.feed_forward, ErgoMoE):
+                ffn_sp, shared_sp = self.feed_forward.forward_sp(
+                    ffn_input_sp, num_tokens, tp_rank_buf
+                )
+                shared_scale = self.feed_forward.shared_expert_output_norm.scale
+            else:
+                ffn_input_full = dense_sequence_parallel.all_gather_tokens(
+                    ffn_input_sp.contiguous(), num_tokens
+                )
+                ffn_sp = self.feed_forward(ffn_input_full, sp_reduce_scatter=True)
+            residual, next_sp = ergo_residual_norm(
+                ffn_sp,
+                residual,
+                self.post_ffn_norm.weight,
+                self.post_ffn_residual.branch_coefficient,
+                self.post_ffn_residual.residual_coefficient,
+                next_norm.weight,
+                self.post_ffn_norm.variance_epsilon,
+                shared=shared_sp,
+                shared_scale=shared_scale,
+            )
+            next_full = dense_sequence_parallel.all_gather_tokens(
+                next_sp.contiguous(), num_tokens
+            )
+            return residual, next_full
+
         attn_out = self.attention(positions, attention_input)
         residual, ffn_input = ergo_residual_norm(
             attn_out,
@@ -1040,6 +1202,26 @@ class ErgoModel(nn.Module, EagleModelMixin):
             )
             if a2a_cand.arm(self.embed_tokens.weight.device):
                 self.ep_ragged_a2a = a2a_cand
+        self._tp_size = get_tensor_model_parallel_world_size()
+        self._sp_residual_enabled = (
+            _env_bool("ERGO_SP_RESIDUAL", False)
+            and self._tp_size > 1
+            and self.ep_ragged_a2a is not None
+            and self.ep_ragged_a2a._op_sp_scaled is not None
+            and vllm_config.quant_config is not None
+        )
+        self._sp_min_tokens_per_rank = int(
+            os.environ.get("ERGO_SP_RESIDUAL_MIN_PER_RANK", "128")
+        )
+        self.register_buffer(
+            "_tp_rank_buf",
+            torch.tensor(
+                [get_tensor_model_parallel_rank()],
+                dtype=torch.int32,
+                device=self.embed_tokens.weight.device,
+            ),
+            persistent=False,
+        )
         self.layers = nn.ModuleList(
             [
                 ErgoDecoderLayer(
@@ -1049,6 +1231,7 @@ class ErgoModel(nn.Module, EagleModelMixin):
                     prefix=f"{prefix}.layers.{layer_id}",
                     direct_tp_ar=self.direct_tp_ar,
                     ep_ragged_a2a=self.ep_ragged_a2a,
+                    sp_capable=self._sp_residual_enabled,
                 )
                 for layer_id in range(config.num_hidden_layers)
             ]
@@ -1068,8 +1251,40 @@ class ErgoModel(nn.Module, EagleModelMixin):
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
-        residual = inputs_embeds.float()
-        hidden_states = self.layers[0].attention_norm(residual, out_dtype=self.dtype)
+        num_tokens = positions.shape[-1]
+        if self._sp_residual_enabled:
+            # Unify inputs_embeds.shape[0] with num_tokens across BOTH SP and
+            # non-SP shape_variants traces so their FX input signatures match.
+            torch._check(inputs_embeds.shape[0] == num_tokens)
+            sp_min_tokens = max(
+                self.ep_ragged_a2a.min_tokens if self.ep_ragged_a2a is not None else 0,
+                self._sp_min_tokens_per_rank * self._tp_size,
+            )
+            sp_active = (
+                self.ep_ragged_a2a is not None
+                and shape_variants.can_branch_on_token_count()
+                and num_tokens >= sp_min_tokens
+                and num_tokens % self._tp_size == 0
+            )
+        else:
+            sp_active = False
+        if sp_active:
+            residual = dense_sequence_parallel.slice_token_shard(
+                inputs_embeds.float(), num_tokens, self._tp_rank_buf, self._tp_size
+            )
+            hidden_sp = self.layers[0].attention_norm(residual, out_dtype=self.dtype)
+            hidden_states = dense_sequence_parallel.all_gather_tokens(
+                hidden_sp.contiguous(), num_tokens
+            )
+        else:
+            residual = inputs_embeds.float()
+            if self._sp_residual_enabled:
+                # Keep _tp_rank_buf at the identical FX placeholder position as
+                # the SP trace (zero runtime cost: XLA simplifies * 0.0 away).
+                residual = residual + (self._tp_rank_buf.float() * 0.0)
+            hidden_states = self.layers[0].attention_norm(
+                residual, out_dtype=self.dtype
+            )
         aux_hidden_states: list[torch.Tensor] = []
         for layer_id, layer in enumerate(self.layers):
             # Aux state for layer i is the residual entering layer i (output of
@@ -1088,9 +1303,22 @@ class ErgoModel(nn.Module, EagleModelMixin):
                 else self.norm
             )
             residual, hidden_states = layer(
-                positions, residual, hidden_states, next_norm
+                positions,
+                residual,
+                hidden_states,
+                next_norm,
+                sp_active=sp_active,
+                num_tokens=num_tokens,
+                tp_rank_buf=self._tp_rank_buf if sp_active else None,
             )
         if aux_hidden_states:
+            if sp_active and _ERGO_AUX_CAPTURE != "normed":
+                aux_hidden_states = [
+                    dense_sequence_parallel.all_gather_tokens(
+                        a.contiguous(), num_tokens
+                    )
+                    for a in aux_hidden_states
+                ]
             return hidden_states, aux_hidden_states
         return hidden_states
 
@@ -1138,9 +1366,13 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self._tp_size = get_tensor_model_parallel_world_size()
         self._vocab_size = int(config.vocab_size)
-        self._bf16_lm_head_ag = _env_bool(
-            "ERGO_BF16_LM_HEAD_AG", False
-        ) and not _env_bool("TPU_GREEDY_TOP_TOKENS", False)
+        additional_cfg = vllm_config.additional_config or {}
+        vps_mode = str(additional_cfg.get("tpu_vocab_parallel_sampling", "off")).lower()
+        self._bf16_lm_head_ag = (
+            _env_bool("ERGO_BF16_LM_HEAD_AG", False)
+            and not _env_bool("TPU_GREEDY_TOP_TOKENS", False)
+            and vps_mode in ("", "off", "none", "false", "0")
+        )
 
         moe_ffns = [m for m in self.modules() if isinstance(m, ErgoMoE)]
         self.moe_layers = [m.experts for m in moe_ffns]
