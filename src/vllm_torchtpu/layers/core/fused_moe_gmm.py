@@ -1045,12 +1045,27 @@ _ERGO_VMEM_MOE_SUBTILE = int(os.environ.get("ERGO_VMEM_MOE_SUBTILE", "1024"))
 _ERGO_VMEM_MOE_SPARSE_ROW = os.environ.get(
     "ERGO_VMEM_MOE_SPARSE_ROW", "1"
 ).strip().lower() not in ("", "0", "false", "no", "off")
+_ERGO_VMEM_MOE_SPARSE_ROW_MIN_TOKENS = int(
+    os.environ.get("ERGO_VMEM_MOE_SPARSE_ROW_MIN_TOKENS", "17")
+)
 _ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS = int(
-    os.environ.get("ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS", "128")
+    os.environ.get("ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS", "160")
 )
 _ERGO_VMEM_MOE_SPARSE_ROW_TILE = int(
     os.environ.get("ERGO_VMEM_MOE_SPARSE_ROW_TILE", "16")
 )
+
+
+def _should_use_ergo_sparse_row(num_tokens: int) -> bool:
+    """Return True when ``num_tokens`` selects the sparse-row VMEM MoE kernel."""
+    m_tile = _ERGO_VMEM_MOE_SPARSE_ROW_TILE
+    min_tokens = max(m_tile + 1, _ERGO_VMEM_MOE_SPARSE_ROW_MIN_TOKENS)
+    return (
+        _ERGO_VMEM_MOE_SPARSE_ROW
+        and m_tile >= 16
+        and m_tile % 16 == 0
+        and min_tokens <= num_tokens <= _ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS
+    )
 # Opt-in W4A8/W4FP8 decode VMEM MoE path (default "0" OFF; gated behind #208 + 128K LC):
 #   "0" / "off"   : lossless block-32 UE8M0 BF16 path (default)
 #   "1" / "a8"    : FP8 weights (.astype(e5m2)) + dynamic per-row FP8 activations
@@ -1953,8 +1968,11 @@ def _build_sparse_vmem_chunks(
     total_chunks = chk_ends[-1]
     k_iota = jnp.arange(max_chunks, dtype=jnp.int32)
     valid_k = k_iota < total_chunks
+    # Vectorized prefix-count avoids jnp.searchsorted's scalar while_loop on TPU.
     e_of_k = jnp.clip(
-        jnp.searchsorted(chk_ends, k_iota, side="right"), 0, e_cnt - 1
+        jnp.sum((chk_ends[None, :] <= k_iota[:, None]).astype(jnp.int32), axis=1),
+        0,
+        e_cnt - 1,
     )
     chk_starts = chk_ends - n_chk
     c_local = k_iota - chk_starts[e_of_k]
@@ -2437,12 +2455,7 @@ def can_use_ergo_small_batch_vmem_moe(
     scale_bytes = jnp.dtype(scale_dtype).itemsize
     m_pad = max(16, -(-m // 16) * 16)
     m_tile = _ERGO_VMEM_MOE_SPARSE_ROW_TILE
-    use_sparse_row = (
-        _ERGO_VMEM_MOE_SPARSE_ROW
-        and m_tile >= 16
-        and m_tile % 16 == 0
-        and m_tile < m <= _ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS
-    )
+    use_sparse_row = _should_use_ergo_sparse_row(m)
     w4a8_mode, _ = _resolve_ergo_vmem_w4a8_mode(m_tile if use_sparse_row else m_pad)
     x_q_bytes = (m_tile if use_sparse_row else m_pad) * h if (qbs >= 128 and w4a8_mode == "a8") else 0
     row_bytes = (
@@ -2515,12 +2528,7 @@ def ergo_small_batch_vmem_moe(
     s2_in = w2_scale.squeeze(2) if is_4d_scale else w2_scale
 
     m_tile = _ERGO_VMEM_MOE_SPARSE_ROW_TILE
-    use_sparse_row = (
-        _ERGO_VMEM_MOE_SPARSE_ROW
-        and m_tile >= 16
-        and m_tile % 16 == 0
-        and m_tile < num_tokens <= _ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS
-    )
+    use_sparse_row = _should_use_ergo_sparse_row(num_tokens)
     m_act = m_tile if use_sparse_row else m
     w4a8_mode, fp8_dtype = _resolve_ergo_vmem_w4a8_mode(m_act)
     if q_block_size >= 128 and w4a8_mode == "off":

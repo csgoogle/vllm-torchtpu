@@ -3045,7 +3045,13 @@ def test_ergo_sparse_row_vmem_moe_parity(monkeypatch) -> None:
     """
     jax = pytest.importorskip("jax")
     jnp = pytest.importorskip("jax.numpy")
+    import os
     import vllm_torchtpu.layers.core.fused_moe_gmm as fm
+
+    if not os.environ.get("ERGO_VMEM_MOE_SPARSE_ROW_MIN_TOKENS"):
+        assert fm._ERGO_VMEM_MOE_SPARSE_ROW_MIN_TOKENS == 17
+    if not os.environ.get("ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS"):
+        assert fm._ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS >= 160
 
     h, inter, e_local, top_k, m_tokens = 1024, 1024, 8, 2, 36
     eps = 1e-12
@@ -3066,8 +3072,25 @@ def test_ergo_sparse_row_vmem_moe_parity(monkeypatch) -> None:
     monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_MAX_TOKENS", 128)
     monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_IB", 1024)
     monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SUBTILE", 1024)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SPARSE_ROW_MIN_TOKENS", 24)
     monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS", 128)
     monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE", 16)
+
+    # Verify vectorized _build_sparse_vmem_chunks matches searchsorted across zeros & overflow.
+    for ce_case in (
+        jnp.zeros((18, 12), dtype=jnp.float32).at[:18, 2].set(1.0).at[:5, 7].set(0.5),
+        jnp.zeros((36, 8), dtype=jnp.float32).at[:, 0].set(1.0),
+        jnp.zeros((18, 8), dtype=jnp.float32),
+    ):
+        e_k, p_k, n_k = fm._build_sparse_vmem_chunks(ce_case, top_k=2, m_pad=48, m_tile=16)
+        act_et = ce_case.T != 0.0
+        n_chk = (jnp.sum(act_et.astype(jnp.int32), axis=1) + 15) // 16
+        chk_ends = jnp.cumsum(n_chk, dtype=jnp.int32)
+        k_iota = jnp.arange(e_k.shape[0], dtype=jnp.int32)
+        ref_ek = jnp.clip(jnp.searchsorted(chk_ends, k_iota, side="right"), 0, ce_case.shape[1] - 1)
+        assert bool(jnp.array_equal(e_k, ref_ek))
+        assert int(n_k[0]) == int(chk_ends[-1])
+        assert p_k.shape[0] == e_k.shape[0]
 
     # Case 1 (normal R=1), Case 2 (36-token overflow into expert 0 -> 3 chunks), Case 3 (empty).
     ids_norm = jnp.stack(
@@ -3182,6 +3205,86 @@ def test_ergo_sparse_row_vmem_moe_parity(monkeypatch) -> None:
         / (jnp.linalg.norm(ref_sum) * jnp.linalg.norm(got_sum) + 1e-12)
     )
     assert cos_sum > 0.999999 and float(jnp.max(jnp.abs(ref_sum - got_sum))) <= 1e-2
+
+    # Case 5: TPU7x min/max thresholds (17 vs 24 for T=18; T=32/144 -> rep_sparse with no while) & T=288 -> gmm_v2.
+    from jax.sharding import AbstractDevice, AbstractMesh
+
+    mesh = AbstractMesh(
+        (1,), ("d",), abstract_device=AbstractDevice("TPU7x", num_cores=2, platform="tpu")
+    )
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_MAX_TOKENS", 160)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS", 160)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_IB", 1024)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SUBTILE", 1024)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SPARSE_ROW", True)
+    with jax.sharding.use_abstract_mesh(mesh):
+        h_p, inter_p, e_p = 8192, 4096, 32
+        assert fm.can_use_ergo_small_batch_vmem_moe(
+            jax.ShapeDtypeStruct((144, h_p), jnp.bfloat16),
+            jax.ShapeDtypeStruct((e_p, h_p, inter_p), jnp.float4_e2m1fn),
+            jax.ShapeDtypeStruct((e_p, inter_p, h_p), jnp.float4_e2m1fn),
+            jax.ShapeDtypeStruct((e_p, h_p // 32, inter_p), jnp.uint8),
+            jax.ShapeDtypeStruct((e_p, inter_p // 32, h_p), jnp.uint8),
+            None,
+            None,
+            jax.ShapeDtypeStruct((e_p, h_p), jnp.float32),
+            activation="relu2_no_mul",
+            rhs_quant_dtype=None,
+        )
+        assert not fm.can_use_ergo_small_batch_vmem_moe(
+            jax.ShapeDtypeStruct((288, h_p), jnp.bfloat16),
+            jax.ShapeDtypeStruct((e_p, h_p, inter_p), jnp.float4_e2m1fn),
+            jax.ShapeDtypeStruct((e_p, inter_p, h_p), jnp.float4_e2m1fn),
+            jax.ShapeDtypeStruct((e_p, h_p // 32, inter_p), jnp.uint8),
+            jax.ShapeDtypeStruct((e_p, inter_p // 32, h_p), jnp.uint8),
+            None,
+            None,
+            jax.ShapeDtypeStruct((e_p, h_p), jnp.float32),
+            activation="relu2_no_mul",
+            rhs_quant_dtype=None,
+        )
+        # Verify default min_tokens=17 routes T=18 to rep_sparse with zero while_loop,
+        # and raising min_tokens=24 switches T=18 cleanly back to rep_vmem.
+        for min_tok, cases in (
+            (17, [(18, True)]),
+            (24, [(18, False), (32, True), (144, True)]),
+        ):
+            monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SPARSE_ROW_MIN_TOKENS", min_tok)
+            fn_rep = lambda x_, w1_, w2_, s1_, s2_, tw_, ids_, ns_, rk_: fm.ergo_small_batch_vmem_moe(
+                x_,
+                w1_,
+                w2_,
+                s1_,
+                s2_,
+                tw_,
+                ids_,
+                ns_,
+                1e-12,
+                interpret=False,
+                ep_num_replicas=2,
+                ep_size=16,
+                my_ep_rank=rk_,
+            )
+            for m_tok, expect_sparse in cases:
+                args_m = (
+                    jax.ShapeDtypeStruct((m_tok, h_p), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((e_p, h_p, inter_p), jnp.float4_e2m1fn),
+                    jax.ShapeDtypeStruct((e_p, inter_p, h_p), jnp.float4_e2m1fn),
+                    jax.ShapeDtypeStruct((e_p, h_p // 32, inter_p), jnp.uint8),
+                    jax.ShapeDtypeStruct((e_p, inter_p // 32, h_p), jnp.uint8),
+                    jax.ShapeDtypeStruct((m_tok, 8), jnp.float32),
+                    jax.ShapeDtypeStruct((m_tok, 8), jnp.int32),
+                    jax.ShapeDtypeStruct((e_p, h_p), jnp.float32),
+                    jax.ShapeDtypeStruct((), jnp.int32),
+                )
+                jaxpr_m = str(jax.make_jaxpr(fn_rep)(*args_m))
+                if expect_sparse:
+                    assert "ergo_rep_sparse_vmem_moe" in jaxpr_m
+                else:
+                    assert "ergo_rep_vmem_moe" in jaxpr_m and "ergo_rep_sparse_vmem_moe" not in jaxpr_m
+                hlo_m = jax.jit(fn_rep).trace(*args_m).lower(lowering_platforms=("tpu",)).as_text()
+                assert "tpu_custom_call" in hlo_m
+                assert "stablehlo.while" not in hlo_m and "while(" not in hlo_m
 
 
 def test_ergo_vmem_moe_w4a8_parity_and_tpu7x_lowering(monkeypatch) -> None:

@@ -392,6 +392,7 @@ def calculate_block_sizes(
         max_bkv_sz: int | None = None,
         bkv_cap_override: int | None = None,
         bkv_c_sz: int | None = None,
+        fixed_bq_c_sz: bool = False,
     ) -> configs.BlockSizes:
         """Loop through different block sizes to find the most optimal one."""
 
@@ -494,7 +495,7 @@ def calculate_block_sizes(
         bq_c_rem = 0
         bkv_for_compute = eff_bkv_c_sz if eff_bkv_c_sz is not None else bkv_sz
 
-        if eff_bkv_c_sz is None or fixed_bq_sz is None:
+        if not fixed_bq_c_sz and (eff_bkv_c_sz is None or fixed_bq_sz is None):
             while (
                 calculate_compute_buffer_time(batch_size, bq_c_sz, bkv_for_compute)
                 > threshold
@@ -523,6 +524,7 @@ def calculate_block_sizes(
     decode_max_bkv_sz: int | None = None
     decode_bkv_cap_override: int | None = None
     decode_bkv_c_sz: int | None = None
+    decode_fixed_bq_c_sz = False
     if (
         tpu_info.generation == 7
         and model_cfgs.sliding_window is not None
@@ -539,9 +541,24 @@ def calculate_block_sizes(
         and serve_cfgs.attention_scope != configs.AttentionScope.NEW_TOKENS_ONLY
     ):
         # Opt-in K2b global-NoPE decode tuning (applies to DCP=1 FULL and
-        # SH2 DCP=2 CACHE_ONLY; skips SWA and NEW_TOKENS_ONLY): streams 16K-32K
-        # KV tiles per HBM DMA with bkv_c_sz inner VMEM sub-tiling.
-        opt_bkv = _env_int("TPU_BATCHED_RPA_DECODE_BKV_SZ", 0)
+        # SH2 DCP=2 CACHE_ONLY; skips SWA and NEW_TOKENS_ONLY): streams 8K-32K
+        # KV tiles per HBM DMA with single-pass Q compute (bq_c_sz = bq_sz);
+        # "auto" selects b4_k8192 for DCP>1 (half local ctx) and b1_k32768 for
+        # DCP=1. Inner sub-tiling (bkv_c_sz) stays strictly opt-in (>0).
+        raw_bkv = os.environ.get("TPU_BATCHED_RPA_DECODE_BKV_SZ", "0").strip().lower()
+        if raw_bkv == "auto":
+            is_cp = (
+                serve_cfgs.cp_group_size is not None
+                and serve_cfgs.cp_group_size > 1
+            )
+            opt_bkv = 8192 if is_cp else 32768
+        elif raw_bkv:
+            try:
+                opt_bkv = int(raw_bkv)
+            except ValueError:
+                opt_bkv = 0
+        else:
+            opt_bkv = 0
         if opt_bkv > 0:
             decode_bkv_stride = utils.align_to(mxu_column_size, serve_cfgs.page_size)
             opt_bkv = utils.align_to(opt_bkv, decode_bkv_stride)
@@ -550,13 +567,17 @@ def calculate_block_sizes(
             opt_bs = _env_int("TPU_BATCHED_RPA_DECODE_BATCH_SIZE", 0)
             if opt_bs > 0:
                 decode_batch_size = opt_bs
-            elif opt_bkv > 4096:
+            elif opt_bkv >= 32768:
                 decode_batch_size = 1
+            elif opt_bkv >= 16384:
+                decode_batch_size = 2
+            elif opt_bkv >= 8192:
+                decode_batch_size = 4
             opt_bkv_c = _env_int("TPU_BATCHED_RPA_DECODE_BKV_C_SZ", 0)
             if opt_bkv_c > 0:
                 decode_bkv_c_sz = opt_bkv_c
-            elif opt_bkv > 4096 and decode_batch_size == 1:
-                decode_bkv_c_sz = 2048
+            elif decode_query_size > 1:
+                decode_fixed_bq_c_sz = True
 
     decode_block_sizes = find_best_block_sizes(
         decode_batch_size,
@@ -564,6 +585,7 @@ def calculate_block_sizes(
         max_bkv_sz=decode_max_bkv_sz,
         bkv_cap_override=decode_bkv_cap_override,
         bkv_c_sz=decode_bkv_c_sz,
+        fixed_bq_c_sz=decode_fixed_bq_c_sz,
     )
     prefill_block_sizes = find_best_block_sizes(prefill_batch_size)
 
@@ -597,13 +619,14 @@ def calculate_block_sizes(
         "return_lse",
         "mask_invalid_v",
         "return_raw_output",
+        "skip_empty_pass",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
     # the intended long-lived mutable state.
     donate_argnames=("kv_cache",),
 )
-def ragged_paged_attention(
+def _ragged_paged_attention_jit(
     queries: jax.Array,
     keys: jax.Array,
     values: jax.Array,
@@ -644,6 +667,7 @@ def ragged_paged_attention(
     return_raw_output: bool = False,
     precomputed_decode_schedule: schedule.RpaSchedule | None = None,
     precomputed_mixed_schedule: schedule.RpaSchedule | None = None,
+    skip_empty_pass: bool = False,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -909,12 +933,7 @@ def ragged_paged_attention(
         kv_new_lens = q_lens
         q_offsets = global_kv_cache_lens
 
-    def run_rpa_kernel(
-        mode: configs.RpaCase,
-        o_hbm_alias_q_hbm: jax.Array,
-        kv_cache: jax.Array,
-        lse_hbm_in: jax.Array | None,
-    ):
+    def _prepare_mode_cfg(mode: configs.RpaCase):
         if mode == configs.RpaCase.DECODE:
             effective_blocks = decode_block_sizes or default_decode
         else:
@@ -937,33 +956,79 @@ def ragged_paged_attention(
             cu_q_lens=cu_q_lens,
             distribution=distribution,
         )
-        # Select metadata computer class.
         if cp_group_size is not None:
             computer_cls = schedule_cp.CPMetadataComputer
             extra_scalars = (cp_rank,) if cp_rank is not None else ()
         else:
             computer_cls = schedule.BaseMetadataComputer
             extra_scalars = ()
+        return cfgs, computer_cls, extra_scalars
 
+    def _compute_schedule(
+        mode: configs.RpaCase,
+        cfgs: configs.RpaConfigs,
+        computer_cls,
+        extra_scalars: tuple,
+        run_pred: jax.Array | None = None,
+    ) -> schedule.RpaSchedule:
         precomputed = (
             precomputed_decode_schedule
             if mode == configs.RpaCase.DECODE
             else precomputed_mixed_schedule
         )
         if precomputed is not None:
-            schedule_hbm = precomputed
-        else:
-            schedule_hbm = schedule.generate_rpa_metadata(
-                cu_q_lens,
-                q_offsets,
-                kv_cache_lens,
-                kv_new_lens,
-                distribution,
-                page_indices,
+            return precomputed
+
+        def _gen(inputs):
+            cql, qo, kcl, kvl, dist, pi, *es = inputs
+            return schedule.generate_rpa_metadata(
+                cql,
+                qo,
+                kcl,
+                kvl,
+                dist,
+                pi,
                 cfgs=cfgs,
                 computer_cls=computer_cls,
-                extra_scalars=extra_scalars,
+                extra_scalars=tuple(es),
             )
+
+        inputs = (
+            cu_q_lens,
+            q_offsets,
+            kv_cache_lens,
+            kv_new_lens,
+            distribution,
+            page_indices,
+            *extra_scalars,
+        )
+        if run_pred is None:
+            return _gen(inputs)
+        # Keep the schedule conditional strictly dependent on sequence/block
+        # metadata (zero kv_cache/q/k/v captures) so XLA still CSEs the schedule
+        # across every layer in a hybrid KV-cache group.
+        tmpl = computer_cls.get_rpa_schedule(
+            cfgs, multiplier=cfgs.max_schedule_size_multiplier
+        )
+        return lax.cond(
+            run_pred,
+            _gen,
+            lambda _inp: jax.tree.map(
+                lambda x: jnp.zeros(x.shape, dtype=x.dtype), tmpl
+            ),
+            inputs,
+        )
+
+    def run_rpa_kernel(
+        mode: configs.RpaCase,
+        o_hbm_alias_q_hbm: jax.Array,
+        kv_cache: jax.Array,
+        lse_hbm_in: jax.Array | None,
+        schedule_hbm: schedule.RpaSchedule | None = None,
+    ):
+        cfgs, computer_cls, extra_scalars = _prepare_mode_cfg(mode)
+        if schedule_hbm is None:
+            schedule_hbm = _compute_schedule(mode, cfgs, computer_cls, extra_scalars)
         result = kernel.rpa_kernel(
             cu_q_lens,
             q_offsets,
@@ -984,16 +1049,26 @@ def ragged_paged_attention(
             lse_out = None
         return o_out, kv_out, lse_out
 
-    if _skip_empty_pass_enabled():
+    if skip_empty_pass or precomputed_decode_schedule is not None or precomputed_mixed_schedule is not None:
+        dec_pred = distribution[0] > 0
+        mix_pred = distribution[2] > distribution[0]
+        dec_cfgs, dec_cls, dec_es = _prepare_mode_cfg(configs.RpaCase.DECODE)
+        dec_sched = _compute_schedule(
+            configs.RpaCase.DECODE, dec_cfgs, dec_cls, dec_es, run_pred=dec_pred
+        )
         o_hbm_alias_q_hbm, kv_cache, lse_hbm = lax.cond(
-            distribution[0] > 0,
-            lambda state: run_rpa_kernel(configs.RpaCase.DECODE, *state),
+            dec_pred,
+            lambda state: run_rpa_kernel(configs.RpaCase.DECODE, *state, dec_sched),
             lambda state: state,
             (q_hbm, kv_cache, lse_hbm_init),
         )
+        mix_cfgs, mix_cls, mix_es = _prepare_mode_cfg(configs.RpaCase.MIXED)
+        mix_sched = _compute_schedule(
+            configs.RpaCase.MIXED, mix_cfgs, mix_cls, mix_es, run_pred=mix_pred
+        )
         o_hbm_alias_q_hbm, kv_cache, lse_hbm = lax.cond(
-            distribution[2] > distribution[0],
-            lambda state: run_rpa_kernel(configs.RpaCase.MIXED, *state),
+            mix_pred,
+            lambda state: run_rpa_kernel(configs.RpaCase.MIXED, *state, mix_sched),
             lambda state: state,
             (o_hbm_alias_q_hbm, kv_cache, lse_hbm),
         )
@@ -1030,3 +1105,156 @@ def ragged_paged_attention(
     lse = lse.swapaxes(0, 1).reshape(max_tokens, num_q_heads)
 
     return o_hbm, kv_cache, lse
+
+
+def ragged_paged_attention(
+    queries: jax.Array,
+    keys: jax.Array,
+    values: jax.Array,
+    kv_cache: jax.Array,
+    kv_lens: jax.Array,
+    page_indices: jax.Array,
+    cu_q_lens: jax.Array,
+    distribution: jax.Array,
+    *,
+    sm_scale: float = 1.0,
+    sliding_window: int | None = None,
+    soft_cap: float | None = None,
+    mask_value: float | None = None,
+    use_per_token_scale: bool = False,
+    per_token_scale_dtype: jnp.dtype = jnp.float32,
+    q_scale: float | None = None,
+    k_scale: float | None = None,
+    v_scale: float | None = None,
+    dynamic_k_scale: jax.Array | None = None,
+    dynamic_v_scale: jax.Array | None = None,
+    chunk_prefill_size: int | None = None,
+    decode_block_sizes: configs.BlockSizes | None = None,
+    prefill_block_sizes: configs.BlockSizes | None = None,
+    vmem_limit_bytes: int | None = None,
+    debug_mode: bool = False,
+    out_dtype: jnp.dtype | None = None,
+    use_causal_mask: bool = True,
+    skip_kv_update: bool = False,
+    update_kv_cache: bool | None = None,
+    kv_layout: configs.KVLayout = configs.KVLayout.HEAD_ALONG_SUBLANE,
+    decode_query_size: int = 1,
+    cp_group_size: int | None = None,
+    cp_rank: jax.Array | None = None,
+    attention_scope: configs.AttentionScope = configs.AttentionScope.FULL,
+    return_lse: bool = False,
+    mask_invalid_v: bool | None = None,
+    prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
+    return_raw_output: bool = False,
+    precomputed_decode_schedule: schedule.RpaSchedule | None = None,
+    precomputed_mixed_schedule: schedule.RpaSchedule | None = None,
+    skip_empty_pass: bool | None = None,
+):
+    """Experimental batched RPA wrapper resolving env block/skip configs outside jax.jit."""
+    if skip_empty_pass is None:
+        skip_empty_pass = _skip_empty_pass_enabled()
+    # Resolve decode_block_sizes outside jax.jit so env overrides (e.g.
+    # TPU_BATCHED_RPA_DECODE_BKV_SZ) cannot collide across JIT cache entries
+    # when K2b knobs change between calls.
+    if decode_block_sizes is None or prefill_block_sizes is None:
+        resolved_vmem = (
+            vmem_limit_bytes
+            if vmem_limit_bytes is not None
+            else cast(int, pltpu.get_tpu_info().vmem_capacity_bytes)
+        )
+        if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
+            page_size = kv_cache.shape[4]
+        else:
+            page_size = kv_cache.shape[1]
+        resolved_out_dtype = queries.dtype if out_dtype is None else out_dtype
+        resolved_mask = (
+            cast(float, jnp.finfo(resolved_out_dtype).min)
+            if mask_value is None
+            else mask_value
+        )
+        resolved_mcfg = configs.ModelConfigs(
+            num_q_heads=queries.shape[1],
+            num_kv_heads=keys.shape[1],
+            head_dim=queries.shape[2],
+            sliding_window=sliding_window,
+            sm_scale=sm_scale,
+            soft_cap=soft_cap,
+            mask_value=resolved_mask,
+        )
+        resolved_scfg = configs.ServingConfigs(
+            num_seqs=kv_lens.shape[0],
+            num_page_indices=page_indices.shape[0],
+            total_q_tokens=queries.shape[0],
+            dtype_q=queries.dtype,
+            dtype_kv=kv_cache.dtype,
+            dtype_out=resolved_out_dtype,
+            page_size=page_size,
+            per_token_scale=use_per_token_scale,
+            per_token_scale_dtype=per_token_scale_dtype,
+            scale_q=q_scale,
+            scale_k=k_scale,
+            scale_v=v_scale,
+            kv_layout=kv_layout,
+            decode_query_size=decode_query_size,
+            cp_group_size=cp_group_size,
+            attention_scope=attention_scope,
+            return_lse=return_lse,
+            skip_kv_update=(
+                (not update_kv_cache)
+                if update_kv_cache is not None
+                else skip_kv_update
+            ),
+            mask_invalid_v=mask_invalid_v,
+        )
+        def_dec, def_pre = calculate_block_sizes(
+            resolved_mcfg,
+            resolved_scfg,
+            resolved_vmem,
+            decode_query_size=decode_query_size,
+        )
+        if decode_block_sizes is None:
+            decode_block_sizes = def_dec
+        if prefill_block_sizes is None:
+            prefill_block_sizes = def_pre
+    return _ragged_paged_attention_jit(
+        queries=queries,
+        keys=keys,
+        values=values,
+        kv_cache=kv_cache,
+        kv_lens=kv_lens,
+        page_indices=page_indices,
+        cu_q_lens=cu_q_lens,
+        distribution=distribution,
+        sm_scale=sm_scale,
+        sliding_window=sliding_window,
+        soft_cap=soft_cap,
+        mask_value=mask_value,
+        use_per_token_scale=use_per_token_scale,
+        per_token_scale_dtype=per_token_scale_dtype,
+        q_scale=q_scale,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        dynamic_k_scale=dynamic_k_scale,
+        dynamic_v_scale=dynamic_v_scale,
+        chunk_prefill_size=chunk_prefill_size,
+        decode_block_sizes=decode_block_sizes,
+        prefill_block_sizes=prefill_block_sizes,
+        vmem_limit_bytes=vmem_limit_bytes,
+        debug_mode=debug_mode,
+        out_dtype=out_dtype,
+        use_causal_mask=use_causal_mask,
+        skip_kv_update=skip_kv_update,
+        update_kv_cache=update_kv_cache,
+        kv_layout=kv_layout,
+        decode_query_size=decode_query_size,
+        cp_group_size=cp_group_size,
+        cp_rank=cp_rank,
+        attention_scope=attention_scope,
+        return_lse=return_lse,
+        mask_invalid_v=mask_invalid_v,
+        prepared_inputs=prepared_inputs,
+        return_raw_output=return_raw_output,
+        precomputed_decode_schedule=precomputed_decode_schedule,
+        precomputed_mixed_schedule=precomputed_mixed_schedule,
+        skip_empty_pass=skip_empty_pass,
+    )

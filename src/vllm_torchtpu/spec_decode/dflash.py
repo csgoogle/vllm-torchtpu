@@ -654,18 +654,31 @@ class DFlashProposer:
 
     def draft_forward_buckets(self) -> list[int]:
         """Buckets a draft forward runs at: a full block up to a full chunk
-        (see _max_chunk_reqs)."""
+        (see _max_chunk_reqs).
+
+        Filters to multiples of ``self.block_size`` when available so
+        target-only verify buckets (e.g. ``9, 18, 36`` for ``K+1=9`` when
+        DSpark runs ``block_size=8``) never trigger an invalid partial-block
+        draft forward during serving or precompile.
+        """
         max_draft_tokens = self._get_padded_len(
             self._max_chunk_reqs() * self.block_size
         )
-        return [
+        paddings = self._draft_token_paddings()
+        aligned = [
             b
-            for b in self._draft_token_paddings()
-            if self.block_size <= b <= max_draft_tokens
+            for b in paddings
+            if self.block_size <= b <= max_draft_tokens and b % self.block_size == 0
         ]
+        if aligned:
+            return aligned
+        return [b for b in paddings if self.block_size <= b <= max_draft_tokens]
 
     def _get_padded_len(self, target_len: int) -> int:
         paddings = self._draft_token_paddings()
+        for p in paddings:
+            if p >= target_len and p % self.block_size == 0:
+                return p
         for p in paddings:
             if p >= target_len:
                 return p

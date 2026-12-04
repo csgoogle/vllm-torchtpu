@@ -3345,12 +3345,13 @@ def test_batched_rpa_k2b_block_sizes_and_scope_gating(monkeypatch):
     assert dec_def.bkv_sz <= 4096
     assert dec_def.bkv_c_sz is None
 
-    # Opt-in K2b = 32768 -> applies to FULL and CACHE_ONLY global NoPE only.
+    # Opt-in K2b = 32768 -> applies to FULL and CACHE_ONLY global NoPE only;
+    # bkv_c_sz stays None unless TPU_BATCHED_RPA_DECODE_BKV_C_SZ is explicitly set.
     monkeypatch.setenv("TPU_BATCHED_RPA_DECODE_BKV_SZ", "32768")
     dec_full, mcfg, scfg = _run(None, configs.AttentionScope.FULL)
     assert dec_full.batch_size == 1
     assert dec_full.bkv_sz == 32768
-    assert dec_full.bkv_c_sz == 2048
+    assert dec_full.bkv_c_sz is None
     assert dec_full.bq_sz == 9 and dec_full.bq_c_sz == 9
     rcfg = configs.RpaConfigs(
         block=dec_full,
@@ -3359,10 +3360,49 @@ def test_batched_rpa_k2b_block_sizes_and_scope_gating(monkeypatch):
         mode=configs.RpaCase.DECODE,
         vmem_limit_bytes=fake_tpu_info.vmem_capacity_bytes,
     )
-    assert "-k32768-kc2048" in kernel.get_kernel_name(rcfg)
+    assert kernel.get_kernel_name(rcfg).endswith("-k32768")
+
+    # Smart batch_size scaling for 16384 / 8192 and explicit bkv_c_sz opt-in.
+    monkeypatch.setenv("TPU_BATCHED_RPA_DECODE_BKV_SZ", "16384")
+    dec_16k, _, _ = _run(None, configs.AttentionScope.CACHE_ONLY)
+    assert dec_16k.batch_size == 2 and dec_16k.bkv_sz == 16384 and dec_16k.bkv_c_sz is None
+
+    monkeypatch.setenv("TPU_BATCHED_RPA_DECODE_BKV_SZ", "8192")
+    dec_8k, _, _ = _run(None, configs.AttentionScope.CACHE_ONLY)
+    assert dec_8k.batch_size == 4 and dec_8k.bkv_sz == 8192 and dec_8k.bkv_c_sz is None
+
+    monkeypatch.setenv("TPU_BATCHED_RPA_DECODE_BKV_SZ", "32768")
+    monkeypatch.setenv("TPU_BATCHED_RPA_DECODE_BKV_C_SZ", "2048")
+    dec_sub, _, _ = _run(None, configs.AttentionScope.FULL)
+    assert dec_sub.batch_size == 1 and dec_sub.bkv_sz == 32768 and dec_sub.bkv_c_sz == 2048
+    monkeypatch.delenv("TPU_BATCHED_RPA_DECODE_BKV_C_SZ", raising=False)
+
+    # Check "auto": picks b4_k8192 for DCP>1 (CACHE_ONLY) and b1_k32768 for DCP=1 (FULL).
+    monkeypatch.setenv("TPU_BATCHED_RPA_DECODE_BKV_SZ", "auto")
+    dec_auto_full, _, _ = _run(None, configs.AttentionScope.FULL)
+    assert dec_auto_full.batch_size == 1 and dec_auto_full.bkv_sz == 32768 and dec_auto_full.bq_c_sz == 9
+
+    def _run_dcp(sliding_window, scope):
+        mcfg = configs.ModelConfigs(
+            num_q_heads=4, num_kv_heads=1, head_dim=128,
+            mask_value=-1e30, sm_scale=128**-0.5, sliding_window=sliding_window,
+        )
+        scfg = configs.ServingConfigs(
+            num_seqs=8, page_size=512, total_q_tokens=72, num_page_indices=8 * 512,
+            dtype_q=jnp.bfloat16, dtype_kv=jnp.float8_e4m3fn, dtype_out=jnp.bfloat16,
+            kv_layout=configs.KVLayout.SEQ_ALONG_LANE, decode_query_size=9,
+            cp_group_size=2, attention_scope=scope,
+        )
+        dec, _ = wrapper.calculate_block_sizes(
+            mcfg, scfg, fake_tpu_info.vmem_capacity_bytes, decode_query_size=9
+        )
+        return dec
+
+    dec_auto_dcp = _run_dcp(None, configs.AttentionScope.CACHE_ONLY)
+    assert dec_auto_dcp.batch_size == 4 and dec_auto_dcp.bkv_sz == 8192 and dec_auto_dcp.bq_c_sz == 9
 
     dec_cache, _, _ = _run(None, configs.AttentionScope.CACHE_ONLY)
-    assert dec_cache.batch_size == 1 and dec_cache.bkv_sz == 32768 and dec_cache.bkv_c_sz == 2048
+    assert dec_cache.batch_size == 1 and dec_cache.bkv_sz == 32768 and dec_cache.bkv_c_sz is None and dec_cache.bq_c_sz == 9
 
     # SWA-512, DSpark SW-32768, and DCP NEW_TOKENS_ONLY must NOT get 32K override.
     dec_swa, _, _ = _run(512, configs.AttentionScope.FULL)
@@ -3463,6 +3503,20 @@ def test_dspark_gumbel_and_block_rejection_exactness():
         assert tv0 < 0.025, f"block={block_verify} TV0={tv0}"
 
 
+def test_draft_forward_buckets_skip_non_block_aligned_verify_sizes():
+    from types import SimpleNamespace
+    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 
+    proposer = object.__new__(DFlashProposer)
+    proposer.speculative_config = SimpleNamespace(num_speculative_tokens=8)
+    proposer._query_block_size = lambda _k: 8
+    proposer.runner = SimpleNamespace(
+        num_tokens_paddings=[1, 8, 9, 16, 18, 36, 64, 72, 128, 144, 512, 2048],
+        num_reqs_max_model_len=21,
+        num_reqs_most_model_len=None,
+    )
 
+    assert proposer._get_padded_len(4 * 8) == 64
+    assert proposer._get_padded_len(21 * 8) == 512
+    assert proposer.draft_forward_buckets() == [8, 16, 64, 72, 128, 144, 512]
 
