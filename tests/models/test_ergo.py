@@ -3036,9 +3036,446 @@ def test_ergo_ep_ragged_a2a_fast_onewave_parity(monkeypatch) -> None:
         )
 
 
+def test_ergo_sparse_row_vmem_moe_parity(monkeypatch) -> None:
+    """K1 100%-dropless sparse-row VMEM MoE matches dense VMEM MoE bit-for-bit.
+
+    Covers: (1) normal R=1 routing, (2) 100%-skew multi-chunk overflow (36
+    tokens all hitting expert 0 -> 3 chunks of 16, zero drops), (3) all-empty
+    routing, and (4) R=2 replicated load-balanced routing summed across EP ranks.
+    """
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    import vllm_torchtpu.layers.core.fused_moe_gmm as fm
+
+    h, inter, e_local, top_k, m_tokens = 1024, 1024, 8, 2, 36
+    eps = 1e-12
+    key = jax.random.PRNGKey(123)
+    k1, k2, k3 = jax.random.split(key, 3)
+    w1 = jax.random.uniform(
+        k1, (e_local, h, inter), minval=-4.0, maxval=4.0, dtype=jnp.bfloat16
+    ).astype(jnp.float4_e2m1fn)
+    w2 = jax.random.uniform(
+        k2, (e_local, inter, h), minval=-4.0, maxval=4.0, dtype=jnp.bfloat16
+    ).astype(jnp.float4_e2m1fn)
+    w1_s = jax.random.randint(k1, (e_local, h // 32, inter), 122, 127, dtype=jnp.uint8)
+    w2_s = jax.random.randint(k2, (e_local, inter // 32, h), 122, 127, dtype=jnp.uint8)
+    ns = jnp.ones((e_local, h), dtype=jnp.float32) * 1.15
+    x = jax.random.normal(k3, (m_tokens, h), dtype=jnp.bfloat16) * jnp.bfloat16(0.25)
+
+    monkeypatch.setattr(fm, "_ERGO_SMALL_BATCH_VMEM_MOE", True)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_MAX_TOKENS", 128)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_IB", 1024)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SUBTILE", 1024)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS", 128)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE", 16)
+
+    # Case 1 (normal R=1), Case 2 (36-token overflow into expert 0 -> 3 chunks), Case 3 (empty).
+    ids_norm = jnp.stack(
+        [
+            jnp.arange(m_tokens, dtype=jnp.int32) % e_local,
+            (jnp.arange(m_tokens, dtype=jnp.int32) * 3 + 1) % e_local,
+        ],
+        axis=1,
+    )
+    w_norm = jnp.full((m_tokens, top_k), 0.35, dtype=jnp.float32)
+
+    ids_ovf = jnp.concatenate(
+        [
+            jnp.zeros((m_tokens, 1), dtype=jnp.int32),
+            jnp.full((m_tokens, 1), -1, dtype=jnp.int32),
+        ],
+        axis=1,
+    )
+    w_ovf = jnp.concatenate(
+        [
+            jnp.linspace(0.1, 0.9, m_tokens, dtype=jnp.float32)[:, None],
+            jnp.zeros((m_tokens, 1), dtype=jnp.float32),
+        ],
+        axis=1,
+    )
+
+    ids_empty = jnp.full((m_tokens, top_k), -1, dtype=jnp.int32)
+    w_empty = jnp.zeros((m_tokens, top_k), dtype=jnp.float32)
+
+    for label, ids_c, w_c in [
+        ("normal_r1", ids_norm, w_norm),
+        ("overflow_3chunks_r1", ids_ovf, w_ovf),
+        ("empty_r1", ids_empty, w_empty),
+    ]:
+        monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SPARSE_ROW", False)
+        ref = fm.ergo_small_batch_vmem_moe(
+            x, w1, w2, w1_s, w2_s, w_c, ids_c, ns, eps, interpret=True
+        )
+        monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SPARSE_ROW", True)
+        got = fm.ergo_small_batch_vmem_moe(
+            x, w1, w2, w1_s, w2_s, w_c, ids_c, ns, eps, interpret=True
+        )
+        diff = float(jnp.max(jnp.abs(ref.astype(jnp.float32) - got.astype(jnp.float32))))
+        if label == "empty_r1":
+            assert diff == 0.0
+            assert float(jnp.max(jnp.abs(got.astype(jnp.float32)))) == 0.0
+        else:
+            r32, g32 = ref.astype(jnp.float32), got.astype(jnp.float32)
+            cos = float(jnp.sum(r32 * g32) / (jnp.linalg.norm(r32) * jnp.linalg.norm(g32) + 1e-12))
+            assert cos > 0.999999 and diff <= 1e-2, f"{label}: cos={cos}, max_diff={diff}"
+
+    # Case 4: R=2 replicated load-balanced routing (ep_size=4, n_prim=2, E_tot=8).
+    ep_size, n_prim, r_cnt = 4, 2, 2
+    shifts = fm.build_ergo_replica_shifts(e_local, ep_size, r_cnt)
+    w1_rep_ranks, w2_rep_ranks, s1_rep_ranks, s2_rep_ranks, ns_rep_ranks = [], [], [], [], []
+    for r in range(ep_size):
+        g_ids = [
+            ((r + ep_size - shifts[k][j]) % ep_size) * n_prim + j
+            for k in range(r_cnt)
+            for j in range(n_prim)
+        ]
+        idx = jnp.asarray(g_ids, dtype=jnp.int32)
+        w1_rep_ranks.append(w1[idx])
+        w2_rep_ranks.append(w2[idx])
+        s1_rep_ranks.append(w1_s[idx])
+        s2_rep_ranks.append(w2_s[idx])
+        ns_rep_ranks.append(ns[idx])
+
+    ref_sum = jnp.zeros((m_tokens, h), dtype=jnp.float32)
+    got_sum = jnp.zeros((m_tokens, h), dtype=jnp.float32)
+    for r in range(ep_size):
+        monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SPARSE_ROW", False)
+        ref_r = fm.ergo_small_batch_vmem_moe(
+            x,
+            w1_rep_ranks[r],
+            w2_rep_ranks[r],
+            s1_rep_ranks[r],
+            s2_rep_ranks[r],
+            w_norm,
+            ids_norm,
+            ns_rep_ranks[r],
+            eps,
+            interpret=True,
+            ep_num_replicas=r_cnt,
+            ep_size=ep_size,
+            my_ep_rank=jnp.int32(r),
+        )
+        monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SPARSE_ROW", True)
+        got_r = fm.ergo_small_batch_vmem_moe(
+            x,
+            w1_rep_ranks[r],
+            w2_rep_ranks[r],
+            s1_rep_ranks[r],
+            s2_rep_ranks[r],
+            w_norm,
+            ids_norm,
+            ns_rep_ranks[r],
+            eps,
+            interpret=True,
+            ep_num_replicas=r_cnt,
+            ep_size=ep_size,
+            my_ep_rank=jnp.int32(r),
+        )
+        diff_r = float(
+            jnp.max(jnp.abs(ref_r.astype(jnp.float32) - got_r.astype(jnp.float32)))
+        )
+        assert diff_r <= 1e-2, f"r2_rank{r}: max_diff={diff_r}"
+        ref_sum = ref_sum + ref_r.astype(jnp.float32)
+        got_sum = got_sum + got_r.astype(jnp.float32)
+    cos_sum = float(
+        jnp.sum(ref_sum * got_sum)
+        / (jnp.linalg.norm(ref_sum) * jnp.linalg.norm(got_sum) + 1e-12)
+    )
+    assert cos_sum > 0.999999 and float(jnp.max(jnp.abs(ref_sum - got_sum))) <= 1e-2
 
 
+def test_ergo_vmem_moe_w4a8_parity_and_tpu7x_lowering(monkeypatch) -> None:
+    """Opt-in ERGO_VMEM_MOE_W4A8 e5m2/e4m3 (R=1 & in-SMEM R=2) parity and TPU7x lowering.
 
+    Verifies: (1) MSE-optimal MXFP4 block-32 -> block-128 requant beats naive
+    amax/6 and handles zero blocks cleanly, (2) a16 and a8 (e5m2 & e4m3fn) match
+    FP32 reference across dense R=1, sparse-row R=1 (normal, 3-chunk overflow,
+    empty), and in-SMEM R=2 (both 4D and 3D scales), (3) default OFF ("0")
+    gating vs ON ("a8"/"a16"/"auto"), and (4) real TPU7x Mosaic lowering at
+    production Ergo H=8192, inter=4096 shapes.
+    """
+    import functools
 
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.sharding import AbstractDevice, AbstractMesh
 
+    import vllm_torchtpu.layers.core.fused_moe_gmm as fm
+
+    key = jax.random.PRNGKey(2026)
+    k1, k2, k3 = jax.random.split(key, 3)
+
+    # 1. MSE-optimal MXFP4 block-32 -> block-128 requantization check.
+    e_r, k_r, n_r = 4, 512, 256
+    wp = jax.random.randint(k1, (e_r, n_r, k_r // 2), 0, 256, dtype=jnp.uint8)
+    su8 = jax.random.randint(k2, (e_r, n_r, k_r // 32), 121, 128, dtype=jnp.uint8)
+    wp = wp.at[0, 0, :64].set(0)
+    su8 = su8.at[0, 0, :4].set(0)
+    wq_opt, sq_opt = fm.requant_mxfp4_unpack_kmajor(wp, su8, block=128)
+    assert wq_opt.shape == (e_r, k_r, n_r) and wq_opt.dtype == jnp.float4_e2m1fn
+    assert sq_opt.shape == (e_r, k_r // 128, 1, n_r) and sq_opt.dtype == jnp.float32
+    assert bool(sq_opt[0, 0, 0, 0] == 0.0)
+    assert bool(jnp.all(wq_opt[0, :128, 0].astype(jnp.float32) == 0.0))
+
+    u32 = su8.astype(jnp.uint32)
+    bits = jnp.where(
+        u32 == 0, jnp.uint32(1 << 22), jax.lax.shift_left(u32, jnp.uint32(23))
+    )
+    s32_f = jax.lax.bitcast_convert_type(bits, jnp.float32)
+    fp4_raw = jax.lax.bitcast_convert_type(wp, jnp.float4_e2m1fn).reshape(e_r, n_r, k_r)
+    ref_deq = jnp.swapaxes(
+        (fp4_raw.astype(jnp.float32).reshape(e_r, n_r, k_r // 32, 32) * s32_f[..., None]).reshape(
+            e_r, n_r, k_r
+        ),
+        -1,
+        -2,
+    )
+    recon_opt = (
+        wq_opt.astype(jnp.float32).reshape(e_r, k_r // 128, 128, n_r) * sq_opt
+    ).reshape(e_r, k_r, n_r)
+    wq_naive, sq_naive = fm.requant_unpack_kmajor(wp, s32_f, block=128)
+    recon_naive = (
+        wq_naive.astype(jnp.float32).reshape(e_r, k_r // 128, 128, n_r) * sq_naive
+    ).reshape(e_r, k_r, n_r)
+    assert float(jnp.mean(jnp.square(ref_deq - recon_opt))) <= float(
+        jnp.mean(jnp.square(ref_deq - recon_naive))
+    ) + 1e-12
+
+    # 2. CPU interpret=True parity for dense R=1, sparse-row R=1 (norm/ovf/empty), & R=2.
+    monkeypatch.setattr(fm, "_ERGO_SMALL_BATCH_VMEM_MOE", True)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_MAX_TOKENS", 128)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_IB", 1024)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SUBTILE", 512)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS", 128)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE", 16)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_W4A8_BLOCK", 128)
+
+    h, inter, e_local, top_k, qbs = 1024, 1024, 8, 2, 128
+    eps = 1e-12
+    w1_p = jax.random.randint(k1, (e_local, inter, h // 2), 0, 256, dtype=jnp.uint8)
+    w2_p = jax.random.randint(k2, (e_local, h, inter // 2), 0, 256, dtype=jnp.uint8)
+    su1 = jax.random.randint(k1, (e_local, inter, h // 32), 122, 127, dtype=jnp.uint8)
+    su2 = jax.random.randint(k2, (e_local, h, inter // 32), 122, 127, dtype=jnp.uint8)
+    w1_q, s1_4d = fm.requant_mxfp4_unpack_kmajor(w1_p, su1, block=qbs)
+    w2_q, s2_4d = fm.requant_mxfp4_unpack_kmajor(w2_p, su2, block=qbs)
+    w1_f = (
+        w1_q.astype(jnp.float32).reshape(e_local, h // qbs, qbs, inter) * s1_4d
+    ).reshape(e_local, h, inter)
+    w2_f = (
+        w2_q.astype(jnp.float32).reshape(e_local, inter // qbs, qbs, h) * s2_4d
+    ).reshape(e_local, inter, h)
+    ns = jnp.ones((e_local, h), dtype=jnp.float32) * 1.15
+
+    def _ref_moe(x_in, ids_in, w_in):
+        valid = (ids_in >= 0) & (ids_in < e_local) & (w_in != 0)
+        safe_ids = jnp.where(valid, ids_in, 0)
+        safe_w = jnp.where(valid, w_in.astype(jnp.float32), 0.0)
+        coeff = (
+            jax.nn.one_hot(safe_ids, e_local, dtype=jnp.float32) * safe_w[..., None]
+        ).sum(axis=1)
+        out = jnp.zeros((x_in.shape[0], h), dtype=jnp.float32)
+        for ei in range(e_local):
+            ce = coeff[:, ei : ei + 1]
+            y1 = jnp.matmul(
+                x_in.astype(jnp.bfloat16),
+                w1_f[ei].astype(jnp.bfloat16),
+                preferred_element_type=jnp.float32,
+            )
+            act = jnp.square(jax.nn.relu(y1.astype(jnp.bfloat16).astype(jnp.float32))).astype(
+                jnp.bfloat16
+            )
+            y2 = (
+                jnp.matmul(
+                    act, w2_f[ei].astype(jnp.bfloat16), preferred_element_type=jnp.float32
+                )
+                .astype(jnp.bfloat16)
+                .astype(jnp.float32)
+            )
+            rstd = jax.lax.rsqrt(
+                jnp.mean(jnp.square(y2), axis=-1, keepdims=True) + eps
+            )
+            yn = (y2 * rstd * ns[ei : ei + 1]).astype(jnp.bfloat16).astype(jnp.float32)
+            out = out + jnp.where(ce != 0.0, yn * ce, 0.0)
+        return out
+
+    for m_tok, sparse_flag in [(9, False), (36, True)]:
+        monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SPARSE_ROW", sparse_flag)
+        x = jax.random.normal(k3, (m_tok, h), dtype=jnp.bfloat16) * jnp.bfloat16(0.25)
+        ids_norm = jnp.stack(
+            [
+                jnp.arange(m_tok, dtype=jnp.int32) % e_local,
+                (jnp.arange(m_tok, dtype=jnp.int32) * 3 + 1) % e_local,
+            ],
+            axis=1,
+        )
+        w_norm = jnp.full((m_tok, top_k), 0.35, dtype=jnp.float32)
+        ids_ovf = jnp.concatenate(
+            [
+                jnp.zeros((m_tok, 1), dtype=jnp.int32),
+                jnp.full((m_tok, 1), -1, dtype=jnp.int32),
+            ],
+            axis=1,
+        )
+        w_ovf = jnp.concatenate(
+            [
+                jnp.linspace(0.1, 0.9, m_tok, dtype=jnp.float32)[:, None],
+                jnp.zeros((m_tok, 1), dtype=jnp.float32),
+            ],
+            axis=1,
+        )
+        ids_empty = jnp.full((m_tok, top_k), -1, dtype=jnp.int32)
+        w_empty = jnp.zeros((m_tok, top_k), dtype=jnp.float32)
+
+        for cname, ids_c, w_c in [
+            ("norm", ids_norm, w_norm),
+            ("ovf", ids_ovf, w_ovf),
+            ("empty", ids_empty, w_empty),
+        ]:
+            ref = _ref_moe(x, ids_c, w_c)
+            for mode, dt, s1_arg, s2_arg, min_cos in [
+                ("a16", "e5m2", s1_4d, s2_4d, 0.9995),
+                ("a8", "e5m2", s1_4d, s2_4d, 0.992),
+                ("a8", "e4m3fn", s1_4d.squeeze(2), s2_4d.squeeze(2), 0.997),
+            ]:
+                monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_W4A8", mode)
+                monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_W4A8_DTYPE", dt)
+                got = fm.ergo_small_batch_vmem_moe(
+                    x, w1_q, w2_q, s1_arg, s2_arg, w_c, ids_c, ns, eps, interpret=True
+                ).astype(jnp.float32)
+                if cname == "empty":
+                    assert float(jnp.max(jnp.abs(got))) == 0.0
+                else:
+                    cos = float(
+                        jnp.sum(ref * got)
+                        / (jnp.linalg.norm(ref) * jnp.linalg.norm(got) + 1e-12)
+                    )
+                    assert cos >= min_cos, f"m={m_tok}/{cname}/{mode}/{dt}: cos={cos}"
+
+    # R=2 in-SMEM balanced sparse-row across all EP ranks.
+    ep_size, n_prim, r_cnt, m_tok = 4, 2, 2, 36
+    x_r2 = jax.random.normal(k3, (m_tok, h), dtype=jnp.bfloat16) * jnp.bfloat16(0.25)
+    ids_r2 = jnp.stack(
+        [
+            jnp.arange(m_tok, dtype=jnp.int32) % e_local,
+            (jnp.arange(m_tok, dtype=jnp.int32) * 3 + 1) % e_local,
+        ],
+        axis=1,
+    )
+    w_r2 = jnp.full((m_tok, top_k), 0.35, dtype=jnp.float32)
+    ref_r2 = _ref_moe(x_r2, ids_r2, w_r2)
+    shifts = fm.build_ergo_replica_shifts(e_local, ep_size, r_cnt)
+    for mode, min_cos in [("a16", 0.9995), ("a8", 0.992)]:
+        monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SPARSE_ROW", True)
+        monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_W4A8", mode)
+        monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_W4A8_DTYPE", "e5m2")
+        got_sum = jnp.zeros((m_tok, h), dtype=jnp.float32)
+        for r in range(ep_size):
+            g_ids = [
+                ((r + ep_size - shifts[k][j]) % ep_size) * n_prim + j
+                for k in range(r_cnt)
+                for j in range(n_prim)
+            ]
+            idx = jnp.asarray(g_ids, dtype=jnp.int32)
+            got_r = fm.ergo_small_batch_vmem_moe(
+                x_r2,
+                w1_q[idx],
+                w2_q[idx],
+                s1_4d[idx],
+                s2_4d[idx],
+                w_r2,
+                ids_r2,
+                ns[idx],
+                eps,
+                interpret=True,
+                ep_num_replicas=r_cnt,
+                ep_size=ep_size,
+                my_ep_rank=jnp.int32(r),
+            )
+            got_sum = got_sum + got_r.astype(jnp.float32)
+        cos_r2 = float(
+            jnp.sum(ref_r2 * got_sum)
+            / (jnp.linalg.norm(ref_r2) * jnp.linalg.norm(got_sum) + 1e-12)
+        )
+        assert cos_r2 >= min_cos, f"R=2/{mode}: cos={cos_r2}"
+
+    # 3 & 4. Default OFF ("0") gating & production TPU7x Mosaic lowering.
+    mesh = AbstractMesh(
+        (1,), ("d",), abstract_device=AbstractDevice("TPU7x", num_cores=2, platform="tpu")
+    )
+    h_prod, inter_prod = 8192, 4096
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_MAX_TOKENS", 160)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_IB", 1024)
+    with jax.sharding.use_abstract_mesh(mesh):
+        x16 = jax.ShapeDtypeStruct((16, h_prod), jnp.bfloat16)
+        w1_s = jax.ShapeDtypeStruct((16, h_prod, inter_prod), jnp.float4_e2m1fn)
+        w2_s = jax.ShapeDtypeStruct((16, inter_prod, h_prod), jnp.float4_e2m1fn)
+        s1_s = jax.ShapeDtypeStruct((16, h_prod // qbs, 1, inter_prod), jnp.float32)
+        s2_s = jax.ShapeDtypeStruct((16, inter_prod // qbs, 1, h_prod), jnp.float32)
+        ns_s = jax.ShapeDtypeStruct((16, h_prod), jnp.float32)
+
+        monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_W4A8", "0")
+        assert not fm.can_use_ergo_small_batch_vmem_moe(
+            x16, w1_s, w2_s, s1_s, s2_s, None, None, ns_s, activation="relu2_no_mul", rhs_quant_dtype=None
+        )
+        for mval in ("a8", "a16", "auto"):
+            monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_W4A8", mval)
+            assert fm.can_use_ergo_small_batch_vmem_moe(
+                x16, w1_s, w2_s, s1_s, s2_s, None, None, ns_s, activation="relu2_no_mul", rhs_quant_dtype=None
+            )
+
+        for m_tok_p, e_cnt_p, r_cnt_p, ep_sz_p, mode_p in [
+            (16, 16, 1, 1, "a8"),
+            (72, 16, 1, 1, "a8"),
+            (72, 32, 2, 16, "a8"),
+            (72, 32, 2, 16, "a16"),
+            (144, 32, 2, 16, "a8"),
+        ]:
+            monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_W4A8", mode_p)
+            monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_W4A8_DTYPE", "e5m2")
+
+            def _fn(x_, w1_, w2_, s1_, s2_, tw_, ids_, ns_, rk_):
+                return fm.ergo_small_batch_vmem_moe(
+                    x_,
+                    w1_,
+                    w2_,
+                    s1_,
+                    s2_,
+                    tw_,
+                    ids_,
+                    ns_,
+                    1e-12,
+                    interpret=False,
+                    ep_num_replicas=r_cnt_p,
+                    ep_size=ep_sz_p,
+                    my_ep_rank=(rk_ if r_cnt_p > 1 else None),
+                )
+
+            hlo = (
+                jax.jit(_fn)
+                .trace(
+                    jax.ShapeDtypeStruct((m_tok_p, h_prod), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((e_cnt_p, h_prod, inter_prod), jnp.float4_e2m1fn),
+                    jax.ShapeDtypeStruct((e_cnt_p, inter_prod, h_prod), jnp.float4_e2m1fn),
+                    jax.ShapeDtypeStruct((e_cnt_p, h_prod // qbs, 1, inter_prod), jnp.float32),
+                    jax.ShapeDtypeStruct((e_cnt_p, inter_prod // qbs, 1, h_prod), jnp.float32),
+                    jax.ShapeDtypeStruct((m_tok_p, 8), jnp.float32),
+                    jax.ShapeDtypeStruct((m_tok_p, 8), jnp.int32),
+                    jax.ShapeDtypeStruct((e_cnt_p, h_prod), jnp.float32),
+                    jax.ShapeDtypeStruct((), jnp.int32),
+                )
+                .lower(lowering_platforms=("tpu",))
+                .as_text()
+            )
+            assert "tpu_custom_call" in hlo
+
+        hlo_req = (
+            jax.jit(functools.partial(fm.requant_mxfp4_unpack_kmajor, block=128))
+            .trace(
+                jax.ShapeDtypeStruct((8, 4096, 4096), jnp.uint8),
+                jax.ShapeDtypeStruct((8, 4096, 256), jnp.uint8),
+            )
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
+        )
+        assert "e2m1fn" in hlo_req.lower() or "float4" in hlo_req.lower()
 

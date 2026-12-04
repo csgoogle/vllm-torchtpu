@@ -1645,9 +1645,19 @@ def get_default_block_sizes(
         case 7:
             if case == RpaCase.DECODE:
                 bq_sz = 1
-                bkv_sz = min(min_bkv_sz_to_peak, max_kv)
+                decode_bkv_cap = min(min_bkv_sz_to_peak, max_kv)
+                if sliding_window is not None and sliding_window > 0:
+                    # A sliding window of W tokens straddles at most
+                    # ceil((W + page_size - 1) / page_size) pages (e.g. W=512,
+                    # page_size=512 -> 1024 tokens = 1 KV iteration). Without
+                    # this cap, RPAd allocates bkv=32768 (64x window waste).
+                    sw_decode_cap = next_power_of_2(
+                        align_to(sliding_window + page_size, page_size)
+                    )
+                    decode_bkv_cap = min(decode_bkv_cap, sw_decode_cap)
+                bkv_sz = decode_bkv_cap
                 bq_csz = 1
-                bkv_csz = min(min_bkv_sz_to_peak, max_kv)
+                bkv_csz = decode_bkv_cap
             else:
                 bq_sz = min(2048 // num_q_heads_per_kv_head, max_q // 2)
                 bkv_sz = min(2048, max_kv)

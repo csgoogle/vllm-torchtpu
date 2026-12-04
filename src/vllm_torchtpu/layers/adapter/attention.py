@@ -1490,6 +1490,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         dcp_configured = (
             parallel_config is not None
             and getattr(parallel_config, "decode_context_parallel_size", 1) > 1
+            and self.sliding_window is None
         )
         if dcp_configured:
             # These backends allocate NHD even when the global layout is HND.

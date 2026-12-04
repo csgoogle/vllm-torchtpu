@@ -63,7 +63,7 @@ def form_for(rows, hidden, itemsize):
 
 
 def dispatch_form_for(rows, hidden, itemsize, num_cores=8):
-    """Topology-aware form selector for `num_cores == 8` (tpu7x-8)."""
+    """Topology-aware form selector for `num_cores in (8, 16)` (TPU v7x 4c/8c)."""
     if rows * hidden * itemsize <= ONE_SHOT_MAX_BYTES:
         return "oneshot_xor" if num_cores == 8 else "oneshot"
     if num_cores == 8:
@@ -71,6 +71,8 @@ def dispatch_form_for(rows, hidden, itemsize, num_cores=8):
             return "hier_halves"
         if rows >= HIER_2STAGE_MIN_ROWS:
             return "hier_2stage"
+    if num_cores == 16 and hidden % (16 * LANES) == 0:
+        return "hier_2stage"
     return "twoshot"
 
 
@@ -349,13 +351,18 @@ def _twoshot(x, n, axis, rank, collective_id):
 
 
 def _hier_2stage_rs_ag(x, n, axis, rank, collective_id):
-    """4-step hierarchical Reduce-Scatter + All-Gather on 8 cores (4 chips x 2 cores/chip):
-    Step 1 (Intra-chip RS): exchange (rows, hidden/2) with `me ^ 1` (1 intra-chip DMA) -> sum (rows, hidden/2).
-    Step 2 (4-Chip RS): split (rows, hidden/2) into 4x (rows, hidden/8), exchange 3 slices with
-      `me ^ {2, 4, 6}` (3 inter-chip DMAs) -> sum (rows, hidden/8).
-    Step 3 (4-Chip AG): push (rows, hidden/8) to `me ^ {2, 4, 6}` (3 inter-chip DMAs) -> assemble (rows, hidden/2).
-    Step 4 (Intra-chip AG): push (rows, hidden/2) to `me ^ 1` (1 intra-chip DMA) -> write (rows, hidden).
+    """4-step hierarchical Reduce-Scatter + All-Gather on n in {8, 16} cores
+    (n_chips = n // 2 chips x 2 cores/chip, verified (2k, 2k+1) intra-chip on v7x):
+    Step 1 (Intra-chip RS): exchange (rows, hidden/2) with `me ^ 1` (0 off-chip hops).
+    Step 2 (n_chips RS): split (rows, hidden/2) into n_chips x (rows, hidden/n),
+      exchange (n_chips - 1) slices across chips -> sum (rows, hidden/n).
+    Step 3 (n_chips AG): push (rows, hidden/n) to (n_chips - 1) peer chips -> assemble (rows, hidden/2).
+    Step 4 (Intra-chip AG): push (rows, hidden/2) to `me ^ 1` -> write (rows, hidden).
     """
+    if n < 4 or n % 2 != 0:
+        raise ValueError(f"_hier_2stage_rs_ag requires even n >= 4, got {n}")
+    n_chips = n // 2
+    n_peers = n_chips - 1
     rows, hidden = x.shape
     half = hidden // 2
     own = hidden // n
@@ -414,10 +421,10 @@ def _hier_2stage_rs_ag(x, n, axis, rank, collective_id):
                 + s1_recv[...].astype(jnp.float32)
             ).astype(x_ref.dtype)
 
-        # Step 2: 4-Chip RS of (rows, own) across the 4 chips
-        for c in range(4):
+        # Step 2: n_chips RS of (rows, own) across chips
+        for c in range(n_chips):
             s2_mine[c] = s1_sum[:, pl.ds(c * own, own)]
-        for c in range(4):
+        for c in range(n_chips):
 
             @pl.when(jnp.int32(c) != chip)
             def _(c=c):
@@ -432,11 +439,13 @@ def _hier_2stage_rs_ag(x, n, axis, rank, collective_id):
                 )
 
         s2_slices[pl.ds(chip, 1)] = s2_mine[pl.ds(chip, 1)]
-        wait_bytes_of(s2_slices.at[pl.ds(0, 3)], recv2)
-        s3_gathered[pl.ds(chip, 1)] = sum_slots(s2_slices, 4).astype(x_ref.dtype)[None]
+        wait_bytes_of(s2_slices.at[pl.ds(0, n_peers)], recv2)
+        s3_gathered[pl.ds(chip, 1)] = sum_slots(s2_slices, n_chips).astype(
+            x_ref.dtype
+        )[None]
 
-        # Step 3: 4-Chip AG of (rows, own) across the 4 chips
-        for c in range(4):
+        # Step 3: n_chips AG of (rows, own) across chips
+        for c in range(n_chips):
 
             @pl.when(jnp.int32(c) != chip)
             def _(c=c):
@@ -450,8 +459,8 @@ def _hier_2stage_rs_ag(x, n, axis, rank, collective_id):
                     dict_ids,
                 )
 
-        wait_bytes_of(s3_gathered.at[pl.ds(0, 3)], recv3)
-        for c in range(4):
+        wait_bytes_of(s3_gathered.at[pl.ds(0, n_peers)], recv3)
+        for c in range(n_chips):
             s4_send[:, pl.ds(c * own, own)] = s3_gathered[c]
 
         # Step 4: Intra-chip AG of (rows, half) with partner
@@ -476,17 +485,17 @@ def _hier_2stage_rs_ag(x, n, axis, rank, collective_id):
             o_ref[:, pl.ds(0, half)] = s4_recv[...]
 
         wait_bytes_of(s1_send, send1)
-        wait_bytes_of(s2_slices.at[pl.ds(0, 3)], send2)
-        wait_bytes_of(s3_gathered.at[pl.ds(0, 3)], send3)
+        wait_bytes_of(s2_slices.at[pl.ds(0, n_peers)], send2)
+        wait_bytes_of(s3_gathered.at[pl.ds(0, n_peers)], send3)
         wait_bytes_of(s4_send, send4)
 
     scratch = [
         pltpu.VMEM((rows, half), x.dtype),
         pltpu.VMEM((rows, half), x.dtype),
         pltpu.VMEM((rows, half), x.dtype),
-        pltpu.VMEM((4, rows, own), x.dtype),
-        pltpu.VMEM((4, rows, own), x.dtype),
-        pltpu.VMEM((4, rows, own), x.dtype),
+        pltpu.VMEM((n_chips, rows, own), x.dtype),
+        pltpu.VMEM((n_chips, rows, own), x.dtype),
+        pltpu.VMEM((n_chips, rows, own), x.dtype),
         pltpu.VMEM((rows, half), x.dtype),
         pltpu.VMEM((rows, half), x.dtype),
         *[pltpu.SemaphoreType.DMA] * 8,
@@ -498,7 +507,7 @@ def _hier_2stage_rs_ag(x, n, axis, rank, collective_id):
         rank,
         scratch,
         collective_id,
-        f"small_all_reduce_hier_2stage_r{rows}",
+        f"small_all_reduce_hier_2stage_n{n}_r{rows}",
     )
 
 

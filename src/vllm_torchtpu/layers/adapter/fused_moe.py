@@ -27,6 +27,7 @@ from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
     promote_mxfp4_to_kmajor_fp8,
     quantize_to_native_fp4_kmajor,
+    requant_mxfp4_unpack_kmajor,
     requant_unpack_kmajor,
     resolve_onehot_permute_threshold,
     unpack_fp4_to_e2m1,
@@ -46,6 +47,7 @@ _fused_moe_kernel_cache: dict[
 ] = {}
 _load_kmajor_fp4_op = None
 _requant_kmajor_fp4_ops: dict[int, Callable] = {}
+_requant_mxfp4_kmajor_fp4_ops: dict[int, Callable] = {}
 _promote_kmajor_fp8_ops: dict[int, Callable] = {}
 _quantize_native_fp4_kmajor_ops: dict[tuple[int, bool], Callable] = {}
 
@@ -174,6 +176,26 @@ def requant_load_kmajor_fp4(
         )
         _requant_kmajor_fp4_ops[block] = op
     return op(w_u8, scale_f)
+
+
+def requant_mxfp4_load_kmajor_fp4(
+    w_u8: torch.Tensor, scale_u8: torch.Tensor, block: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Opt-in MXFP4 block-32 -> MSE-optimal ``block >= 128`` native FP4 load op.
+
+    Takes packed MXFP4 ``[..., N, K//2]`` + uint8 UE8M0 ``[..., N, K//32]``;
+    returns unpacked K-major ``float4_e2m1fn`` ``[..., K, N]`` + FP32 scale
+    ``[..., K//block, 1, N]`` with identical HBM weight+scale footprint to
+    block-32 ``bfloat16``/compact-UE8M0 and W4A8/W4A16 MXU compatibility.
+    """
+    op = _requant_mxfp4_kmajor_fp4_ops.get(block)
+    if op is None:
+        op = pallas.jax_op(
+            f"pallas::mxfp4_requant_kmajor_b{block}",
+            functools.partial(requant_mxfp4_unpack_kmajor, block=block),
+        )
+        _requant_mxfp4_kmajor_fp4_ops[block] = op
+    return op(w_u8, scale_u8)
 
 
 def promote_load_kmajor_mxfp4_to_fp8(

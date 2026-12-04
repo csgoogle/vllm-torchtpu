@@ -33,12 +33,18 @@ class BlockSizes:
         bq_c_sz: Query chunk block size for prefill.
         bkv_sz: Key/Value block size.
         batch_size: Batch size.
+        bkv_c_sz: Optional inner KV compute sub-tile size (must divide
+            ``bkv_sz`` and be 128-aligned for ``SEQ_ALONG_LANE``). When smaller
+            than ``bkv_sz`` with ``batch_size == 1``, the kernel streams
+            ``bkv_sz`` tokens per HBM DMA while keeping VREG live state bounded
+            to ``bkv_c_sz`` tokens per sub-tile.
     """
 
     bq_sz: int
     bq_c_sz: int
     bkv_sz: int
     batch_size: int
+    bkv_c_sz: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -237,6 +243,15 @@ class RpaConfigs:
 
     @property
     def bkv_sz(self) -> int:
+        return self.block.bkv_sz
+
+    @property
+    def bkv_c_sz(self) -> int:
+        if (
+            self.block.bkv_c_sz is not None
+            and 0 < self.block.bkv_c_sz < self.block.bkv_sz
+        ):
+            return self.block.bkv_c_sz
         return self.block.bkv_sz
 
     @property
@@ -671,3 +686,13 @@ class RpaConfigs:
             raise NotImplementedError(
                 f"BatchedRPA expects {bkv_sz=} to be aligned to {page_size=}."
             )
+        if self.block.bkv_c_sz is not None:
+            bkv_c_sz = self.block.bkv_c_sz
+            if bkv_c_sz <= 0 or bkv_sz % bkv_c_sz != 0:
+                raise ValueError(
+                    f"BatchedRPA expects positive {bkv_c_sz=} dividing {bkv_sz=}."
+                )
+            if self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE and bkv_c_sz % 128 != 0:
+                raise ValueError(
+                    f"BatchedRPA SEQ_ALONG_LANE expects 128-aligned {bkv_c_sz=}."
+                )

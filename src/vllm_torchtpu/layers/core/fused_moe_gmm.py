@@ -159,6 +159,95 @@ def requant_unpack_kmajor(
     )
 
 
+def requant_mxfp4_unpack_kmajor(
+    w_packed: jax.Array, scale_u8: jax.Array, block: int = 128
+) -> tuple[jax.Array, jax.Array]:
+    """Requantize block-32 MXFP4 (packed E2M1 + UE8M0) to ``block >= 128`` native FP4.
+
+    Reconstructs exact block-32 weights on-device per expert (bounded scratch HBM)
+    and selects the minimum-MSE scale per ``block`` from power-of-2 and amax/6
+    candidates, returning K-major ``float4_e2m1fn`` ``[..., K, N]`` and FP32
+    ``[..., K//block, 1, N]`` scales for W4A8/W4A16 MXU execution without HBM bloat.
+    """
+    orig_ndim = w_packed.ndim
+    wp_3d = w_packed[None, ...] if orig_ndim == 2 else w_packed
+    su8_3d = scale_u8[None, ...] if orig_ndim == 2 else scale_u8
+    n_dim = wp_3d.shape[-2]
+    size_k = wp_3d.shape[-1] * 2
+    if size_k % block != 0 or block % 32 != 0:
+        raise ValueError(
+            f"requant_mxfp4_unpack_kmajor requires K ({size_k}) % block ({block}) == 0 "
+            "and block % 32 == 0."
+        )
+    num_blocks = size_k // block
+    sub_per_blk = block // 32
+    fp4_max = float(jnp.finfo(jnp.float4_e2m1fn).max)
+
+    def _requant_one(pair):
+        wp_e, su8_e = pair
+        fp4 = jax.lax.bitcast_convert_type(wp_e, jnp.float4_e2m1fn).reshape(
+            n_dim, size_k
+        )
+        u32 = su8_e.astype(jnp.uint32)
+        bits = jnp.where(
+            u32 == 0, jnp.uint32(1 << 22), lax.shift_left(u32, jnp.uint32(23))
+        )
+        s32 = lax.bitcast_convert_type(bits, jnp.float32)  # [N, K // 32]
+        dequant = (
+            fp4.astype(jnp.float32).reshape(n_dim, size_k // 32, 32) * s32[..., None]
+        ).reshape(n_dim, num_blocks, block)
+
+        s32_max = jnp.max(
+            s32.reshape(n_dim, num_blocks, sub_per_blk), axis=-1, keepdims=True
+        )
+        amax = jnp.max(jnp.abs(dequant), axis=-1, keepdims=True)
+        s_amax6 = amax * jnp.float32(1.0 / fp4_max)
+        exp_ceil = jnp.ceil(
+            jnp.log2(jnp.maximum(s_amax6, jnp.float32(2.0**-126)))
+        ).astype(jnp.int32)
+        s_pot_ceil = jnp.where(
+            amax > 0.0,
+            jnp.ldexp(jnp.float32(1.0), jnp.clip(exp_ceil, -126, 127)),
+            jnp.float32(0.0),
+        )
+        cands = jnp.stack(
+            [s_pot_ceil, s32_max, s32_max * jnp.float32(0.5), s_amax6], axis=0
+        )
+
+        init_err = jnp.full((n_dim, num_blocks, 1), jnp.inf, dtype=jnp.float32)
+        init_q = jnp.zeros((n_dim, num_blocks, block), dtype=jnp.float4_e2m1fn)
+        init_s = jnp.zeros((n_dim, num_blocks, 1), dtype=jnp.float32)
+
+        def _eval_cand(ci, state):
+            best_err, best_q, best_s = state
+            sc = cands[ci]
+            sc_inv = jnp.where(sc == 0.0, jnp.float32(0.0), jnp.float32(1.0) / sc)
+            q_c = jnp.clip(dequant * sc_inv, -fp4_max, fp4_max).astype(
+                jnp.float4_e2m1fn
+            )
+            recon = q_c.astype(jnp.float32) * sc
+            err = jnp.sum(jnp.square(dequant - recon), axis=-1, keepdims=True)
+            better = err < best_err
+            return (
+                jnp.where(better, err, best_err),
+                jnp.where(better, q_c, best_q),
+                jnp.where(better, sc, best_s),
+            )
+
+        _, best_q, best_s = lax.fori_loop(0, 4, _eval_cand, (init_err, init_q, init_s))
+        best_q = best_q.reshape(n_dim, size_k)
+        best_s = best_s.squeeze(-1).astype(jnp.float32)
+        best_s = jnp.where(amax.squeeze(-1) == 0.0, jnp.float32(0.0), best_s)
+        return jnp.swapaxes(best_q, -1, -2), jnp.expand_dims(
+            jnp.swapaxes(best_s, -1, -2), -2
+        )
+
+    w_out, s_out = lax.map(_requant_one, (wp_3d, su8_3d))
+    if orig_ndim == 2:
+        return w_out[0], s_out[0]
+    return w_out, s_out
+
+
 def promote_mxfp4_to_kmajor_fp8(
     w_packed: jax.Array, scale_u8: jax.Array, block: int
 ) -> tuple[jax.Array, jax.Array]:
@@ -950,10 +1039,32 @@ _ERGO_VMEM_MOE_MAX_TOKENS = int(os.environ.get("ERGO_VMEM_MOE_MAX_TOKENS", "16")
 # Inner register sub-tile for W1/W2 inside ib=1024 VMEM MoE (1024 measured 42.3us
 # vs 256 45.3us on TPU v7x wave2b/wave2c; override to sweep 256|512|1024).
 _ERGO_VMEM_MOE_SUBTILE = int(os.environ.get("ERGO_VMEM_MOE_SUBTILE", "1024"))
+# 100%-dropless sparse-row VMEM MoE (K1): packs each active expert's routed tokens
+# into compact mt=16 row chunks (looping ceil(cnt/16) chunks on overflow) to eliminate
+# T=36..128 VREG spills and wasted zero-row GEMMs (1.24x faster at T=72, max_diff=0.0).
+_ERGO_VMEM_MOE_SPARSE_ROW = os.environ.get(
+    "ERGO_VMEM_MOE_SPARSE_ROW", "1"
+).strip().lower() not in ("", "0", "false", "no", "off")
+_ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS = int(
+    os.environ.get("ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS", "128")
+)
+_ERGO_VMEM_MOE_SPARSE_ROW_TILE = int(
+    os.environ.get("ERGO_VMEM_MOE_SPARSE_ROW_TILE", "16")
+)
+# Opt-in W4A8/W4FP8 decode VMEM MoE path (default "0" OFF; gated behind #208 + 128K LC):
+#   "0" / "off"   : lossless block-32 UE8M0 BF16 path (default)
+#   "1" / "a8"    : FP8 weights (.astype(e5m2)) + dynamic per-row FP8 activations
+#   "a16"         : FP8 weights (.astype(e5m2)) + BF16 activations (zero act quant loss)
+#   "auto"        : a16 when act rows <= 16 (faster @ T<=72), a8 when > 16
+_ERGO_VMEM_MOE_W4A8 = os.environ.get("ERGO_VMEM_MOE_W4A8", "0").strip().lower()
+_ERGO_VMEM_MOE_W4A8_DTYPE = (
+    os.environ.get("ERGO_VMEM_MOE_W4A8_DTYPE", "e5m2").strip().lower()
+)
+_ERGO_VMEM_MOE_W4A8_BLOCK = int(os.environ.get("ERGO_VMEM_MOE_W4A8_BLOCK", "128"))
 # Largest token count using orthogonal load-balanced replicated experts (when
 # ERGO_EXPERT_REPLICAS > 1); larger buckets slice primary [:n_prim] experts.
 _ERGO_EXPERT_REPLICAS_MAX_TOKENS = int(
-    os.environ.get("ERGO_EXPERT_REPLICAS_MAX_TOKENS", "64")
+    os.environ.get("ERGO_EXPERT_REPLICAS_MAX_TOKENS", "144")
 )
 
 
@@ -1165,6 +1276,290 @@ def _decode_ue8m0_bf16(scale_u8: jax.Array) -> jax.Array:
     return lax.bitcast_convert_type(bits, jnp.bfloat16)[:, None, :]
 
 
+def _resolve_ergo_vmem_w4a8_mode(m_act: int) -> tuple[str, jnp.dtype]:
+    """Return ``(mode, fp8_dtype)`` where mode is ``'off' | 'a8' | 'a16'``."""
+    raw = str(_ERGO_VMEM_MOE_W4A8).strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        mode = "off"
+    elif raw in ("a16", "bf16", "w4a16"):
+        mode = "a16"
+    elif raw == "auto":
+        mode = "a16" if m_act <= 16 else "a8"
+    else:
+        mode = "a8"
+    dt_raw = str(_ERGO_VMEM_MOE_W4A8_DTYPE).strip().lower()
+    fp8_dtype = jnp.float8_e4m3fn if dt_raw in ("e4m3", "e4m3fn") else jnp.float8_e5m2
+    return mode, fp8_dtype
+
+
+def _parse_ergo_vmem_scale_spec(
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    *,
+    e: int,
+    h: int,
+    inter: int,
+    ib: int,
+    tk: int,
+    w1_dtype: jnp.dtype,
+    require_w4a8_enabled: bool = True,
+) -> tuple[int, jnp.dtype, bool] | None:
+    """Validate scale tensors and return ``(q_block_size, scale_dtype, is_4d)`` or None."""
+    if w1_scale is None or w2_scale is None or w1_scale.dtype != w2_scale.dtype:
+        return None
+    if w1_scale.dtype == jnp.uint8:
+        if (
+            w1_scale.shape == (e, h // 32, inter)
+            and w2_scale.shape == (e, inter // 32, h)
+        ):
+            return 32, jnp.uint8, False
+        return None
+
+    if require_w4a8_enabled and _resolve_ergo_vmem_w4a8_mode(16)[0] == "off":
+        return None
+    if w1_dtype != jnp.float4_e2m1fn or w1_scale.dtype not in (
+        jnp.float32,
+        jnp.bfloat16,
+    ):
+        return None
+    if w1_scale.ndim not in (3, 4) or w2_scale.ndim != w1_scale.ndim:
+        return None
+    is_4d = w1_scale.ndim == 4
+    if is_4d and (w1_scale.shape[2] != 1 or w2_scale.shape[2] != 1):
+        return None
+    s1_shape = (
+        (w1_scale.shape[0], w1_scale.shape[1], w1_scale.shape[3])
+        if is_4d
+        else w1_scale.shape
+    )
+    s2_shape = (
+        (w2_scale.shape[0], w2_scale.shape[1], w2_scale.shape[3])
+        if is_4d
+        else w2_scale.shape
+    )
+    if s1_shape[0] != e or s2_shape[0] != e:
+        return None
+    if s1_shape[2] != inter or s2_shape[2] != h:
+        return None
+    n1, n2 = s1_shape[1], s2_shape[1]
+    if n1 <= 0 or n2 <= 0 or h % n1 != 0 or inter % n2 != 0:
+        return None
+    qbs = h // n1
+    if qbs != inter // n2 or qbs < 128 or qbs % 128 != 0 or tk % qbs != 0 or ib % qbs != 0:
+        return None
+    sub_align = 8 if w1_scale.dtype == jnp.float32 else 16
+    if (h // qbs) % sub_align != 0 or (ib // qbs) % sub_align != 0:
+        return None
+    return qbs, w1_scale.dtype, is_4d
+
+
+def _quantize_vmem_rows_fp8(
+    x_f32: jax.Array, fp8_dtype: jnp.dtype
+) -> tuple[jax.Array, jax.Array]:
+    """Quantize ``[M, K]`` FP32 rows to dynamic per-row FP8 with zero-overflow headroom."""
+    fp8_safe_max = 0.5 * float(jnp.finfo(fp8_dtype).max)
+    amax = jnp.max(jnp.abs(x_f32), axis=-1, keepdims=True)
+    scale = jnp.where(amax > 0.0, amax * (1.0 / fp8_safe_max), 1.0)
+    inv_scale = jnp.where(amax > 0.0, fp8_safe_max / amax, 0.0)
+    q = jnp.clip(x_f32 * inv_scale, -fp8_safe_max, fp8_safe_max).astype(fp8_dtype)
+    return q, scale
+
+
+def _prepare_x_fp8_vmem(
+    x_bf16_ref: jax.Ref,
+    x_q_ref: jax.Ref,
+    *,
+    m_act: int,
+    h: int,
+    tk: int,
+    fp8_dtype: jnp.dtype,
+) -> jax.Array:
+    """Compute per-row absmax across ``x_bf16_ref[m_act, h]`` and populate ``x_q_ref``."""
+    fp8_safe_max = 0.5 * float(jnp.finfo(fp8_dtype).max)
+    x_amax = jnp.zeros((m_act, 1), dtype=jnp.float32)
+    for k in range(0, h, tk):
+        k_sl = pl.ds(k, tk)
+        x_amax = jnp.maximum(
+            x_amax,
+            jnp.max(jnp.abs(x_bf16_ref[:, k_sl].astype(jnp.float32)), axis=-1, keepdims=True),
+        )
+    x_scale = jnp.where(x_amax > 0.0, x_amax * (1.0 / fp8_safe_max), 1.0)
+    x_inv = jnp.where(x_amax > 0.0, fp8_safe_max / x_amax, 0.0)
+    for k in range(0, h, tk):
+        k_sl = pl.ds(k, tk)
+        x_q_ref[:, k_sl] = jnp.clip(
+            x_bf16_ref[:, k_sl].astype(jnp.float32) * x_inv,
+            -fp8_safe_max,
+            fp8_safe_max,
+        ).astype(fp8_dtype)
+    return x_scale
+
+
+def _vmem_moe_block_step(
+    x_act_ref: jax.Ref,
+    x_q_ref: jax.Ref | None,
+    x_q_scale: jax.Array | None,
+    w1_ref: jax.Ref,
+    s1_ref: jax.Ref,
+    w2_ref: jax.Ref,
+    s2_ref: jax.Ref,
+    y_e_ref: jax.Ref,
+    sum_sq: jax.Array,
+    *,
+    b_idx: int,
+    n_blocks: int,
+    m_act: int,
+    h: int,
+    ib: int,
+    tk: int,
+    tn2: int,
+    q_block_size: int,
+    w4a8_mode: str,
+    fp8_dtype: jnp.dtype,
+) -> jax.Array:
+    """Shared W1 -> ReLU^2 -> W2 -> RMSNorm sum_sq step for dense & sparse-row VMEM MoE."""
+    is_first = b_idx == 0
+    is_last = b_idx == n_blocks - 1
+    tib = min(_ERGO_VMEM_MOE_SUBTILE, ib)
+    n_tib = ib // tib
+    tn2_sub = min(_ERGO_VMEM_MOE_SUBTILE, tn2)
+
+    if q_block_size == 32:
+        k_blocks = tk // 32
+        tk_sub = min(_ERGO_VMEM_MOE_SUBTILE, tk)
+        tk_sub_blocks = tk_sub // 32
+        tib_blocks = tib // 32
+        act_subs = []
+        for ji in range(n_tib):
+            j_sl = pl.ds(ji * tib, tib)
+            acc1 = jnp.zeros((m_act, tib), dtype=jnp.float32)
+            for k in range(0, h, tk):
+                s_sl = pl.ds(k // 32, k_blocks)
+                s1_blk = _decode_ue8m0_bf16(s1_ref[s_sl, j_sl])
+                for kk in range(0, tk, tk_sub):
+                    k_sl = pl.ds(k + kk, tk_sub)
+                    sb = kk // 32
+                    w1_deq = (
+                        w1_ref[k_sl, j_sl]
+                        .astype(jnp.bfloat16)
+                        .reshape(tk_sub_blocks, 32, tib)
+                        * s1_blk[sb : sb + tk_sub_blocks]
+                    ).reshape(tk_sub, tib)
+                    acc1 = acc1 + jnp.matmul(
+                        x_act_ref[:, k_sl], w1_deq, preferred_element_type=jnp.float32
+                    )
+            act_subs.append(
+                jnp.square(
+                    jax.nn.relu(acc1.astype(jnp.bfloat16).astype(jnp.float32))
+                ).astype(jnp.bfloat16)
+            )
+
+        for n in range(0, h, tn2_sub):
+            n_sl = pl.ds(n, tn2_sub)
+            s2_blk = _decode_ue8m0_bf16(s2_ref[:, n_sl])
+            acc_n = (
+                jnp.zeros((m_act, tn2_sub), dtype=jnp.float32)
+                if is_first
+                else y_e_ref[:, n_sl]
+            )
+            for ji in range(n_tib):
+                j_sl = pl.ds(ji * tib, tib)
+                sb = ji * tib_blocks
+                w2_deq = (
+                    w2_ref[j_sl, n_sl]
+                    .astype(jnp.bfloat16)
+                    .reshape(tib_blocks, 32, tn2_sub)
+                    * s2_blk[sb : sb + tib_blocks]
+                ).reshape(tib, tn2_sub)
+                acc_n = acc_n + jnp.matmul(
+                    act_subs[ji], w2_deq, preferred_element_type=jnp.float32
+                )
+            if is_last:
+                y_bf16_f32 = acc_n.astype(jnp.bfloat16).astype(jnp.float32)
+                y_e_ref[:, n_sl] = y_bf16_f32
+                sum_sq = sum_sq + jnp.sum(
+                    jnp.square(y_bf16_f32), axis=-1, keepdims=True
+                )
+            else:
+                y_e_ref[:, n_sl] = acc_n
+        return sum_sq
+
+    # Block >= 128 post-matmul scaling with register-cast E5M2/E4M3 MXU.
+    is_a8 = w4a8_mode == "a8"
+    q_per_tk = tk // q_block_size
+    lhs_src_ref = x_q_ref if (is_a8 and x_q_ref is not None) else x_act_ref
+    act_subs_q = []
+    act_subs_s = []
+    for ji in range(n_tib):
+        j_sl = pl.ds(ji * tib, tib)
+
+        def _w1_k_tile(k_idx, acc1_):
+            k0 = k_idx * tk
+            s1_blk = s1_ref[pl.ds(k_idx * q_per_tk, q_per_tk), j_sl].astype(
+                jnp.float32
+            )
+            for q in range(q_per_tk):
+                k_sl = pl.ds(k0 + q * q_block_size, q_block_size)
+                w_q = w1_ref[k_sl, j_sl].astype(fp8_dtype)
+                part = jnp.matmul(
+                    lhs_src_ref[:, k_sl], w_q, preferred_element_type=jnp.float32
+                )
+                acc1_ = acc1_ + part * s1_blk[q : q + 1, :]
+            return acc1_
+
+        acc1 = lax.fori_loop(
+            0, h // tk, _w1_k_tile, jnp.zeros((m_act, tib), dtype=jnp.float32)
+        )
+        if is_a8 and x_q_scale is not None:
+            acc1 = acc1 * x_q_scale
+        act1_f32 = jnp.square(jax.nn.relu(acc1.astype(jnp.bfloat16).astype(jnp.float32)))
+        if is_a8:
+            act1_q, a_scale = _quantize_vmem_rows_fp8(act1_f32, fp8_dtype)
+            act_subs_q.append(act1_q)
+            act_subs_s.append(a_scale)
+        else:
+            act_subs_q.append(act1_f32.astype(jnp.bfloat16))
+            act_subs_s.append(None)
+
+    q_per_tib = tib // q_block_size
+    for n in range(0, h, tn2_sub):
+        n_sl = pl.ds(n, tn2_sub)
+        s2_blk = s2_ref[:, n_sl].astype(jnp.float32)
+        acc_n = (
+            jnp.zeros((m_act, tn2_sub), dtype=jnp.float32)
+            if is_first
+            else y_e_ref[:, n_sl]
+        )
+        for ji in range(n_tib):
+            j_base = ji * tib
+            s2_base = ji * q_per_tib
+            part_sum = jnp.zeros((m_act, tn2_sub), dtype=jnp.float32)
+            for q in range(q_per_tib):
+                k0 = q * q_block_size
+                w2_q = w2_ref[pl.ds(j_base + k0, q_block_size), n_sl].astype(
+                    fp8_dtype
+                )
+                part = jnp.matmul(
+                    act_subs_q[ji][:, k0 : k0 + q_block_size],
+                    w2_q,
+                    preferred_element_type=jnp.float32,
+                )
+                s_row = s2_blk[s2_base + q : s2_base + q + 1, :]
+                part_sum = part_sum + part * s_row
+            a_sc = act_subs_s[ji]
+            if is_a8 and a_sc is not None:
+                acc_n = acc_n + part_sum * a_sc
+            else:
+                acc_n = acc_n + part_sum
+        if is_last:
+            y_bf16_f32 = acc_n.astype(jnp.bfloat16).astype(jnp.float32)
+            y_e_ref[:, n_sl] = y_bf16_f32
+            sum_sq = sum_sq + jnp.sum(jnp.square(y_bf16_f32), axis=-1, keepdims=True)
+        else:
+            y_e_ref[:, n_sl] = acc_n
+    return sum_sq
+
+
 def _run_vmem_moe_active_loop(
     count: jax.Array,
     x_ref: jax.Ref,
@@ -1179,6 +1574,7 @@ def _run_vmem_moe_active_loop(
     s1_buf: jax.Ref,
     w2_buf: jax.Ref,
     s2_buf: jax.Ref,
+    x_q_ref: jax.Ref,
     y_e_ref: jax.Ref,
     out_acc_ref: jax.Ref,
     active_ids_ref: jax.Ref,
@@ -1191,18 +1587,15 @@ def _run_vmem_moe_active_loop(
     tk: int,
     tn2: int,
     eps: float,
+    q_block_size: int = 32,
+    w4a8_mode: str = "off",
+    fp8_dtype: jnp.dtype = jnp.float8_e5m2,
 ) -> None:
     """Shared cross-expert double-buffered VMEM MoE inner loop for ``count`` experts."""
     expert_columns = lax.broadcasted_iota(jnp.int32, coeff_ref.shape, 1)
     inv_h = 1.0 / float(h)
     n_blocks = inter // ib
-    k_blocks = tk // 32
-    ib_blocks = ib // 32
-    # Prefetch the next active expert's block 0 during the current expert's
-    # last block. The prefetch is unconditional (index clamped to the last
-    # active expert) and the one dangling copy is drained after the loop, so
-    # every DMA start has exactly one matching wait on every path. Needs an
-    # even block count so the prefetch lands in slot 0, where block 0 reads.
+    ib_blocks = ib // q_block_size
     cross_expert_prefetch = n_blocks % 2 == 0
 
     def _block_copies(e, b_idx: int, slot: int):
@@ -1223,122 +1616,78 @@ def _run_vmem_moe_active_loop(
             ),
         )
 
-    def _run_one_expert(step, _):
-        e = active_ids_ref[step]
-        coeff = jnp.sum(
-            jnp.where(expert_columns == e, coeff_ref[...], 0.0),
-            axis=1,
-            keepdims=True,
-        )
-
-        if not cross_expert_prefetch:
-            for c in _block_copies(e, 0, 0):
-                c.start()
-
-        sum_sq = jnp.zeros((m, 1), dtype=jnp.float32)
-        for b_idx in range(n_blocks):
-            slot = b_idx & 1
-            if b_idx + 1 < n_blocks:
-                for c in _block_copies(e, b_idx + 1, slot ^ 1):
-                    c.start()
-            elif cross_expert_prefetch:
-                # Overlap expert e's last block + RMSNorm with the next expert's
-                # block 0 DMA (clamped; the extra copy is drained after the loop).
-                e_next = active_ids_ref[jnp.minimum(step + 1, count - 1)]
-                for c in _block_copies(e_next, 0, slot ^ 1):
-                    c.start()
-
-            for c in _block_copies(e, b_idx, slot):
-                c.wait()
-
-            # W1 block: configurable inner sub-tile (default 1024 measured 42.3us vs
-            # 256 45.3us on wave2b/2c; override ERGO_VMEM_MOE_SUBTILE=256|512|1024).
-            # Scale loads stay at tk=1024 (32 uint8 rows) to satisfy TPU uint8 sublane tiling.
-            tib = min(_ERGO_VMEM_MOE_SUBTILE, ib)
-            tk_sub = min(_ERGO_VMEM_MOE_SUBTILE, tk)
-            tk_sub_blocks = tk_sub // 32
-            n_tib = ib // tib
-            act_subs = []
-            for ji in range(n_tib):
-                j_sl = pl.ds(ji * tib, tib)
-                acc1 = jnp.zeros((m, tib), dtype=jnp.float32)
-                for k in range(0, h, tk):
-                    s_sl = pl.ds(k // 32, k_blocks)
-                    s1_blk = _decode_ue8m0_bf16(s1_buf[slot, s_sl, j_sl])
-                    for kk in range(0, tk, tk_sub):
-                        k_sl = pl.ds(k + kk, tk_sub)
-                        sb = kk // 32
-                        w1_deq = (
-                            w1_buf[slot, k_sl, j_sl]
-                            .astype(jnp.bfloat16)
-                            .reshape(tk_sub_blocks, 32, tib)
-                            * s1_blk[sb : sb + tk_sub_blocks]
-                        ).reshape(tk_sub, tib)
-                        acc1 = acc1 + jnp.matmul(
-                            x_ref[:, k_sl], w1_deq, preferred_element_type=jnp.float32
-                        )
-                act_subs.append(
-                    jnp.square(
-                        jax.nn.relu(acc1.astype(jnp.bfloat16).astype(jnp.float32))
-                    ).astype(jnp.bfloat16)
-                )
-
-            # W2 block: skip y_e_ref zero-fill/read on b_idx==0 (-1 MB VMEM/exp) and
-            # fuse BF16 round + RMSNorm sum_sq into last block (-0.5 MB/exp).
-            is_first = b_idx == 0
-            is_last = b_idx == n_blocks - 1
-            tib_blocks = tib // 32
-            tn2_sub = min(_ERGO_VMEM_MOE_SUBTILE, tn2)
-            for n in range(0, h, tn2_sub):
-                n_sl = pl.ds(n, tn2_sub)
-                s2_blk = _decode_ue8m0_bf16(s2_buf[slot, :, n_sl])
-                acc_n = (
-                    jnp.zeros((m, tn2_sub), dtype=jnp.float32)
-                    if is_first
-                    else y_e_ref[:, n_sl]
-                )
-                for ji in range(n_tib):
-                    j_sl = pl.ds(ji * tib, tib)
-                    sb = ji * tib_blocks
-                    w2_deq = (
-                        w2_buf[slot, j_sl, n_sl]
-                        .astype(jnp.bfloat16)
-                        .reshape(tib_blocks, 32, tn2_sub)
-                        * s2_blk[sb : sb + tib_blocks]
-                    ).reshape(tib, tn2_sub)
-                    acc_n = acc_n + jnp.matmul(
-                        act_subs[ji], w2_deq, preferred_element_type=jnp.float32
-                    )
-                if is_last:
-                    y_bf16_f32 = acc_n.astype(jnp.bfloat16).astype(jnp.float32)
-                    y_e_ref[:, n_sl] = y_bf16_f32
-                    sum_sq = sum_sq + jnp.sum(
-                        jnp.square(y_bf16_f32), axis=-1, keepdims=True
-                    )
-                else:
-                    y_e_ref[:, n_sl] = acc_n
-
-        # Per-expert FP32 RMSNorm (y_e_ref already BF16-rounded) + weighted sum.
-        rstd = lax.rsqrt(sum_sq * inv_h + eps)
-        for n in range(0, h, tn2):
-            n_sl = pl.ds(n, tn2)
-            y_norm = (
-                y_e_ref[:, n_sl] * rstd * norm_scale_ref[pl.ds(e, 1), n_sl]
-            ).astype(jnp.bfloat16)
-            out_acc_ref[:, n_sl] = out_acc_ref[:, n_sl] + jnp.where(
-                coeff != 0.0, y_norm.astype(jnp.float32) * coeff, 0.0
-            )
-        return None
-
     def _run_active():
         out_acc_ref[...] = jnp.zeros((m, h), dtype=jnp.float32)
+        x_q_scale = (
+            _prepare_x_fp8_vmem(x_ref, x_q_ref, m_act=m, h=h, tk=tk, fp8_dtype=fp8_dtype)
+            if (q_block_size >= 128 and w4a8_mode == "a8")
+            else None
+        )
+
+        def _run_one_expert(step, _):
+            e = active_ids_ref[step]
+            coeff = jnp.sum(
+                jnp.where(expert_columns == e, coeff_ref[...], 0.0),
+                axis=1,
+                keepdims=True,
+            )
+            if not cross_expert_prefetch:
+                for c in _block_copies(e, 0, 0):
+                    c.start()
+
+            sum_sq = jnp.zeros((m, 1), dtype=jnp.float32)
+            for b_idx in range(n_blocks):
+                slot = b_idx & 1
+                if b_idx + 1 < n_blocks:
+                    for c in _block_copies(e, b_idx + 1, slot ^ 1):
+                        c.start()
+                elif cross_expert_prefetch:
+                    e_next = active_ids_ref[jnp.minimum(step + 1, count - 1)]
+                    for c in _block_copies(e_next, 0, slot ^ 1):
+                        c.start()
+
+                for c in _block_copies(e, b_idx, slot):
+                    c.wait()
+
+                sum_sq = _vmem_moe_block_step(
+                    x_ref,
+                    x_q_ref,
+                    x_q_scale,
+                    w1_buf.at[slot],
+                    s1_buf.at[slot],
+                    w2_buf.at[slot],
+                    s2_buf.at[slot],
+                    y_e_ref,
+                    sum_sq,
+                    b_idx=b_idx,
+                    n_blocks=n_blocks,
+                    m_act=m,
+                    h=h,
+                    ib=ib,
+                    tk=tk,
+                    tn2=tn2,
+                    q_block_size=q_block_size,
+                    w4a8_mode=w4a8_mode,
+                    fp8_dtype=fp8_dtype,
+                )
+
+            rstd = lax.rsqrt(sum_sq * inv_h + eps)
+            for n in range(0, h, tn2):
+                n_sl = pl.ds(n, tn2)
+                y_norm = (
+                    y_e_ref[:, n_sl] * rstd * norm_scale_ref[pl.ds(e, 1), n_sl]
+                ).astype(jnp.bfloat16)
+                out_acc_ref[:, n_sl] = out_acc_ref[:, n_sl] + jnp.where(
+                    coeff != 0.0, y_norm.astype(jnp.float32) * coeff, 0.0
+                )
+            return None
+
         if cross_expert_prefetch:
             e0 = active_ids_ref[0]
             for c in _block_copies(e0, 0, 0):
                 c.start()
         lax.fori_loop(0, count, _run_one_expert, None)
         if cross_expert_prefetch:
-            # Drain the clamped prefetch issued by the last active expert.
             e_last = active_ids_ref[count - 1]
             for c in _block_copies(e_last, 0, 0):
                 c.wait()
@@ -1364,6 +1713,7 @@ def _ergo_small_batch_vmem_moe_kernel(
     s1_buf: jax.Ref,
     w2_buf: jax.Ref,
     s2_buf: jax.Ref,
+    x_q_ref: jax.Ref,
     y_e_ref: jax.Ref,
     out_acc_ref: jax.Ref,
     active_ids_ref: jax.Ref,
@@ -1377,6 +1727,9 @@ def _ergo_small_batch_vmem_moe_kernel(
     tk: int,
     tn2: int,
     eps: float,
+    q_block_size: int = 32,
+    w4a8_mode: str = "off",
+    fp8_dtype: jnp.dtype = jnp.float8_e5m2,
 ) -> None:
     """Cross-expert double-buffered VMEM MoE for Ergo MXFP8/MXFP4 (R=1)."""
 
@@ -1402,6 +1755,7 @@ def _ergo_small_batch_vmem_moe_kernel(
         s1_buf,
         w2_buf,
         s2_buf,
+        x_q_ref,
         y_e_ref,
         out_acc_ref,
         active_ids_ref,
@@ -1413,6 +1767,9 @@ def _ergo_small_batch_vmem_moe_kernel(
         tk=tk,
         tn2=tn2,
         eps=eps,
+        q_block_size=q_block_size,
+        w4a8_mode=w4a8_mode,
+        fp8_dtype=fp8_dtype,
     )
 
 
@@ -1432,6 +1789,7 @@ def _ergo_replicated_vmem_moe_kernel(
     s1_buf: jax.Ref,
     w2_buf: jax.Ref,
     s2_buf: jax.Ref,
+    x_q_ref: jax.Ref,
     y_e_ref: jax.Ref,
     out_acc_ref: jax.Ref,
     active_ids_ref: jax.Ref,
@@ -1450,6 +1808,9 @@ def _ergo_replicated_vmem_moe_kernel(
     ep_size: int,
     n_prim: int,
     r_cnt: int,
+    q_block_size: int = 32,
+    w4a8_mode: str = "off",
+    fp8_dtype: jnp.dtype = jnp.float8_e5m2,
 ) -> None:
     """In-kernel 2-pass SMEM deterministic R-choice load balancer + VMEM MoE.
 
@@ -1547,6 +1908,7 @@ def _ergo_replicated_vmem_moe_kernel(
         s1_buf,
         w2_buf,
         s2_buf,
+        x_q_ref,
         y_e_ref,
         out_acc_ref,
         active_ids_ref,
@@ -1558,6 +1920,458 @@ def _ergo_replicated_vmem_moe_kernel(
         tk=tk,
         tn2=tn2,
         eps=eps,
+        q_block_size=q_block_size,
+        w4a8_mode=w4a8_mode,
+        fp8_dtype=fp8_dtype,
+    )
+
+
+def _build_sparse_vmem_chunks(
+    coeff: jax.Array,
+    top_k: int,
+    m_pad: int,
+    m_tile: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Pack active (expert, row-chunk) work items for 100%-dropless sparse-row VMEM MoE.
+
+    Each active expert with ``cnt`` routed tokens emits ``ceil(cnt / m_tile)``
+    chunks so overflow experts (>m_tile tokens) never drop a single token.
+    Returns ``(chunk_e [K], chunk_p [K, m_tile, m_pad] bf16, num_chunks [1])``.
+    """
+    num_tokens, e_cnt = coeff.shape
+    act_et = coeff.T != 0.0  # [E, T]
+    pos = jnp.cumsum(act_et.astype(jnp.int32), axis=1) - 1
+    cnt = jnp.sum(act_et.astype(jnp.int32), axis=1)
+    n_chk = (cnt + (m_tile - 1)) // m_tile
+    # Exact mathematical upper bound across all routing distributions (0 drops):
+    # sum_{cnt>0} ceil(cnt / m_tile) <= min(E * ceil(T / m_tile), E + T*min(K,E)//m_tile).
+    max_chunks = min(
+        e_cnt * ((num_tokens + m_tile - 1) // m_tile),
+        e_cnt + (num_tokens * min(top_k, e_cnt)) // m_tile,
+    )
+    chk_ends = jnp.cumsum(n_chk, dtype=jnp.int32)
+    total_chunks = chk_ends[-1]
+    k_iota = jnp.arange(max_chunks, dtype=jnp.int32)
+    valid_k = k_iota < total_chunks
+    e_of_k = jnp.clip(
+        jnp.searchsorted(chk_ends, k_iota, side="right"), 0, e_cnt - 1
+    )
+    chk_starts = chk_ends - n_chk
+    c_local = k_iota - chk_starts[e_of_k]
+
+    act_k = act_et[e_of_k] & valid_k[:, None]
+    pos_k = pos[e_of_k] - (c_local * m_tile)[:, None]
+    in_chunk = act_k & (pos_k >= 0) & (pos_k < m_tile)
+    safe_pos = jnp.where(in_chunk, pos_k, 0)
+    p_ktm = jax.nn.one_hot(safe_pos, m_tile, dtype=jnp.bfloat16) * in_chunk[
+        :, :, None
+    ].astype(jnp.bfloat16)
+    p_kmt = jnp.swapaxes(p_ktm, 1, 2)  # [K, m_tile, T]
+    if m_pad > num_tokens:
+        p_kmt = jnp.pad(p_kmt, ((0, 0), (0, 0), (0, m_pad - num_tokens)))
+    return e_of_k, p_kmt, total_chunks[None]
+
+
+def _run_sparse_row_vmem_moe_loop(
+    cnt: jax.Array,
+    chunk_e_ref: jax.Ref,
+    kept_step_ref: jax.Ref | None,
+    x_ref: jax.Ref,
+    coeff_ref: jax.Ref,
+    norm_scale_ref: jax.Ref,
+    p_ref: jax.Ref,
+    w1_hbm: jax.Ref,
+    s1_hbm: jax.Ref,
+    w2_hbm: jax.Ref,
+    s2_hbm: jax.Ref,
+    out_ref: jax.Ref,
+    w1_buf: jax.Ref,
+    s1_buf: jax.Ref,
+    w2_buf: jax.Ref,
+    s2_buf: jax.Ref,
+    x_tile_ref: jax.Ref,
+    x_q_ref: jax.Ref,
+    y_e_ref: jax.Ref,
+    out_acc_ref: jax.Ref,
+    sem_ref: jax.Ref,
+    *,
+    m: int,
+    m_tile: int,
+    h: int,
+    inter: int,
+    ib: int,
+    tk: int,
+    tn2: int,
+    eps: float,
+    q_block_size: int = 32,
+    w4a8_mode: str = "off",
+    fp8_dtype: jnp.dtype = jnp.float8_e5m2,
+) -> None:
+    """Shared double-buffered sparse-row VMEM MoE chunk loop (R=1 & R=2)."""
+    inv_h = 1.0 / float(h)
+    n_blocks = inter // ib
+    cross_chunk_prefetch = n_blocks % 2 == 0
+    ib_blocks = ib // q_block_size
+    expert_columns = lax.broadcasted_iota(jnp.int32, coeff_ref.shape, 1)
+
+    def _chunk_idx(i):
+        return kept_step_ref[i] if kept_step_ref is not None else i
+
+    def _block_copies(e, b_idx, slot):
+        ib_sl = pl.ds(b_idx * ib, ib)
+        s2_sl = pl.ds(b_idx * ib_blocks, ib_blocks)
+        return (
+            pltpu.make_async_copy(
+                w1_hbm.at[e, :, ib_sl], w1_buf.at[slot], sem_ref.at[slot, 0]
+            ),
+            pltpu.make_async_copy(
+                s1_hbm.at[e, :, ib_sl], s1_buf.at[slot], sem_ref.at[slot, 1]
+            ),
+            pltpu.make_async_copy(
+                w2_hbm.at[e, ib_sl, :], w2_buf.at[slot], sem_ref.at[slot, 2]
+            ),
+            pltpu.make_async_copy(
+                s2_hbm.at[e, s2_sl, :], s2_buf.at[slot], sem_ref.at[slot, 3]
+            ),
+        )
+
+    def _one_chunk(step, _):
+        ci = _chunk_idx(step)
+        e = chunk_e_ref[ci]
+        p_mat = p_ref[ci]  # [m_tile, m_p_pad] bf16
+        c_e = jnp.sum(
+            jnp.where(expert_columns == e, coeff_ref[...], 0.0),
+            axis=1,
+            keepdims=True,
+        )
+        if not cross_chunk_prefetch:
+            for c in _block_copies(e, 0, 0):
+                c.start()
+        # Hoisted bit-exact gather ONCE per chunk (not repeated per b_idx).
+        for k in range(0, h, tk):
+            k_sl = pl.ds(k, tk)
+            x_tile_ref[:, k_sl] = jnp.matmul(
+                p_mat, x_ref[:, k_sl], preferred_element_type=jnp.float32
+            ).astype(jnp.bfloat16)
+        x_q_scale = (
+            _prepare_x_fp8_vmem(
+                x_tile_ref, x_q_ref, m_act=m_tile, h=h, tk=tk, fp8_dtype=fp8_dtype
+            )
+            if (q_block_size >= 128 and w4a8_mode == "a8")
+            else None
+        )
+
+        sum_sq = jnp.zeros((m_tile, 1), dtype=jnp.float32)
+        for b_idx in range(n_blocks):
+            slot = b_idx & 1
+            if b_idx + 1 < n_blocks:
+                for c in _block_copies(e, b_idx + 1, slot ^ 1):
+                    c.start()
+            elif cross_chunk_prefetch:
+                e_next = chunk_e_ref[_chunk_idx(jnp.minimum(step + 1, cnt - 1))]
+                for c in _block_copies(e_next, 0, slot ^ 1):
+                    c.start()
+            for c in _block_copies(e, b_idx, slot):
+                c.wait()
+
+            sum_sq = _vmem_moe_block_step(
+                x_tile_ref,
+                x_q_ref,
+                x_q_scale,
+                w1_buf.at[slot],
+                s1_buf.at[slot],
+                w2_buf.at[slot],
+                s2_buf.at[slot],
+                y_e_ref,
+                sum_sq,
+                b_idx=b_idx,
+                n_blocks=n_blocks,
+                m_act=m_tile,
+                h=h,
+                ib=ib,
+                tk=tk,
+                tn2=tn2,
+                q_block_size=q_block_size,
+                w4a8_mode=w4a8_mode,
+                fp8_dtype=fp8_dtype,
+            )
+
+        # Per-expert FP32 RMSNorm on compact m_tile rows + bit-exact scatter-add.
+        rstd = lax.rsqrt(sum_sq * inv_h + eps)
+        p_t = p_mat[:, :m].T  # [m, m_tile] bf16
+        for n in range(0, h, tn2):
+            n_sl = pl.ds(n, tn2)
+            y_norm = (
+                y_e_ref[:, n_sl] * rstd * norm_scale_ref[pl.ds(e, 1), n_sl]
+            ).astype(jnp.bfloat16)
+            scattered = jnp.matmul(
+                p_t, y_norm, preferred_element_type=jnp.float32
+            )
+            out_acc_ref[:, n_sl] = out_acc_ref[:, n_sl] + scattered * c_e
+        return None
+
+    def _run_active():
+        out_acc_ref[...] = jnp.zeros((m, h), dtype=jnp.float32)
+        if cross_chunk_prefetch:
+            e0 = chunk_e_ref[_chunk_idx(jnp.int32(0))]
+            for c in _block_copies(e0, 0, 0):
+                c.start()
+        lax.fori_loop(0, cnt, _one_chunk, None)
+        if cross_chunk_prefetch:
+            e_last = chunk_e_ref[_chunk_idx(cnt - 1)]
+            for c in _block_copies(e_last, 0, 0):
+                c.wait()
+        out_ref[...] = out_acc_ref[...].astype(jnp.bfloat16)
+
+    def _run_empty():
+        out_ref[...] = jnp.zeros((m, h), dtype=jnp.bfloat16)
+
+    lax.cond(cnt > 0, _run_active, _run_empty)
+
+
+def _ergo_sparse_row_vmem_moe_kernel(
+    chunk_e_ref: jax.Ref,
+    num_chunks_ref: jax.Ref,
+    x_ref: jax.Ref,
+    coeff_ref: jax.Ref,
+    norm_scale_ref: jax.Ref,
+    p_ref: jax.Ref,
+    w1_hbm: jax.Ref,
+    s1_hbm: jax.Ref,
+    w2_hbm: jax.Ref,
+    s2_hbm: jax.Ref,
+    out_ref: jax.Ref,
+    w1_buf: jax.Ref,
+    s1_buf: jax.Ref,
+    w2_buf: jax.Ref,
+    s2_buf: jax.Ref,
+    x_tile_ref: jax.Ref,
+    x_q_ref: jax.Ref,
+    y_e_ref: jax.Ref,
+    out_acc_ref: jax.Ref,
+    sem_ref: jax.Ref,
+    *,
+    m: int,
+    m_tile: int,
+    h: int,
+    inter: int,
+    ib: int,
+    tk: int,
+    tn2: int,
+    eps: float,
+    q_block_size: int = 32,
+    w4a8_mode: str = "off",
+    fp8_dtype: jnp.dtype = jnp.float8_e5m2,
+) -> None:
+    """100%-dropless sparse-row VMEM MoE (K1, R=1) with hoisted x_tile_ref."""
+    _run_sparse_row_vmem_moe_loop(
+        num_chunks_ref[0],
+        chunk_e_ref,
+        None,
+        x_ref,
+        coeff_ref,
+        norm_scale_ref,
+        p_ref,
+        w1_hbm,
+        s1_hbm,
+        w2_hbm,
+        s2_hbm,
+        out_ref,
+        w1_buf,
+        s1_buf,
+        w2_buf,
+        s2_buf,
+        x_tile_ref,
+        x_q_ref,
+        y_e_ref,
+        out_acc_ref,
+        sem_ref,
+        m=m,
+        m_tile=m_tile,
+        h=h,
+        inter=inter,
+        ib=ib,
+        tk=tk,
+        tn2=tn2,
+        eps=eps,
+        q_block_size=q_block_size,
+        w4a8_mode=w4a8_mode,
+        fp8_dtype=fp8_dtype,
+    )
+
+
+def _ergo_replicated_sparse_row_vmem_moe_kernel(
+    chunk_e_ref: jax.Ref,
+    num_chunks_ref: jax.Ref,
+    global_active_ref: jax.Ref,
+    owners_flat_ref: jax.Ref,
+    rank_ref: jax.Ref,
+    x_ref: jax.Ref,
+    coeff_ref: jax.Ref,
+    norm_scale_ref: jax.Ref,
+    p_ref: jax.Ref,
+    w1_hbm: jax.Ref,
+    s1_hbm: jax.Ref,
+    w2_hbm: jax.Ref,
+    s2_hbm: jax.Ref,
+    out_ref: jax.Ref,
+    w1_buf: jax.Ref,
+    s1_buf: jax.Ref,
+    w2_buf: jax.Ref,
+    s2_buf: jax.Ref,
+    x_tile_ref: jax.Ref,
+    x_q_ref: jax.Ref,
+    y_e_ref: jax.Ref,
+    out_acc_ref: jax.Ref,
+    sem_ref: jax.Ref,
+    loads_ref: jax.Ref,
+    act_e_ref: jax.Ref,
+    act_k_ref: jax.Ref,
+    local_assigned_ref: jax.Ref,
+    kept_step_ref: jax.Ref,
+    *,
+    m: int,
+    m_tile: int,
+    h: int,
+    inter: int,
+    ib: int,
+    tk: int,
+    tn2: int,
+    eps: float,
+    ep_size: int,
+    n_prim: int,
+    r_cnt: int,
+    q_block_size: int = 32,
+    w4a8_mode: str = "off",
+    fp8_dtype: jnp.dtype = jnp.float8_e5m2,
+) -> None:
+    """In-kernel 0.6us SMEM 2-pass R-choice balancer + sparse-row VMEM MoE (K1, R>1)."""
+    e_tot = ep_size * n_prim
+    n_local = n_prim * r_cnt
+    my_rank = rank_ref[0]
+
+    def _zero_load(r, _):
+        loads_ref[r] = jnp.int32(0)
+        return None
+
+    def _zero_local(el, _):
+        local_assigned_ref[el] = jnp.int32(0)
+        return None
+
+    lax.fori_loop(0, ep_size, _zero_load, None)
+    lax.fori_loop(0, n_local, _zero_local, None)
+
+    def _pass1(e, n_act):
+        is_act = global_active_ref[e] != 0
+
+        @pl.when(is_act)
+        def _assign():
+            base = e * r_cnt
+            best_k = jnp.int32(0)
+            best_r = owners_flat_ref[base]
+            best_l = loads_ref[best_r]
+            for k in range(1, r_cnt):
+                rk = owners_flat_ref[base + k]
+                lk = loads_ref[rk]
+                take = lk < best_l
+                best_k = jnp.where(take, jnp.int32(k), best_k)
+                best_r = jnp.where(take, rk, best_r)
+                best_l = jnp.where(take, lk, best_l)
+            loads_ref[best_r] = best_l + jnp.int32(1)
+            act_e_ref[n_act] = e
+            act_k_ref[n_act] = best_k
+
+        return n_act + is_act.astype(jnp.int32)
+
+    n_act = lax.fori_loop(0, e_tot, _pass1, jnp.int32(0))
+
+    def _pass2(i, _):
+        e = act_e_ref[i]
+        ck = act_k_ref[i]
+        base = e * r_cnt
+        cr = owners_flat_ref[base + ck]
+        best_k = ck
+        best_r = cr
+        best_l = loads_ref[cr] - jnp.int32(1)
+        for k in range(r_cnt):
+            rk = owners_flat_ref[base + k]
+            lk = loads_ref[rk]
+            take = (jnp.int32(k) != ck) & (lk < best_l)
+            best_k = jnp.where(take, jnp.int32(k), best_k)
+            best_r = jnp.where(take, rk, best_r)
+            best_l = jnp.where(take, lk, best_l)
+
+        @pl.when(best_k != ck)
+        def _move():
+            loads_ref[cr] = loads_ref[cr] - jnp.int32(1)
+            loads_ref[best_r] = loads_ref[best_r] + jnp.int32(1)
+            act_k_ref[i] = best_k
+
+        return None
+
+    def _mark_mine(i, _):
+        e = act_e_ref[i]
+        ck = act_k_ref[i]
+        is_mine = owners_flat_ref[e * r_cnt + ck] == my_rank
+
+        @pl.when(is_mine)
+        def _rec():
+            local_assigned_ref[ck * n_prim + (e - (e // n_prim) * n_prim)] = jnp.int32(1)
+
+        return None
+
+    def _filter_chunks(k, keep):
+        is_mine = local_assigned_ref[chunk_e_ref[k]] != 0
+
+        @pl.when(is_mine)
+        def _keep():
+            kept_step_ref[keep] = k
+
+        return keep + is_mine.astype(jnp.int32)
+
+    def _balance_and_filter():
+        lax.fori_loop(0, n_act, _pass2, None)
+        lax.fori_loop(0, n_act, _mark_mine, None)
+        return lax.fori_loop(0, num_chunks_ref[0], _filter_chunks, jnp.int32(0))
+
+    cnt_mine = lax.cond(
+        (n_act > 0) & (num_chunks_ref[0] > 0),
+        _balance_and_filter,
+        lambda: jnp.int32(0),
+    )
+    _run_sparse_row_vmem_moe_loop(
+        cnt_mine,
+        chunk_e_ref,
+        kept_step_ref,
+        x_ref,
+        coeff_ref,
+        norm_scale_ref,
+        p_ref,
+        w1_hbm,
+        s1_hbm,
+        w2_hbm,
+        s2_hbm,
+        out_ref,
+        w1_buf,
+        s1_buf,
+        w2_buf,
+        s2_buf,
+        x_tile_ref,
+        x_q_ref,
+        y_e_ref,
+        out_acc_ref,
+        sem_ref,
+        m=m,
+        m_tile=m_tile,
+        h=h,
+        inter=inter,
+        ib=ib,
+        tk=tk,
+        tn2=tn2,
+        eps=eps,
+        q_block_size=q_block_size,
+        w4a8_mode=w4a8_mode,
+        fp8_dtype=fp8_dtype,
     )
 
 
@@ -1574,18 +2388,12 @@ def can_use_ergo_small_batch_vmem_moe(
     activation: str,
     rhs_quant_dtype: jnp.dtype | None,
 ) -> bool:
-    """Check whether Ergo small-batch VMEM MoE (T <= 16, MXFP8/MXFP4) applies."""
+    """Check whether Ergo small-batch VMEM MoE (MXFP8/MXFP4 or opt-in W4A8) applies."""
     if not _ERGO_SMALL_BATCH_VMEM_MOE:
         return False
     if activation != "relu2_no_mul" or expert_output_norm_scale is None:
         return False
     if w1_bias is not None or w2_bias is not None:
-        return False
-    if w1_scale is None or w2_scale is None:
-        return False
-    if w1_scale.dtype != jnp.uint8 or w2_scale.dtype != jnp.uint8:
-        return False
-    if w1_scale.ndim != 3 or w2_scale.ndim != 3:
         return False
     if hidden_states.dtype != jnp.bfloat16 or hidden_states.ndim != 2:
         return False
@@ -1603,24 +2411,51 @@ def can_use_ergo_small_batch_vmem_moe(
         return False
     if h % 1024 != 0 or inter % 1024 != 0:
         return False
-    if w1_scale.shape != (e, h // 32, inter) or w2_scale.shape != (e, inter // 32, h):
+    ib = min(_ERGO_VMEM_MOE_IB, inter)
+    if inter % ib != 0 or ib % 32 != 0:
         return False
+    tk = min(1024, h)
+    spec = _parse_ergo_vmem_scale_spec(
+        w1_scale,
+        w2_scale,
+        e=e,
+        h=h,
+        inter=inter,
+        ib=ib,
+        tk=tk,
+        w1_dtype=w1.dtype,
+        require_w4a8_enabled=True,
+    )
+    if spec is None:
+        return False
+    qbs, scale_dtype, _ = spec
     try:
         tpu_info = pltpu.get_tpu_info()
     except ValueError:
         return False
     w_bits = jax.dtypes.itemsize_bits(w1.dtype)
-    ib = min(_ERGO_VMEM_MOE_IB, inter)
-    if inter % ib != 0 or ib % 32 != 0:
-        return False
+    scale_bytes = jnp.dtype(scale_dtype).itemsize
     m_pad = max(16, -(-m // 16) * 16)
-    # 2-slot ring: 2 * (w1[H,ib] + w2[ib,H] + s1[H/32,ib] + s2[ib/32,H])
-    # + [E,H] f32 norm scale + per-row x/y/out_acc + 6 MB headroom.
+    m_tile = _ERGO_VMEM_MOE_SPARSE_ROW_TILE
+    use_sparse_row = (
+        _ERGO_VMEM_MOE_SPARSE_ROW
+        and m_tile >= 16
+        and m_tile % 16 == 0
+        and m_tile < m <= _ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS
+    )
+    w4a8_mode, _ = _resolve_ergo_vmem_w4a8_mode(m_tile if use_sparse_row else m_pad)
+    x_q_bytes = (m_tile if use_sparse_row else m_pad) * h if (qbs >= 128 and w4a8_mode == "a8") else 0
+    row_bytes = (
+        (m_pad * (h * 6) + m_tile * (h * 6))
+        if use_sparse_row
+        else m_pad * (h * 10)
+    )
     req = (
         2 * (h * ib + ib * h) * w_bits // 8
-        + 2 * ((h // 32) * ib + (ib // 32) * h)
+        + 2 * ((h // qbs) * ib + (ib // qbs) * h) * scale_bytes
         + e * h * 4
-        + m_pad * (h * 10)
+        + row_bytes
+        + x_q_bytes
         + 6 * 1024 * 1024
     )
     return req <= int(tpu_info.vmem_capacity_bytes * 0.85)
@@ -1642,7 +2477,7 @@ def ergo_small_batch_vmem_moe(
     ep_size: int = 1,
     my_ep_rank: jax.Array | None = None,
 ) -> jax.Array:
-    """Execute Ergo small-batch VMEM MoE (MXFP8/MXFP4) without permutation.
+    """Execute Ergo small-batch VMEM MoE (MXFP8/MXFP4 or opt-in W4A8) without permutation.
 
     When ``ep_num_replicas > 1``, ``local_ids`` must carry **global** expert IDs
     ``[0, ep_size * n_prim)`` (identical across all EP ranks), ``my_ep_rank``
@@ -1658,6 +2493,42 @@ def ergo_small_batch_vmem_moe(
     ib = min(_ERGO_VMEM_MOE_IB, inter)
     tk = min(1024, h)
     tn2 = min(1024, h)
+
+    spec = _parse_ergo_vmem_scale_spec(
+        w1_scale,
+        w2_scale,
+        e=experts,
+        h=h,
+        inter=inter,
+        ib=ib,
+        tk=tk,
+        w1_dtype=w1.dtype,
+        require_w4a8_enabled=False,
+    )
+    if spec is None:
+        raise ValueError(
+            f"Unsupported scale spec for ergo_small_batch_vmem_moe: "
+            f"w1_scale={w1_scale.shape}/{w1_scale.dtype}, w2_scale={w2_scale.shape}/{w2_scale.dtype}"
+        )
+    q_block_size, scale_dtype, is_4d_scale = spec
+    s1_in = w1_scale.squeeze(2) if is_4d_scale else w1_scale
+    s2_in = w2_scale.squeeze(2) if is_4d_scale else w2_scale
+
+    m_tile = _ERGO_VMEM_MOE_SPARSE_ROW_TILE
+    use_sparse_row = (
+        _ERGO_VMEM_MOE_SPARSE_ROW
+        and m_tile >= 16
+        and m_tile % 16 == 0
+        and m_tile < num_tokens <= _ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS
+    )
+    m_act = m_tile if use_sparse_row else m
+    w4a8_mode, fp8_dtype = _resolve_ergo_vmem_w4a8_mode(m_act)
+    if q_block_size >= 128 and w4a8_mode == "off":
+        w4a8_mode = "a8"
+    use_a8 = q_block_size >= 128 and w4a8_mode == "a8"
+    x_q_shape = (m_act, h) if use_a8 else (32, 128)
+    s1_buf_shape = (2, h // q_block_size, ib)
+    s2_buf_shape = (2, ib // q_block_size, h)
 
     x_pad = jnp.pad(hidden_states, ((0, m - num_tokens), (0, 0)))
     # 2D [E_pad, H] f32: E rows padded to sublane multiple of 8 for Mosaic VMEM
@@ -1691,14 +2562,86 @@ def ergo_small_batch_vmem_moe(
     ]
     base_scratch = [
         pltpu.VMEM((2, h, ib), w1.dtype),
-        pltpu.VMEM((2, h // 32, ib), jnp.uint8),
+        pltpu.VMEM(s1_buf_shape, scale_dtype),
         pltpu.VMEM((2, ib, h), w2.dtype),
-        pltpu.VMEM((2, ib // 32, h), jnp.uint8),
+        pltpu.VMEM(s2_buf_shape, scale_dtype),
+        pltpu.VMEM(x_q_shape, fp8_dtype),
         pltpu.VMEM((m, h), jnp.float32),
         pltpu.VMEM((m, h), jnp.float32),
         pltpu.SMEM((experts,), jnp.int32),
         pltpu.SemaphoreType.DMA((2, 4)),
     ]
+    mode_tag = f"_b{q_block_size}_{w4a8_mode}" if q_block_size >= 128 else ""
+
+    def _call_sparse_row(coeff_active: jax.Array, name_tag: str) -> jax.Array:
+        chunk_e, chunk_p, num_chunks = _build_sparse_vmem_chunks(
+            coeff_active, local_ids.shape[1], m_pad=m, m_tile=m_tile
+        )
+        m_p_pad = max(128, -(-m // 128) * 128)
+        chunk_p_pad = jnp.pad(
+            chunk_p, ((0, 0), (0, 0), (0, m_p_pad - m))
+        )
+        x_p_pad = jnp.pad(x_pad, ((0, m_p_pad - m), (0, 0)))
+        coeff_pad_sp = jnp.pad(
+            coeff_active, ((0, m - num_tokens), (0, e_pad - experts))
+        )
+        out_pad_sp = pl.pallas_call(
+            functools.partial(
+                _ergo_sparse_row_vmem_moe_kernel,
+                m=m,
+                m_tile=m_tile,
+                h=h,
+                inter=inter,
+                ib=ib,
+                tk=tk,
+                tn2=tn2,
+                eps=float(eps),
+                q_block_size=q_block_size,
+                w4a8_mode=w4a8_mode,
+                fp8_dtype=fp8_dtype,
+            ),
+            out_shape=jax.ShapeDtypeStruct((m, h), jnp.bfloat16),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=2,
+                in_specs=[
+                    pl.BlockSpec(memory_space=pltpu.VMEM),
+                    pl.BlockSpec(memory_space=pltpu.VMEM),
+                    pl.BlockSpec(memory_space=pltpu.VMEM),
+                    pl.BlockSpec(memory_space=pltpu.VMEM),
+                    pl.BlockSpec(memory_space=pltpu.HBM),
+                    pl.BlockSpec(memory_space=pltpu.HBM),
+                    pl.BlockSpec(memory_space=pltpu.HBM),
+                    pl.BlockSpec(memory_space=pltpu.HBM),
+                ],
+                out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+                scratch_shapes=[
+                    pltpu.VMEM((2, h, ib), w1.dtype),
+                    pltpu.VMEM(s1_buf_shape, scale_dtype),
+                    pltpu.VMEM((2, ib, h), w2.dtype),
+                    pltpu.VMEM(s2_buf_shape, scale_dtype),
+                    pltpu.VMEM((m_tile, h), jnp.bfloat16),
+                    pltpu.VMEM(x_q_shape, fp8_dtype),
+                    pltpu.VMEM((m_tile, h), jnp.float32),
+                    pltpu.VMEM((m, h), jnp.float32),
+                    pltpu.SemaphoreType.DMA((2, 4)),
+                ],
+            ),
+            compiler_params=compiler_params,
+            interpret=interpret,
+            name=name_tag,
+        )(
+            chunk_e,
+            num_chunks,
+            x_p_pad,
+            coeff_pad_sp,
+            norm_scale_2d,
+            chunk_p_pad,
+            w1,
+            s1_in,
+            w2,
+            s2_in,
+        )
+        return out_pad_sp[:num_tokens]
 
     if ep_num_replicas > 1:
         assert my_ep_rank is not None
@@ -1740,6 +2683,90 @@ def ergo_small_batch_vmem_moe(
             ),
             axis=(0, 1),
         ).astype(jnp.int32)
+        if use_sparse_row:
+            chunk_e, chunk_p, num_chunks = _build_sparse_vmem_chunks(
+                coeff, local_ids.shape[1], m_pad=m, m_tile=m_tile
+            )
+            max_chunks = chunk_e.shape[0]
+            m_p_pad = max(128, -(-m // 128) * 128)
+            chunk_p_pad = jnp.pad(
+                chunk_p, ((0, 0), (0, 0), (0, m_p_pad - m))
+            )
+            x_p_pad = jnp.pad(x_pad, ((0, m_p_pad - m), (0, 0)))
+            coeff_pad_sp = jnp.pad(
+                coeff, ((0, m - num_tokens), (0, e_pad - experts))
+            )
+            out_pad_sp = pl.pallas_call(
+                functools.partial(
+                    _ergo_replicated_sparse_row_vmem_moe_kernel,
+                    m=m,
+                    m_tile=m_tile,
+                    h=h,
+                    inter=inter,
+                    ib=ib,
+                    tk=tk,
+                    tn2=tn2,
+                    eps=float(eps),
+                    ep_size=ep_size,
+                    n_prim=n_prim,
+                    r_cnt=ep_num_replicas,
+                    q_block_size=q_block_size,
+                    w4a8_mode=w4a8_mode,
+                    fp8_dtype=fp8_dtype,
+                ),
+                out_shape=jax.ShapeDtypeStruct((m, h), jnp.bfloat16),
+                grid_spec=pltpu.PrefetchScalarGridSpec(
+                    num_scalar_prefetch=5,
+                    in_specs=[
+                        pl.BlockSpec(memory_space=pltpu.VMEM),
+                        pl.BlockSpec(memory_space=pltpu.VMEM),
+                        pl.BlockSpec(memory_space=pltpu.VMEM),
+                        pl.BlockSpec(memory_space=pltpu.VMEM),
+                        pl.BlockSpec(memory_space=pltpu.HBM),
+                        pl.BlockSpec(memory_space=pltpu.HBM),
+                        pl.BlockSpec(memory_space=pltpu.HBM),
+                        pl.BlockSpec(memory_space=pltpu.HBM),
+                    ],
+                    out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+                    scratch_shapes=[
+                        pltpu.VMEM((2, h, ib), w1.dtype),
+                        pltpu.VMEM(s1_buf_shape, scale_dtype),
+                        pltpu.VMEM((2, ib, h), w2.dtype),
+                        pltpu.VMEM(s2_buf_shape, scale_dtype),
+                        pltpu.VMEM((m_tile, h), jnp.bfloat16),
+                        pltpu.VMEM(x_q_shape, fp8_dtype),
+                        pltpu.VMEM((m_tile, h), jnp.float32),
+                        pltpu.VMEM((m, h), jnp.float32),
+                        pltpu.SemaphoreType.DMA((2, 4)),
+                        pltpu.SMEM((ep_size,), jnp.int32),
+                        pltpu.SMEM((e_tot,), jnp.int32),
+                        pltpu.SMEM((e_tot,), jnp.int32),
+                        pltpu.SMEM((experts,), jnp.int32),
+                        pltpu.SMEM((max_chunks,), jnp.int32),
+                    ],
+                ),
+                compiler_params=compiler_params,
+                interpret=interpret,
+                name=(
+                    f"ergo_rep_sparse_vmem_moe_r{ep_num_replicas}_ep{ep_size}"
+                    f"_e{experts}_h{h}_i{inter}_mt{m_tile}{mode_tag}"
+                ),
+            )(
+                chunk_e,
+                num_chunks,
+                global_active,
+                owners_flat,
+                rank_1d,
+                x_p_pad,
+                coeff_pad_sp,
+                norm_scale_2d,
+                chunk_p_pad,
+                w1,
+                s1_in,
+                w2,
+                s2_in,
+            )
+            return out_pad_sp[:num_tokens]
         coeff_pad = jnp.pad(coeff, ((0, m - num_tokens), (0, e_pad - experts)))
         out_pad = pl.pallas_call(
             functools.partial(
@@ -1754,6 +2781,9 @@ def ergo_small_batch_vmem_moe(
                 ep_size=ep_size,
                 n_prim=n_prim,
                 r_cnt=ep_num_replicas,
+                q_block_size=q_block_size,
+                w4a8_mode=w4a8_mode,
+                fp8_dtype=fp8_dtype,
             ),
             out_shape=jax.ShapeDtypeStruct((m, h), jnp.bfloat16),
             grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -1771,7 +2801,7 @@ def ergo_small_batch_vmem_moe(
             interpret=interpret,
             name=(
                 f"ergo_rep_vmem_moe_r{ep_num_replicas}_ep{ep_size}"
-                f"_e{experts}_h{h}_i{inter}"
+                f"_e{experts}_h{h}_i{inter}{mode_tag}"
             ),
         )(
             global_active,
@@ -1781,9 +2811,9 @@ def ergo_small_batch_vmem_moe(
             coeff_pad,
             norm_scale_2d,
             w1,
-            w1_scale,
+            s1_in,
             w2,
-            w2_scale,
+            s2_in,
         )
         return out_pad[:num_tokens]
 
@@ -1792,6 +2822,11 @@ def ergo_small_batch_vmem_moe(
     safe_w = jnp.where(valid, topk_weights.astype(jnp.float32), 0.0)
     onehot = jax.nn.one_hot(safe_ids, experts, dtype=jnp.float32)
     coeff = (onehot * safe_w[..., None]).sum(axis=1)  # [num_tokens, experts]
+    if use_sparse_row:
+        return _call_sparse_row(
+            coeff,
+            f"ergo_sparse_vmem_moe_e{experts}_h{h}_i{inter}_mt{m_tile}{mode_tag}",
+        )
     active = jnp.any(
         valid[:, :, None]
         & (safe_ids[:, :, None] == jnp.arange(experts, dtype=jnp.int32)[None, None, :]),
@@ -1810,6 +2845,9 @@ def ergo_small_batch_vmem_moe(
             tk=tk,
             tn2=tn2,
             eps=float(eps),
+            q_block_size=q_block_size,
+            w4a8_mode=w4a8_mode,
+            fp8_dtype=fp8_dtype,
         ),
         out_shape=jax.ShapeDtypeStruct((m, h), jnp.bfloat16),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -1820,8 +2858,8 @@ def ergo_small_batch_vmem_moe(
         ),
         compiler_params=compiler_params,
         interpret=interpret,
-        name=f"ergo_small_batch_vmem_moe_e{experts}_h{h}_i{inter}",
-    )(active, x_pad, coeff_pad, norm_scale_2d, w1, w1_scale, w2, w2_scale)
+        name=f"ergo_small_batch_vmem_moe_e{experts}_h{h}_i{inter}{mode_tag}",
+    )(active, x_pad, coeff_pad, norm_scale_2d, w1, s1_in, w2, s2_in)
     return out_pad[:num_tokens]
 
 

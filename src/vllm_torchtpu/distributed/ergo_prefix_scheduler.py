@@ -155,6 +155,21 @@ class ErgoPrefixScheduler(AsyncScheduler):
         self._paw_max_wait_s = max(
             0.0, _env_float("TPU_SCHED_PAW_MAX_WAIT_S", 4.0)
         )
+        # SLA-budgeted decode-first gate (#601/#602): while active decoders
+        # exist and a prefill request's wait time is below PREFILL_DEFER_MAX_S,
+        # emit pure-decode steps (0 prefill tokens) so sibling fan-out bursts
+        # don't crush intvty.p90; once wait >= PREFILL_DEFER_MAX_S, admit
+        # immediately to stay strictly below p90 TTFT < 10s SLA.
+        self._prefill_defer_max_s = max(
+            0.0, _env_float("TPU_SCHED_PREFILL_DEFER_MAX_S", 0.0)
+        )
+        self._prefill_defer_min_decoders = max(
+            1, _env_int("TPU_SCHED_PREFILL_DEFER_MIN_DECODERS", 1)
+        )
+        self._prefill_defer_min_tokens = max(
+            1, _env_int("TPU_SCHED_PREFILL_DEFER_MIN_TOKENS", 256)
+        )
+        self._prefill_defer_count: int = 0
 
         self._step_wall_time: float = 0.0
         self._step_num_decoding: int = 0
@@ -172,7 +187,8 @@ class ErgoPrefixScheduler(AsyncScheduler):
             "ErgoPrefixScheduler ACTIVE (window=%d, sort_waiting=%s, "
             "srpf_running=%s, cold_chunk_cap=%d, cold_threshold=%d, "
             "cold_min_decoders=%d, step_total_cap=%d, finish_steps=%d@%d, "
-            "aging=%g tok/s, max_wait=%gs, kv_prefetch=%d@reserve=%d)",
+            "aging=%g tok/s, max_wait=%gs, prefill_defer=%gs(min_dec=%d,min_tok=%d), "
+            "kv_prefetch=%d@reserve=%d)",
             self._paw_window,
             self._paw_sort_waiting,
             self._srpf_running,
@@ -184,6 +200,9 @@ class ErgoPrefixScheduler(AsyncScheduler):
             self._finish_decode_max_defer,
             self._paw_aging_tok_per_s,
             self._paw_max_wait_s,
+            self._prefill_defer_max_s,
+            self._prefill_defer_min_decoders,
+            self._prefill_defer_min_tokens,
             self._kv_prefetch_n,
             self._kv_prefetch_reserve,
         )
@@ -572,6 +591,20 @@ class ErgoPrefixScheduler(AsyncScheduler):
         already_scheduled = self._step_decode_tokens + prior_prefill
         block_size = self._get_block_size()
 
+        # SLA-budgeted decode-first gate (#601/#602): emit pure-decode steps
+        # while active decoders exist and this prefill is still well inside
+        # its TTFT SLA budget (wait_s < PREFILL_DEFER_MAX_S).
+        wait_s = self._wait_seconds(request, self._step_wall_time)
+        if (
+            getattr(self, "_prefill_defer_max_s", 0.0) > 0.0
+            and self._step_num_decoding >= getattr(self, "_prefill_defer_min_decoders", 1)
+            and getattr(request, "num_preemptions", 0) == 0
+            and wait_s < self._prefill_defer_max_s
+            and max(num_new_tokens, rem) >= getattr(self, "_prefill_defer_min_tokens", 256)
+        ):
+            self._prefill_defer_count = getattr(self, "_prefill_defer_count", 0) + 1
+            return 0
+
         # Near-finish decode protection: briefly defer large prefills so
         # decoders within a few steps of max_tokens can free KV immediately.
         if (
@@ -599,7 +632,6 @@ class ErgoPrefixScheduler(AsyncScheduler):
             num_new_tokens = min(num_new_tokens, rem_step)
 
         # Single cold-prefill chunk cap when enough decoders are active.
-        wait_s = self._wait_seconds(request, self._step_wall_time)
         exempt = self._paw_max_wait_s > 0.0 and wait_s >= self._paw_max_wait_s
         if (
             not exempt
@@ -608,6 +640,16 @@ class ErgoPrefixScheduler(AsyncScheduler):
             and (rem >= self._cold_threshold or num_new_tokens > self._cold_chunk_cap)
         ):
             allowed = self._cold_chunk_cap - already_scheduled
+            # With block_size=512 (HND / Raiden), never starve the first prefill
+            # in a step down to 0 tokens when 1 block fits within step_total_cap.
+            if not has_prior_prefill and allowed < block_size:
+                step_cap = (
+                    self._step_total_cap
+                    if self._step_total_cap > 0
+                    else already_scheduled + num_new_tokens
+                )
+                if already_scheduled + block_size <= step_cap:
+                    allowed = block_size
             if allowed <= 0:
                 return 0
             # Align partial chunks down to block_size when not finishing prompt.

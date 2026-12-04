@@ -69,12 +69,18 @@ class TPUErgoConfig(VerifyAndUpdateConfig):
         parallel = vllm_config.parallel_config
         if parallel.pipeline_parallel_size != 1:
             raise ValueError("Ergo on TPU requires pipeline_parallel_size=1.")
-        if (
-            parallel.prefill_context_parallel_size != 1
-            or parallel.decode_context_parallel_size != 1
+        allow_dcp = os.environ.get("ERGO_ALLOW_DCP", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        if parallel.prefill_context_parallel_size != 1 or (
+            parallel.decode_context_parallel_size != 1 and not allow_dcp
         ):
             raise ValueError(
-                "Ergo on TPU does not support prefill/decode context parallelism yet."
+                "Ergo on TPU does not support prefill/decode context parallelism yet "
+                "(set ERGO_ALLOW_DCP=1 to opt into experimental DCP)."
             )
         if parallel.enable_eplb:
             raise ValueError("Ergo on TPU does not support EPLB yet.")

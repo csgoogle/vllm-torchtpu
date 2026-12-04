@@ -117,3 +117,9 @@ def test_dispatch_form_for_ergo_hidden():
     assert ar.dispatch_form_for(36, HIDDEN, 2, 8) == "hier_2stage"
     assert ar.dispatch_form_for(72, HIDDEN, 2, 8) == "hier_2stage"
     assert ar.dispatch_form_for(128, HIDDEN, 2, 8) == "hier_2stage"
+    # 16-core TPU v7x 2x2x2: hier_2stage (2x8) wins T=9..144
+    assert ar.dispatch_form_for(1, HIDDEN, 2, 16) == "oneshot"
+    assert ar.dispatch_form_for(9, HIDDEN, 2, 16) == "hier_2stage"
+    assert ar.dispatch_form_for(18, HIDDEN, 2, 16) == "hier_2stage"
+    assert ar.dispatch_form_for(72, HIDDEN, 2, 16) == "hier_2stage"
+    assert ar.dispatch_form_for(144, HIDDEN, 2, 16) == "hier_2stage"

@@ -1332,7 +1332,9 @@ class DSparkProposer(DFlashProposer):
             * num_tokens_per_req
         )
         request_distribution = torch.tensor(
-            [0, 0, actual_num_reqs], dtype=torch.int32, device=runner.device
+            self._draft_request_distribution(actual_num_reqs),
+            dtype=torch.int32,
+            device=runner.device,
         )
         per_layer_attn_metadata = self._build_attn_metadata_for_draft(
             num_reqs=actual_num_reqs,
@@ -1415,7 +1417,9 @@ class DSparkProposer(DFlashProposer):
             * num_tokens_per_req
         )
         request_distribution = torch.tensor(
-            [0, 0, actual_num_reqs], dtype=torch.int32, device=runner.device
+            self._draft_request_distribution(actual_num_reqs),
+            dtype=torch.int32,
+            device=runner.device,
         )
         per_layer_attn_metadata = self._build_attn_metadata_for_draft(
             num_reqs=actual_num_reqs,

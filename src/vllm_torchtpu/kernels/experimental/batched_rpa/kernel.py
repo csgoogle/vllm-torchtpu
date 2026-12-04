@@ -195,7 +195,8 @@ def get_scale_factors(
     # In QK multiplication, we always scale after the qk matmul, so we can
     # unify per-token and per-tensor scaling by broadcasting the scale factor
     # to the head dimension outside of the flash attention kernel.
-    k_scale = k_scale.reshape(b, num_heads, cfgs.bkv_sz)
+    s_dim = k.shape[-1]
+    k_scale = k_scale.reshape(b, num_heads, s_dim)
     # To match the accumulation dtype of qk.
     k_scale = k_scale.astype(jnp.float32)
     # Add a new dimension for the head dimension.
@@ -206,7 +207,7 @@ def get_scale_factors(
     # per-token scaling) so we can NOT unify per-token and per-tensor scaling,
     # so we broadcast the scale factor along the head dimension inside the
     # flash attention kernel itself and do not do so here.
-    v_scale = v_scale.reshape(b, num_heads, cfgs.bkv_sz)
+    v_scale = v_scale.reshape(b, num_heads, s_dim)
 
     k = k[:, :, : cfgs.compute_kv_head_dim, :]
     v = v[:, :, : cfgs.compute_kv_head_dim, :]
@@ -374,6 +375,7 @@ def generate_mask(
     bq_start: int,
     step_meta: ComputeMetadata,
     cfgs: configs.RpaConfigs,
+    kv_offset: int | jax.Array = 0,
 ) -> jax.Array:
     """Generates causal, sliding window, and attention scope mask for QK computation."""
     b, k_heads, tq, s = shape
@@ -390,20 +392,24 @@ def generate_mask(
         # break down a computational steps into following equations to separate out
         # scalar and vector compute.
         # q_len = q_iota + (bq_start + processed_q_len)
-        # kv_len = kv_iota + processed_kv_len
+        # kv_len = kv_iota + kv_offset + processed_kv_len
         # Step 1: We already preprocessed causal_offset
-        #   causal_offset = kv_len - q_len
+        #   causal_offset = processed_kv_len - processed_q_len
         # Step 2
-        #   offset = causal_offset - bq_start
-        offset = step_meta.causal_offset[b_idx] - bq_start
+        #   offset = causal_offset - bq_start + kv_offset
+        offset = step_meta.causal_offset[b_idx] - bq_start + kv_offset
         mask_b = q_kv_diff >= offset
         if (sliding_window := cfgs.model.sliding_window) is not None:
             mask_b = jnp.logical_and(mask_b, q_kv_diff < sliding_window + offset)
 
         if step_meta.local_k_start is not None:
-            mask_b = jnp.logical_and(mask_b, kv_iota >= step_meta.local_k_start[b_idx])
+            mask_b = jnp.logical_and(
+                mask_b, kv_iota >= step_meta.local_k_start[b_idx] - kv_offset
+            )
         if step_meta.local_k_end is not None:
-            mask_b = jnp.logical_and(mask_b, kv_iota < step_meta.local_k_end[b_idx])
+            mask_b = jnp.logical_and(
+                mask_b, kv_iota < step_meta.local_k_end[b_idx] - kv_offset
+            )
 
         masks.append(mask_b)
 
@@ -516,6 +522,178 @@ def rpa_body(
         cfgs.aligned_q_head_dim,
     )
     q = q[..., : cfgs.compute_kv_head_dim]
+
+    # K2b sub-tiled SEQ_ALONG_LANE decode path: streams large HBM tiles
+    # (bkv_sz = 16384..32768) while bounding VMEM->VREG live state to bkv_c_sz
+    # tokens per sub-tile, skipping empty trailing sub-tiles and bypassing
+    # mask_invalid_v + generate_mask on unmasked interior sub-tiles.
+    if (
+        cfgs.batch_size == 1
+        and cfgs.bkv_c_sz < cfgs.bkv_sz
+        and cfgs.bq_c_sz == cfgs.bq_sz
+        and cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE
+    ):
+        bkv_c_sz = cfgs.bkv_c_sz
+        num_bkv_c = cfgs.bkv_sz // bkv_c_sz
+        pack_dim = cfgs.aligned_kv_head_dim // cfgs.serve.packing_kv
+        target_shape = (-1, cfgs.kv_vmem_lanes)
+        bkv_valid_len = (
+            stitch_meta.bkv_sz_frm_cache[0] + stitch_meta.bkv_sz_frm_new[0]
+        )
+        eff_valid_end = bkv_valid_len
+        if step_meta.local_k_end is not None:
+            eff_valid_end = jnp.minimum(eff_valid_end, step_meta.local_k_end[0])
+        can_skip_mask_static = (
+            cfgs.model.sliding_window is None and step_meta.local_k_start is None
+        )
+        sub_token_iota = (
+            lax.broadcasted_iota(jnp.int32, (pack_dim, bkv_c_sz), 1)
+            if cfgs.serve.mask_invalid_v
+            else None
+        )
+
+        @pl.loop(0, num_bkv_c)
+        def _bkv_subtile_loop(c_idx):
+            c_start = c_idx * bkv_c_sz
+            has_work = jnp.logical_or(c_idx == 0, c_start < eff_valid_end)
+
+            @pl.when(has_work)
+            def _do_subtile():
+                def _run_subtile(masked: bool):
+                    valid = (
+                        _compute_valid_kv_mask(
+                            sub_token_iota + c_start, 0, stitch_meta, step_meta
+                        )
+                        if (masked and sub_token_iota is not None)
+                        else None
+                    )
+                    ks = []
+                    vs = []
+                    for kv_head in range(cfgs.model.num_kv_heads):
+                        k_slice = kv_in_vref.at[0, kv_head * 2].bitcast(jnp.uint32)
+                        v_slice = kv_in_vref.at[0, kv_head * 2 + 1].bitcast(jnp.uint32)
+                        k_head_u32 = utils.strided_load_cols(
+                            k_slice.reshape(target_shape),
+                            0,
+                            pack_dim,
+                            c_start,
+                            bkv_c_sz,
+                        )
+                        v_head_u32 = utils.strided_load_cols(
+                            v_slice.reshape(target_shape),
+                            0,
+                            pack_dim,
+                            c_start,
+                            bkv_c_sz,
+                        )
+                        if valid is not None:
+                            v_head_u32 = jnp.where(
+                                valid, v_head_u32, jnp.zeros_like(v_head_u32)
+                            )
+                        if cfgs.serve.dtype_kv == jnp.uint8:
+                            fp4 = jnp.float4_e2m1fn
+                            ks.append(pltpu.bitcast(k_head_u32, fp4))
+                            vs.append(pltpu.bitcast(v_head_u32, fp4))
+                        else:
+                            k_head = pltpu.bitcast(
+                                k_head_u32, cfgs.serve.dtype_kv
+                            ).reshape(cfgs.aligned_kv_head_dim, bkv_c_sz)
+                            v_head = pltpu.bitcast(
+                                v_head_u32, cfgs.serve.dtype_kv
+                            ).reshape(cfgs.aligned_kv_head_dim, bkv_c_sz)
+                            ks.append(k_head)
+                            vs.append(v_head)
+
+                    k_sub = jnp.stack(ks, axis=0)[None]
+                    v_sub = jnp.stack(vs, axis=0)[None]
+                    k_sub, v_sub, k_scale, v_scale = get_scale_factors(
+                        k_sub, v_sub, cfgs=cfgs
+                    )
+                    custom_mask = (
+                        generate_mask(
+                            shape=(
+                                1,
+                                cfgs.model.num_kv_heads,
+                                q.shape[2],
+                                bkv_c_sz,
+                            ),
+                            bq_start=0,
+                            step_meta=step_meta,
+                            cfgs=cfgs,
+                            kv_offset=c_start,
+                        )
+                        if masked
+                        else None
+                    )
+                    m_val = m_scratch_ref[...]
+                    l_val = l_scratch_ref[...]
+                    acc_val = acc_scratch_ref[...]
+                    p, alpha_list, _, _, m_carry, l_carry = (
+                        flash_attention.flash_attention_qk_softmax(
+                            step,
+                            q,
+                            k_sub,
+                            m_val,
+                            l_val,
+                            schedule_ref.is_last_k,
+                            custom_mask=custom_mask,
+                            cfgs=cfgs,
+                            bq_start=0,
+                            k_scale=k_scale,
+                            reset_on_last_k=False,
+                        )
+                    )
+                    _, o_carry = flash_attention.flash_attention_pv(
+                        p,
+                        v_sub,
+                        alpha_list,
+                        acc_val,
+                        step,
+                        schedule_ref.is_last_k,
+                        cfgs=cfgs,
+                        v_scale=v_scale,
+                        reset_on_last_k=False,
+                    )
+                    m_scratch_ref[...] = m_carry
+                    l_scratch_ref[...] = l_carry
+                    acc_scratch_ref[...] = o_carry
+
+                if can_skip_mask_static:
+                    c_end = c_start + bkv_c_sz
+                    is_interior = jnp.logical_and(
+                        c_end <= eff_valid_end,
+                        step_meta.causal_offset[0] + c_end <= 0,
+                    )
+
+                    @pl.when(is_interior)
+                    def _run_unmasked():
+                        _run_subtile(False)
+
+                    @pl.when(jnp.logical_not(is_interior))
+                    def _run_masked():
+                        _run_subtile(True)
+                else:
+                    _run_subtile(True)
+
+        m_final = m_scratch_ref[...]
+        l_final = l_scratch_ref[...]
+        acc_final = acc_scratch_ref[...]
+        calculate_and_store_out(
+            step,
+            schedule_ref,
+            acc_final[None],
+            l_final[None],
+            m_final[None],
+            o_vref,
+            lse_o_vref,
+            cfgs=cfgs,
+        )
+        is_last = schedule_ref.is_last_k[step, 0] == 1
+        m_scratch_ref[...] = jnp.where(is_last, -jnp.inf, m_final)
+        if cfgs.fuse_accum:
+            l_scratch_ref[...] = jnp.where(is_last, 0.0, l_final)
+            acc_scratch_ref[...] = jnp.where(is_last, 0.0, acc_final)
+        return
 
     # We want to load k, v from (batch, bkv_sz, bkv_stride, kv_packing, d)
     # where bkv_stride ~= num_kv_heads * 2 // kv_packing
@@ -800,6 +978,8 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
     serve = cfgs.serve
     name = f"RPA{cfgs.mode.symbol}-{serve.kv_layout.symbol}-p{serve.page_size}"
     name += f"-b{cfgs.batch_size}-q{cfgs.bq_sz}-k{cfgs.bkv_sz}"
+    if cfgs.bkv_c_sz < cfgs.bkv_sz:
+        name += f"-kc{cfgs.bkv_c_sz}"
     if cfgs.model.sliding_window:
         name += f"-sw{cfgs.model.sliding_window}"
     return name

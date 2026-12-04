@@ -13,10 +13,12 @@
 # limitations under the License.
 """Wrapper for RPA kernel to match expected interface."""
 
+import os
 from typing import cast
 
 import jax
 import jax.numpy as jnp
+from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
@@ -27,6 +29,21 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import (
     schedule_cp,
     utils,
 )
+
+
+def _env_int(name: str, default: int = 0) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    return int(raw)
+
+
+def _skip_empty_pass_enabled() -> bool:
+    return os.environ.get("TPU_BATCHED_RPA_SKIP_EMPTY_PASS", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
 
 
 def prepare_inputs(
@@ -373,6 +390,8 @@ def calculate_block_sizes(
         max_batch_size: int,
         fixed_bq_sz: int | None = None,
         max_bkv_sz: int | None = None,
+        bkv_cap_override: int | None = None,
+        bkv_c_sz: int | None = None,
     ) -> configs.BlockSizes:
         """Loop through different block sizes to find the most optimal one."""
 
@@ -411,10 +430,11 @@ def calculate_block_sizes(
 
         # Step 2: Increase block sizes until the kernel is unable to fit into VMEM.
         max_seq_len = serve_cfgs.pages_per_seq * serve_cfgs.page_size
+        bkv_cap = 4096 if bkv_cap_override is None else bkv_cap_override
         while (
             calculate_vmem_usage(batch_size, bq_sz, bkv_sz) < capped_vmem_limit_bytes
             and bkv_sz <= max_seq_len
-            and bkv_sz <= 4096  # TEMP PATCH
+            and bkv_sz <= bkv_cap
         ):
             # Unless bq is a fixed value, we want to ensure bq size is the same as bkv
             # size. When using causal masking, if bq size is larger than bkv size,
@@ -440,6 +460,19 @@ def calculate_block_sizes(
         if bkv_sz == 0:
             raise ValueError("Cannot find block sizes that fit within VMEM limit.")
 
+        eff_bkv_c_sz: int | None = None
+        if (
+            bkv_c_sz is not None
+            and batch_size == 1
+            and 0 < bkv_c_sz < bkv_sz
+            and bkv_sz % bkv_c_sz == 0
+            and (
+                serve_cfgs.kv_layout != configs.KVLayout.SEQ_ALONG_LANE
+                or bkv_c_sz % 128 == 0
+            )
+        ):
+            eff_bkv_c_sz = bkv_c_sz
+
         # Step 3: Given current tile size, calculate compute tile size.
 
         # Threshold value based on hardware generation and precision.
@@ -459,21 +492,25 @@ def calculate_block_sizes(
         num_bq_c = 1
         last_valid_bq_c_sz = bq_c_sz = bq_sz
         bq_c_rem = 0
+        bkv_for_compute = eff_bkv_c_sz if eff_bkv_c_sz is not None else bkv_sz
 
-        while (
-            calculate_compute_buffer_time(batch_size, bq_c_sz, bkv_sz) > threshold
-            or bq_c_rem != 0
-        ) and num_bq_c < bq_sz:
-            if bq_c_rem == 0:
-                last_valid_bq_c_sz = bq_c_sz
-            num_bq_c += 1
-            bq_c_sz, bq_c_rem = divmod(bq_sz, num_bq_c)
+        if eff_bkv_c_sz is None or fixed_bq_sz is None:
+            while (
+                calculate_compute_buffer_time(batch_size, bq_c_sz, bkv_for_compute)
+                > threshold
+                or bq_c_rem != 0
+            ) and num_bq_c < bq_sz:
+                if bq_c_rem == 0:
+                    last_valid_bq_c_sz = bq_c_sz
+                num_bq_c += 1
+                bq_c_sz, bq_c_rem = divmod(bq_sz, num_bq_c)
 
         return configs.BlockSizes(
             bq_sz=bq_sz,
             bq_c_sz=last_valid_bq_c_sz,
             bkv_sz=bkv_sz,
             batch_size=batch_size,
+            bkv_c_sz=eff_bkv_c_sz,
         )
 
     # Fixed value based on experimental results.
@@ -484,6 +521,8 @@ def calculate_block_sizes(
     # bkv_sz past W // 2 mostly adds masked MXU rows and can exceed v7x VMEM on
     # short sliding windows (e.g. W=512 at q=9). Cap bkv_sz for W <= 4096.
     decode_max_bkv_sz: int | None = None
+    decode_bkv_cap_override: int | None = None
+    decode_bkv_c_sz: int | None = None
     if (
         tpu_info.generation == 7
         and model_cfgs.sliding_window is not None
@@ -494,9 +533,37 @@ def calculate_block_sizes(
             max(decode_bkv_stride, model_cfgs.sliding_window // 2),
             decode_bkv_stride,
         )
+    elif (
+        model_cfgs.sliding_window is None
+        and serve_cfgs.kv_layout == configs.KVLayout.SEQ_ALONG_LANE
+        and serve_cfgs.attention_scope != configs.AttentionScope.NEW_TOKENS_ONLY
+    ):
+        # Opt-in K2b global-NoPE decode tuning (applies to DCP=1 FULL and
+        # SH2 DCP=2 CACHE_ONLY; skips SWA and NEW_TOKENS_ONLY): streams 16K-32K
+        # KV tiles per HBM DMA with bkv_c_sz inner VMEM sub-tiling.
+        opt_bkv = _env_int("TPU_BATCHED_RPA_DECODE_BKV_SZ", 0)
+        if opt_bkv > 0:
+            decode_bkv_stride = utils.align_to(mxu_column_size, serve_cfgs.page_size)
+            opt_bkv = utils.align_to(opt_bkv, decode_bkv_stride)
+            decode_bkv_cap_override = opt_bkv
+            decode_max_bkv_sz = opt_bkv
+            opt_bs = _env_int("TPU_BATCHED_RPA_DECODE_BATCH_SIZE", 0)
+            if opt_bs > 0:
+                decode_batch_size = opt_bs
+            elif opt_bkv > 4096:
+                decode_batch_size = 1
+            opt_bkv_c = _env_int("TPU_BATCHED_RPA_DECODE_BKV_C_SZ", 0)
+            if opt_bkv_c > 0:
+                decode_bkv_c_sz = opt_bkv_c
+            elif opt_bkv > 4096 and decode_batch_size == 1:
+                decode_bkv_c_sz = 2048
 
     decode_block_sizes = find_best_block_sizes(
-        decode_batch_size, decode_query_size, max_bkv_sz=decode_max_bkv_sz
+        decode_batch_size,
+        decode_query_size,
+        max_bkv_sz=decode_max_bkv_sz,
+        bkv_cap_override=decode_bkv_cap_override,
+        bkv_c_sz=decode_bkv_c_sz,
     )
     prefill_block_sizes = find_best_block_sizes(prefill_batch_size)
 
@@ -575,6 +642,8 @@ def ragged_paged_attention(
     mask_invalid_v: bool | None = None,
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
     return_raw_output: bool = False,
+    precomputed_decode_schedule: schedule.RpaSchedule | None = None,
+    precomputed_mixed_schedule: schedule.RpaSchedule | None = None,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -876,17 +945,25 @@ def ragged_paged_attention(
             computer_cls = schedule.BaseMetadataComputer
             extra_scalars = ()
 
-        schedule_hbm = schedule.generate_rpa_metadata(
-            cu_q_lens,
-            q_offsets,
-            kv_cache_lens,
-            kv_new_lens,
-            distribution,
-            page_indices,
-            cfgs=cfgs,
-            computer_cls=computer_cls,
-            extra_scalars=extra_scalars,
+        precomputed = (
+            precomputed_decode_schedule
+            if mode == configs.RpaCase.DECODE
+            else precomputed_mixed_schedule
         )
+        if precomputed is not None:
+            schedule_hbm = precomputed
+        else:
+            schedule_hbm = schedule.generate_rpa_metadata(
+                cu_q_lens,
+                q_offsets,
+                kv_cache_lens,
+                kv_new_lens,
+                distribution,
+                page_indices,
+                cfgs=cfgs,
+                computer_cls=computer_cls,
+                extra_scalars=extra_scalars,
+            )
         result = kernel.rpa_kernel(
             cu_q_lens,
             q_offsets,
@@ -907,12 +984,26 @@ def ragged_paged_attention(
             lse_out = None
         return o_out, kv_out, lse_out
 
-    o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
-        configs.RpaCase.DECODE, q_hbm, kv_cache, lse_hbm_init
-    )
-    o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
-        configs.RpaCase.MIXED, o_hbm_alias_q_hbm, kv_cache, lse_hbm
-    )
+    if _skip_empty_pass_enabled():
+        o_hbm_alias_q_hbm, kv_cache, lse_hbm = lax.cond(
+            distribution[0] > 0,
+            lambda state: run_rpa_kernel(configs.RpaCase.DECODE, *state),
+            lambda state: state,
+            (q_hbm, kv_cache, lse_hbm_init),
+        )
+        o_hbm_alias_q_hbm, kv_cache, lse_hbm = lax.cond(
+            distribution[2] > distribution[0],
+            lambda state: run_rpa_kernel(configs.RpaCase.MIXED, *state),
+            lambda state: state,
+            (o_hbm_alias_q_hbm, kv_cache, lse_hbm),
+        )
+    else:
+        o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
+            configs.RpaCase.DECODE, q_hbm, kv_cache, lse_hbm_init
+        )
+        o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
+            configs.RpaCase.MIXED, o_hbm_alias_q_hbm, kv_cache, lse_hbm
+        )
 
     num_q_heads_per_kv_head = num_q_heads // num_kv_heads
     if return_raw_output:

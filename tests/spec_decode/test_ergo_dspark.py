@@ -3152,3 +3152,317 @@ def test_av_sync_mode_tpu_gates_on_dp1():
     assert "if (tp_size <= 1 or use_tpu_av_sync)" in src
     assert "self._tp_rank0_confidence_mask = torch.tensor(" in src
 
+
+def test_sh2_block_table_per_group_dcp_sharded(monkeypatch):
+    """SH2 per-layer DCP: MultiGroupBlockTable & KernelBlockTable honor per-group dcp_sharded."""
+    from types import SimpleNamespace
+    from vllm_torchtpu.runner.vllm_v1.worker import block_table as bt_mod
+    from vllm_torchtpu.runner.kernel_block_table import KernelBlockTable
+
+    fake_dcp = SimpleNamespace(world_size=2, rank_in_group=1)
+    monkeypatch.setattr(bt_mod, "get_dcp_group", lambda: fake_dcp)
+    monkeypatch.setattr(
+        bt_mod._COMPUTE_SLOT_MAPPING_KERNEL, "register_warmup", lambda **kw: None
+    )
+
+    mbt = bt_mod.MultiGroupBlockTable(
+        max_num_reqs=4,
+        max_num_batched_tokens=64,
+        pin_memory=False,
+        device=torch.device("cpu"),
+        block_sizes=[512, 512, 512],
+        max_num_blocks=[2048, 1024, 2048],
+        cp_kv_cache_interleave_size=512,
+        dcp_sharded=[False, True, False],
+    )
+    # Group 0 (SWA-512) & Group 2 (DSpark SW-32768): replicated (dcp_world_size=1, rank=0).
+    assert mbt.block_tables[0].dcp_sharded is False
+    assert mbt.block_tables[0].dcp_world_size == 1
+    assert mbt.block_tables[0].dcp_rank == 0
+    assert mbt.block_tables[2].dcp_sharded is False
+    assert mbt.block_tables[2].dcp_world_size == 1
+    assert mbt.block_tables[2].dcp_rank == 0
+    # Group 1 (NoPE global): DCP=2 sharded.
+    assert mbt.block_tables[1].dcp_sharded is True
+    assert mbt.block_tables[1].dcp_world_size == 2
+    assert mbt.block_tables[1].dcp_rank == 1
+
+    # KernelBlockTable preserves per-group dcp_sharded.
+    kbt_swa = KernelBlockTable.from_block_table(mbt.block_tables[0], 256)
+    kbt_nope = KernelBlockTable.from_block_table(mbt.block_tables[1], 256)
+    assert kbt_swa.dcp_sharded is False and kbt_swa.dcp_world_size == 1
+    assert kbt_nope.dcp_sharded is True and kbt_nope.dcp_world_size == 2
+
+    # Length mismatch fails loudly.
+    with pytest.raises(ValueError, match="dcp_sharded length"):
+        bt_mod.MultiGroupBlockTable(
+            max_num_reqs=4,
+            max_num_batched_tokens=64,
+            pin_memory=False,
+            device=torch.device("cpu"),
+            block_sizes=[512, 512],
+            max_num_blocks=[2048, 1024],
+            dcp_sharded=[False],
+        )
+
+
+def test_sh2_attention_impl_gates_dcp_on_sliding_window():
+    """SH2 per-layer DCP: SlidingWindowSpec sets dcp_sharded=False under DCP>1,
+    gpu_model_runner threads dcp_sharded to InputBatch, and attention.py gates DCP on sliding_window is None."""
+    import pathlib
+
+    root = pathlib.Path(__file__).resolve().parents[2]
+    kv_mgr_src = (root / "src/vllm_torchtpu/runner/kv_cache_manager.py").read_text()
+    assert "dcp_sharded=(" in kv_mgr_src
+    assert "decode_context_parallel_size" in kv_mgr_src
+
+    attn_src = (root / "src/vllm_torchtpu/layers/adapter/attention.py").read_text()
+    assert "and self.sliding_window is None" in attn_src
+
+    gmr_src = (root / "src/vllm_torchtpu/runner/vllm_v1/worker/gpu_model_runner.py").read_text()
+    assert 'dcp_sharded.append(bool(getattr(kv_cache_spec, "dcp_sharded", True)))' in gmr_src
+    assert "dcp_sharded=dcp_sharded," in gmr_src
+
+    gib_src = (root / "src/vllm_torchtpu/runner/vllm_v1/worker/gpu_input_batch.py").read_text()
+    assert "dcp_sharded: list[bool] | None = None," in gib_src
+    assert "dcp_sharded=dcp_sharded," in gib_src
+
+
+def test_rpad_v3_caps_bkv_for_sliding_window(monkeypatch):
+    """Verify RPA v3 RpaCase.DECODE caps bkv_sz/bkv_csz for sliding_window layers on v7x."""
+    import jax.numpy as jnp
+    from vllm_torchtpu.kernels.ragged_paged_attention.v3 import kernel as rpa_v3
+
+    monkeypatch.setattr(rpa_v3, "get_tpu_version", lambda: 7)
+    monkeypatch.delenv("TPU_RPA_MAX_BKV_SZ", raising=False)
+
+    # SWA-512 with page_size=512, 1M context (pages_per_seq=2048): must cap bkv to 1024 (not 32768).
+    sw_bs = rpa_v3.get_default_block_sizes(
+        jnp.bfloat16, jnp.float8_e4m3fn, 16, 2, 128, 512, 256, 32, 2048,
+        case=rpa_v3.RpaCase.DECODE, sliding_window=512,
+    )
+    assert sw_bs["bkv_sz"] == 1024 and sw_bs["bkv_csz"] == 1024
+
+    # Global NoPE (sliding_window=None): keeps full decode bkv heuristic (32768).
+    nope_bs = rpa_v3.get_default_block_sizes(
+        jnp.bfloat16, jnp.float8_e4m3fn, 16, 2, 128, 512, 256, 32, 2048,
+        case=rpa_v3.RpaCase.DECODE, sliding_window=None,
+    )
+    assert nope_bs["bkv_sz"] == 32768
+
+
+def test_dspark_draft_routes_to_batched_rpad():
+    """Verify DFlash/DSpark routes q_len==block_size draft blocks to RPAd ([N,N,N])
+    when all draft attention layers use PallasBatchedRPAAttentionBackendImpl with
+    decode_query_size >= block_size (avoiding 12-17x slower RPAm b=2 q=1024)."""
+    from types import SimpleNamespace
+    from vllm_torchtpu.layers.adapter.attention import (
+        PallasAttentionBackendImpl,
+        PallasBatchedRPAAttentionBackendImpl,
+    )
+    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+
+    def _make_proposer(impl_cls, decode_query_size, dcp_world_size=1):
+        impl = object.__new__(impl_cls)
+        impl.decode_query_size = decode_query_size
+        impl.dcp_world_size = dcp_world_size
+        layer = SimpleNamespace(self_attn=SimpleNamespace(attn=SimpleNamespace(impl=impl)))
+        p = object.__new__(DFlashProposer)
+        p.speculative_config = SimpleNamespace(num_speculative_tokens=7)
+        p.draft_model = SimpleNamespace(model=SimpleNamespace(layers=[layer, layer]))
+        return p
+
+    # CUSTOM batched RPA with decode_query_size=9 >= block_size=8 -> RPAd [N, N, N].
+    p_batched = _make_proposer(PallasBatchedRPAAttentionBackendImpl, decode_query_size=9)
+    assert p_batched._draft_uses_batched_decode_rpa() is True
+    assert p_batched._draft_request_distribution(16) == [16, 16, 16]
+
+    # RPA v3 (base PallasAttentionBackendImpl, decode_query_size=1) -> RPAm [0, 0, N].
+    p_v3 = _make_proposer(PallasAttentionBackendImpl, decode_query_size=1)
+    assert p_v3._draft_uses_batched_decode_rpa() is False
+    assert p_v3._draft_request_distribution(16) == [0, 0, 16]
+
+    # Batched RPA with decode_query_size < block_size or DCP>1 -> safe fallback [0, 0, N].
+    p_small = _make_proposer(PallasBatchedRPAAttentionBackendImpl, decode_query_size=4)
+    assert p_small._draft_request_distribution(8) == [0, 0, 8]
+    p_dcp = _make_proposer(PallasBatchedRPAAttentionBackendImpl, decode_query_size=9, dcp_world_size=2)
+    assert p_dcp._draft_request_distribution(8) == [0, 0, 8]
+
+
+def test_batched_rpa_k2b_block_sizes_and_scope_gating(monkeypatch):
+    """Verify opt-in K2b decode block sizes (`TPU_BATCHED_RPA_DECODE_BKV_SZ`)
+    raise decode bkv_sz + set bkv_c_sz only on global NoPE SEQ_ALONG_LANE
+    FULL/CACHE_ONLY layers, leaving SWA and NEW_TOKENS_ONLY untouched."""
+    from types import SimpleNamespace
+    import jax.numpy as jnp
+    from vllm_torchtpu.kernels.experimental.batched_rpa import configs, kernel, wrapper
+
+    fake_tpu_info = SimpleNamespace(
+        generation=7,
+        mxu_column_size=256,
+        num_lanes=128,
+        num_sublanes=8,
+        vmem_capacity_bytes=64 * 1024 * 1024,
+        smem_capacity_bytes=1024 * 1024,
+        hbm_bandwidth_bytes_per_second=3.7e12,
+        bf16_ops_per_second=1.155e15,
+        fp8_ops_per_second=2.3e15,
+    )
+    monkeypatch.setattr(wrapper.pltpu, "get_tpu_info", lambda: fake_tpu_info)
+    monkeypatch.setattr(configs.pltpu, "get_tpu_info", lambda: fake_tpu_info)
+
+    def _run(sliding_window, scope):
+        mcfg = configs.ModelConfigs(
+            num_q_heads=4,
+            num_kv_heads=1,
+            head_dim=128,
+            mask_value=-1e30,
+            sm_scale=128**-0.5,
+            sliding_window=sliding_window,
+        )
+        scfg = configs.ServingConfigs(
+            num_seqs=8,
+            page_size=512,
+            total_q_tokens=72,
+            num_page_indices=8 * 512,
+            dtype_q=jnp.bfloat16,
+            dtype_kv=jnp.float8_e4m3fn,
+            dtype_out=jnp.bfloat16,
+            kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+            decode_query_size=9,
+            attention_scope=scope,
+        )
+        dec, _ = wrapper.calculate_block_sizes(
+            mcfg, scfg, fake_tpu_info.vmem_capacity_bytes, decode_query_size=9
+        )
+        return dec, mcfg, scfg
+
+    # Default (env unset): unchanged 4096 cap, batch_size=8, no bkv_c_sz.
+    monkeypatch.delenv("TPU_BATCHED_RPA_DECODE_BKV_SZ", raising=False)
+    monkeypatch.delenv("TPU_BATCHED_RPA_DECODE_BKV_C_SZ", raising=False)
+    monkeypatch.delenv("TPU_BATCHED_RPA_DECODE_BATCH_SIZE", raising=False)
+    dec_def, _, _ = _run(None, configs.AttentionScope.FULL)
+    assert dec_def.bkv_sz <= 4096
+    assert dec_def.bkv_c_sz is None
+
+    # Opt-in K2b = 32768 -> applies to FULL and CACHE_ONLY global NoPE only.
+    monkeypatch.setenv("TPU_BATCHED_RPA_DECODE_BKV_SZ", "32768")
+    dec_full, mcfg, scfg = _run(None, configs.AttentionScope.FULL)
+    assert dec_full.batch_size == 1
+    assert dec_full.bkv_sz == 32768
+    assert dec_full.bkv_c_sz == 2048
+    assert dec_full.bq_sz == 9 and dec_full.bq_c_sz == 9
+    rcfg = configs.RpaConfigs(
+        block=dec_full,
+        model=mcfg,
+        serve=scfg,
+        mode=configs.RpaCase.DECODE,
+        vmem_limit_bytes=fake_tpu_info.vmem_capacity_bytes,
+    )
+    assert "-k32768-kc2048" in kernel.get_kernel_name(rcfg)
+
+    dec_cache, _, _ = _run(None, configs.AttentionScope.CACHE_ONLY)
+    assert dec_cache.batch_size == 1 and dec_cache.bkv_sz == 32768 and dec_cache.bkv_c_sz == 2048
+
+    # SWA-512, DSpark SW-32768, and DCP NEW_TOKENS_ONLY must NOT get 32K override.
+    dec_swa, _, _ = _run(512, configs.AttentionScope.FULL)
+    assert dec_swa.bkv_sz == 512 and dec_swa.bkv_c_sz is None
+    dec_dspark, _, _ = _run(32768, configs.AttentionScope.FULL)
+    assert dec_dspark.bkv_sz <= 4096 and dec_dspark.bkv_c_sz is None
+    dec_new, _, _ = _run(None, configs.AttentionScope.NEW_TOKENS_ONLY)
+    assert dec_new.bkv_sz <= 4096 and dec_new.bkv_c_sz is None
+
+
+def test_dspark_gumbel_and_block_rejection_exactness():
+    """Verify TP=16 sharded Gumbel-Max + online softmax matches stock inverse-CDF
+    draft_probs and preserves exact target p (top_p=0.99) under both standard
+    and Sun et al. block rejection sampling."""
+    import torch
+    from vllm_torchtpu.spec_decode.dspark import _stateless_gumbel, _categorical_sample_cdf
+    from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+        _random_rejection_sample_with_segment,
+    )
+
+    g = torch.Generator(device="cpu").manual_seed(0)
+    v_size, tp, k_steps, n_draws = 512, 16, 4, 25000
+    v_local = v_size // tp
+
+    base = torch.randn((k_steps, v_size), generator=g) * 0.4 - 5.0
+    for k in range(k_steps):
+        base[k, 10 + k] = 4.2
+        base[k, 100 + k] = 2.4
+        base[k, 300 + k] = 1.4
+    draft_logits = base.clone()
+    target_logits = base + torch.randn((k_steps, v_size), generator=g) * 0.4
+
+    p_raw = torch.softmax(target_logits, dim=-1)
+    q_raw = torch.softmax(draft_logits, dim=-1)
+    sp, si = torch.sort(p_raw, dim=-1, descending=True)
+    keep = (torch.cumsum(sp, dim=-1) - sp) < 0.99
+    p_topp = torch.zeros_like(p_raw)
+    for k in range(k_steps):
+        vals = sp[k][keep[k]]
+        p_topp[k, si[k][keep[k]]] = vals / vals.sum()
+    theo_pos0 = torch.minimum(p_topp[0], q_raw[0]).sum().item()
+
+    # TP=16 sharded Gumbel + online softmax (float32 exact check)
+    uniform_u = torch.rand((n_draws, k_steps), dtype=torch.float32, generator=g)
+    dt_gum = torch.zeros((n_draws, k_steps), dtype=torch.int64)
+    dp_gum = torch.zeros((n_draws, k_steps, v_size), dtype=torch.float32)
+    dp_cdf = torch.softmax(draft_logits, dim=-1).unsqueeze(0).expand(n_draws, -1, -1)
+    for step_idx in range(k_steps):
+        stats_l, exp_l, lmax_l = [], [], []
+        for r in range(tp):
+            s, e = r * v_local, (r + 1) * v_local
+            ll = draft_logits[step_idx, s:e].unsqueeze(0).expand(n_draws, v_local)
+            lmax, lidx = ll.max(dim=-1)
+            lexp = torch.exp(ll - lmax.unsqueeze(-1))
+            gids = torch.arange(s, e, dtype=torch.int32).unsqueeze(0)
+            gloc = _stateless_gumbel(uniform_u[:, step_idx : step_idx + 1], gids, step_idx)
+            lgmax, lgrel = (ll + gloc).max(dim=-1)
+            stats_l.append(
+                torch.stack([lmax, (lidx + s).float(), lexp.sum(-1), lgmax, (lgrel + s).float()], dim=-1)
+            )
+            exp_l.append(lexp)
+            lmax_l.append(lmax.unsqueeze(-1))
+        gathered = torch.stack(stats_l, dim=1)
+        m_rank = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
+        gmax = gathered[:, :, 0].gather(dim=-1, index=m_rank)
+        gsum = (gathered[:, :, 2] * torch.exp(gathered[:, :, 0] - gmax)).sum(-1, keepdim=True)
+        g_rank = gathered[:, :, 3].argmax(dim=-1, keepdim=True)
+        dt_gum[:, step_idx] = gathered[:, :, 4].gather(dim=-1, index=g_rank).squeeze(-1).long()
+        for r in range(tp):
+            s = r * v_local
+            dp_gum[:, step_idx, s : s + v_local] = exp_l[r] * torch.exp(lmax_l[r] - gmax) / gsum
+
+    assert (dp_gum - dp_cdf).abs().max().item() < 1e-6
+
+    fn = _random_rejection_sample_with_segment.__wrapped__
+    for block_verify in (False, True):
+        total = n_draws * k_steps
+        out = fn(
+            dt_gum.reshape(total),
+            target_logits.unsqueeze(0).expand(n_draws, k_steps, v_size).reshape(total, v_size),
+            torch.full((n_draws,), k_steps, dtype=torch.int32),
+            torch.zeros((n_draws,), dtype=torch.int32),
+            torch.arange(n_draws, dtype=torch.int32).repeat_interleave(k_steps),
+            torch.arange(k_steps, dtype=torch.int32).repeat(n_draws),
+            k_steps,
+            torch.ones((total, 1), dtype=torch.float32),
+            torch.full((total, 1), -1, dtype=torch.int32),
+            torch.full((total, 1), 0.99, dtype=torch.float32),
+            torch.rand((total,), dtype=torch.float32, generator=g),
+            torch.rand((total, 1), dtype=torch.float32, generator=g),
+            None, False, 0, True, dp_gum.reshape(total, v_size), False, True, block_verify,
+        )
+        acc_cnt = (out != -1).sum(dim=1) - 1
+        pos0 = (acc_cnt >= 1).float().mean().item()
+        emp_p0 = torch.bincount(out[:, 0].long(), minlength=v_size).float() / n_draws
+        tv0 = 0.5 * (emp_p0 - p_topp[0]).abs().sum().item()
+        assert abs(pos0 - theo_pos0) < 0.015, f"block={block_verify} pos0={pos0} theo={theo_pos0}"
+        assert tv0 < 0.025, f"block={block_verify} TV0={tv0}"
+
+
+
+
+

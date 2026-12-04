@@ -79,6 +79,7 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     promote_load_kmajor_mxfp4_to_fp8,
     quantize_native_fp4_kmajor,
     requant_load_kmajor_fp4,
+    requant_mxfp4_load_kmajor_fp4,
     resolve_activation_name,
 )
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
@@ -122,6 +123,22 @@ def _mxfp4_promote_fp8_block() -> int | None:
         return -1
     blk = int(val)
     return blk if blk > 0 else None
+
+
+def _vmem_moe_w4a8_requant_block() -> int | None:
+    """Opt-in block >= 128 MSE-optimal FP4 requant block for ``ERGO_VMEM_MOE_W4A8``.
+
+    Default ``0`` / unset keeps lossless block-32 MXFP4 unchanged.
+    """
+    raw = os.environ.get("ERGO_VMEM_MOE_W4A8", "0").strip().lower()
+    if not raw or raw in ("0", "false", "no", "off"):
+        return None
+    blk = int(os.environ.get("ERGO_VMEM_MOE_W4A8_BLOCK", "128"))
+    if blk < 128 or blk % 128 != 0:
+        raise ValueError(
+            f"ERGO_VMEM_MOE_W4A8_BLOCK must be a multiple of 128 (>= 128), got {blk}."
+        )
+    return blk
 
 
 _LAYER_ID_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
@@ -368,12 +385,21 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
             and _should_promote_layer_fp8(layer_name)
             else None
         )
+        w4a8_block = (
+            _vmem_moe_w4a8_requant_block()
+            if requant_block is None
+            and promote_fp8_block is None
+            and w13_scale_raw.dtype == torch.uint8
+            and w2_scale_raw.dtype == torch.uint8
+            else None
+        )
         # Compact 3D uint8 UE8M0 scales require num_blocks to be a multiple of
         # TPU uint8 sublane tiling (32 on v7x/v6e, 16 on v5) so gmm_v2 can tile
         # K without padding. Saves 4x scale HBM (~101.5 GB on Ergo) losslessly.
         can_compact = (
             requant_block is None
             and promote_fp8_block is None
+            and w4a8_block is None
             and _use_compact_mxfp4_scales()
             and w13_scale_raw.dtype == torch.uint8
             and w2_scale_raw.dtype == torch.uint8
@@ -411,6 +437,25 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
             )
             tag = "per-channel" if promote_fp8_block <= 0 else f"block-{promote_fp8_block}"
             mode = f"promoted E4M3 FP8 W8A8 ({tag}, lossless UE8M0 shift)"
+        elif w4a8_block is not None:
+            hidden = w13_packed.shape[-1] * 2
+            inter = w2_packed.shape[-1] * 2
+            if hidden % w4a8_block != 0 or inter % w4a8_block != 0:
+                raise ValueError(
+                    f"ERGO_VMEM_MOE_W4A8 requires hidden ({hidden}) and inter "
+                    f"({inter}) divisible by block ({w4a8_block})."
+                )
+            w13_weight, w13_scale_out = requant_mxfp4_load_kmajor_fp4(
+                fresh_buffer(w13_packed),
+                fresh_buffer(w13_scale_raw),
+                w4a8_block,
+            )
+            w2_weight, w2_scale_out = requant_mxfp4_load_kmajor_fp4(
+                fresh_buffer(w2_packed),
+                fresh_buffer(w2_scale_raw),
+                w4a8_block,
+            )
+            mode = f"native FP4 W4A8 MSE-requant block-{w4a8_block}"
         elif can_compact:
             w13_scale_out = fresh_buffer(w13_scale_raw.movedim(-1, 1).contiguous())
             w2_scale_out = fresh_buffer(w2_scale_raw.movedim(-1, 1).contiguous())

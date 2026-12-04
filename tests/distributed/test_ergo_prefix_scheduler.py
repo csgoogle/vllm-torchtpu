@@ -248,3 +248,49 @@ def test_max_async_load_reqs_caps_concurrent_remote_kv_loads():
     sched._inflight_prefills = {h0, h1}
     assert sched._inflight_prefill_reserved_blocks() == (1 << 30)
     assert sched._kv_load_cap_refusals == 1
+
+
+def test_sla_budgeted_decode_first_defers_fresh_prefill_then_admits():
+    sched = _make_sched()
+    sched._prefill_defer_max_s = 2.0
+    sched._prefill_defer_min_decoders = 1
+    sched._prefill_defer_min_tokens = 256
+    sched._prefill_defer_count = 0
+    sched._step_num_decoding = 1
+    sched._step_wall_time = 1001.0
+
+    # Fresh sibling prefill (waited 0.5s < 2.0s) is deferred -> pure decode step!
+    fresh_sib = _FakeReq("sib_fresh", 8192, num_computed=0, arrival_time=1000.5)
+    assert sched._cap_prefill_tokens(fresh_sib, 0, 2048) == 0
+    assert sched._prefill_defer_count == 1
+
+    # Once wait_s >= 2.0s, prefill is immediately admitted (protects p90 TTFT < 10s)
+    aged_sib = _FakeReq("sib_aged", 8192, num_computed=0, arrival_time=998.5)
+    assert sched._cap_prefill_tokens(aged_sib, 0, 2048) == 2048
+
+    # Preempted request is never deferred
+    preempted = _FakeReq(
+        "preempted", 8192, num_computed=0, arrival_time=1000.9, num_preemptions=1
+    )
+    assert sched._cap_prefill_tokens(preempted, 0, 2048) == 2048
+
+
+def test_cold_chunk_cap_never_starves_block_512_when_decoders_active():
+    sched = _make_sched(cold_chunk_cap=512, cold_min_decoders=1, cold_threshold=2048)
+    sched.cache_config = types.SimpleNamespace(block_size=512)
+    sched._step_num_decoding = 8
+    sched._step_decode_tokens = 72
+    r0 = _FakeReq("r0", 60000, num_computed=0, arrival_time=1000.5)
+    # First prefill gets 1 full 512-token block instead of 0 (which caused 4s stalls)
+    assert sched._cap_prefill_tokens(r0, 0, 2048) == 512
+
+    # At c=64 (576 decode tokens) with cold_chunk_cap=1024 and block_size=512:
+    sched2 = _make_sched(cold_chunk_cap=1024, cold_min_decoders=1, step_total_cap=2048)
+    sched2.cache_config = types.SimpleNamespace(block_size=512)
+    sched2._step_num_decoding = 64
+    sched2._step_decode_tokens = 576
+    assert sched2._cap_prefill_tokens(r0, 0, 2048) == 512
+    # Second prefill in the same step still respects step_total_cap / prior prefill
+    sched2._step_prefill_tokens_by_req[id(r0)] = 512
+    r1 = _FakeReq("r1", 60000, num_computed=0, arrival_time=1000.5)
+    assert sched2._cap_prefill_tokens(r1, 0, 2048) == 0

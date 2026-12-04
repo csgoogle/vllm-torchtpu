@@ -142,10 +142,10 @@ def prebuild() -> bool:
             len(ep_ranks),
         )
         return False
-    if cores != 8:
+    if cores not in (8, 16):
         logger.info(
-            "TPU_SMALL_ALL_REDUCE=1 skipped: optimized for 8-core single-host "
-            "TP=8 (got %d cores).",
+            "TPU_SMALL_ALL_REDUCE=1 skipped: optimized for 8c/16c TPU v7x "
+            "(got %d cores).",
             cores,
         )
         return False
