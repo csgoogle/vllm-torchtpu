@@ -4485,9 +4485,9 @@ def test_ergo_sparse_row_auto_tile_and_subtile(monkeypatch):
         72: (True, 16, 1024),
         128: (True, 32, 256),
         144: (True, 32, 256),
-        180: (True, 64, 256),
-        216: (True, 64, 256),
-        256: (True, 64, 256),
+        180: (True, 32, 256),
+        216: (True, 32, 256),
+        256: (True, 32, 256),
         288: (True, 64, 512),
         432: (True, 64, 512),
     }

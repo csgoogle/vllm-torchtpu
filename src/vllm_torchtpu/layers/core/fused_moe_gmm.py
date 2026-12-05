@@ -1054,7 +1054,8 @@ _ERGO_VMEM_MOE_SUBTILE = (
 # 100%-dropless sparse-row VMEM MoE (K1): packs each active expert's routed tokens
 # into compact mt-row chunks (looping ceil(cnt/mt) chunks on overflow) to eliminate
 # T=36..432 VREG spills and wasted zero-row GEMMs. Set "auto" / "0" for empirical
-# per-bucket tile selection on TPU v7x (16 for T<=72, 32 for 72<T<=144, 64 for T>144).
+# per-bucket tile selection on TPU v7x (16 for T<=72, 32 for 72<T<=256 [0-ULP
+# bit-exact across the full 4C frontier], 64 for T>256).
 _ERGO_VMEM_MOE_SPARSE_ROW = os.environ.get(
     "ERGO_VMEM_MOE_SPARSE_ROW", "1"
 ).strip().lower() not in ("", "0", "false", "no", "off")
@@ -1080,7 +1081,7 @@ def _resolve_ergo_sparse_row_tile(num_tokens: int) -> int:
         return _ERGO_VMEM_MOE_SPARSE_ROW_TILE
     if num_tokens <= 72:
         return 16
-    if num_tokens <= 144:
+    if num_tokens <= 256:
         return 32
     return 64
 
