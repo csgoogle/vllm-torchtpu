@@ -180,6 +180,7 @@ class ServingConfigs:
     return_lse: bool = False
     skip_kv_update: bool = False
     mask_invalid_v: bool | None = None
+    unmasked_interior_prefill: bool = False
 
     def __post_init__(self):
         if self.mask_invalid_v is None:

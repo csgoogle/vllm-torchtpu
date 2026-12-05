@@ -46,6 +46,16 @@ def _skip_empty_pass_enabled() -> bool:
     )
 
 
+def _unmasked_interior_prefill_enabled() -> bool:
+    return os.environ.get(
+        "TPU_BATCHED_RPA_UNMASKED_INTERIOR", "0"
+    ).strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
 def prepare_inputs(
     q: jax.Array,
     k: jax.Array,
@@ -620,6 +630,7 @@ def calculate_block_sizes(
         "mask_invalid_v",
         "return_raw_output",
         "skip_empty_pass",
+        "unmasked_interior_prefill",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -668,6 +679,7 @@ def _ragged_paged_attention_jit(
     precomputed_decode_schedule: schedule.RpaSchedule | None = None,
     precomputed_mixed_schedule: schedule.RpaSchedule | None = None,
     skip_empty_pass: bool = False,
+    unmasked_interior_prefill: bool = False,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -832,6 +844,7 @@ def _ragged_paged_attention_jit(
         return_lse=return_lse,
         skip_kv_update=skip_kv_update,
         mask_invalid_v=mask_invalid_v,
+        unmasked_interior_prefill=unmasked_interior_prefill,
     )
 
     if prepared_inputs is None:
@@ -1149,10 +1162,13 @@ def ragged_paged_attention(
     precomputed_decode_schedule: schedule.RpaSchedule | None = None,
     precomputed_mixed_schedule: schedule.RpaSchedule | None = None,
     skip_empty_pass: bool | None = None,
+    unmasked_interior_prefill: bool | None = None,
 ):
     """Experimental batched RPA wrapper resolving env block/skip configs outside jax.jit."""
     if skip_empty_pass is None:
         skip_empty_pass = _skip_empty_pass_enabled()
+    if unmasked_interior_prefill is None:
+        unmasked_interior_prefill = _unmasked_interior_prefill_enabled()
     # Resolve decode_block_sizes outside jax.jit so env overrides (e.g.
     # TPU_BATCHED_RPA_DECODE_BKV_SZ) cannot collide across JIT cache entries
     # when K2b knobs change between calls.
@@ -1257,4 +1273,5 @@ def ragged_paged_attention(
         precomputed_decode_schedule=precomputed_decode_schedule,
         precomputed_mixed_schedule=precomputed_mixed_schedule,
         skip_empty_pass=skip_empty_pass,
+        unmasked_interior_prefill=unmasked_interior_prefill,
     )

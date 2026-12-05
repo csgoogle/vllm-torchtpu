@@ -256,6 +256,54 @@ def _compute_valid_kv_mask(
     return valid
 
 
+def _is_interior_step(
+    stitch_meta: StitchMetadata,
+    step_meta: ComputeMetadata,
+    cfgs: configs.RpaConfigs,
+) -> jax.Array:
+    """Return scalar True iff every batch lane in this step is strictly interior.
+
+    When True, for every b_idx in [0, cfgs.batch_size):
+    - Every KV position in [0, cfgs.bkv_sz) is valid and inside the active
+      attention scope (and no lane is an s_idx == -1 padding slot, since invalid
+      slots have bkv_sz_frm_cache == bkv_sz_frm_new == 0 < cfgs.bkv_sz), so
+      ``_compute_valid_kv_mask`` is identically all-True.
+    - Every (q, k) pair across all bq_start chunks in [0, cfgs.bq_sz) satisfies
+      causal (q >= k), sliding window (q - k < sliding_window), and attention
+      scope ([local_k_start, local_k_end)), so ``generate_mask`` is identically
+      all-True.
+    """
+    is_interior = jnp.asarray(True)
+    for b_idx in range(cfgs.batch_size):
+        valid_len = (
+            stitch_meta.bkv_sz_frm_cache[b_idx]
+            + stitch_meta.bkv_sz_frm_new[b_idx]
+        )
+        lane_ok = valid_len >= cfgs.bkv_sz
+        # Causal: min(q_iota - kv_iota) = -(bkv_sz - 1) >= causal_offset - bq_start.
+        # Most restrictive bq_start is 0 => causal_offset + bkv_sz - 1 <= 0.
+        lane_ok = jnp.logical_and(
+            lane_ok, step_meta.causal_offset[b_idx] + cfgs.bkv_sz - 1 <= 0
+        )
+        if (sliding_window := cfgs.model.sliding_window) is not None:
+            # Sliding window: max(q_iota - kv_iota) < sliding_window + causal_offset - bq_start.
+            # Most restrictive bq_end is cfgs.bq_sz => bq_sz - 1 < sliding_window + causal_offset.
+            lane_ok = jnp.logical_and(
+                lane_ok,
+                (cfgs.bq_sz - 1) < sliding_window + step_meta.causal_offset[b_idx],
+            )
+        if step_meta.local_k_start is not None:
+            lane_ok = jnp.logical_and(
+                lane_ok, step_meta.local_k_start[b_idx] <= 0
+            )
+        if step_meta.local_k_end is not None:
+            lane_ok = jnp.logical_and(
+                lane_ok, step_meta.local_k_end[b_idx] >= cfgs.bkv_sz
+            )
+        is_interior = jnp.logical_and(is_interior, lane_ok)
+    return is_interior
+
+
 def fetch_stitch_metadata(
     step: jax.Array,
     schedule_ref: schedule.RpaSchedule,
@@ -695,199 +743,229 @@ def rpa_body(
             acc_scratch_ref[...] = jnp.where(is_last, 0.0, acc_final)
         return
 
-    # We want to load k, v from (batch, bkv_sz, bkv_stride, kv_packing, d)
-    # where bkv_stride ~= num_kv_heads * 2 // kv_packing
-    # to 2x (batch, num_kv_heads, bkv_sz, d)
-    # We use strided_load to avoid the expensive transpose.
-    k_b = []
-    v_b = []
+    def _run_step_compute(masked: bool) -> None:
+        # We want to load k, v from (batch, bkv_sz, bkv_stride, kv_packing, d)
+        # where bkv_stride ~= num_kv_heads * 2 // kv_packing
+        # to 2x (batch, num_kv_heads, bkv_sz, d)
+        # We use strided_load to avoid the expensive transpose.
+        k_b = []
+        v_b = []
 
-    if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
-        pack_dim = cfgs.aligned_kv_head_dim // cfgs.serve.packing_kv
-        token = (
-            lax.broadcasted_iota(jnp.int32, (pack_dim, cfgs.bkv_sz), 1)
-            if cfgs.serve.mask_invalid_v
-            else None
-        )
-        for b_idx in range(cfgs.batch_size):
-            valid = (
-                _compute_valid_kv_mask(token, b_idx, stitch_meta, step_meta)
-                if token is not None
+        if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
+            pack_dim = cfgs.aligned_kv_head_dim // cfgs.serve.packing_kv
+            token = (
+                lax.broadcasted_iota(jnp.int32, (pack_dim, cfgs.bkv_sz), 1)
+                if (masked and cfgs.serve.mask_invalid_v)
                 else None
             )
-            ks = []
-            vs = []
-            for kv_head in range(cfgs.model.num_kv_heads):
-                k_slice = kv_in_vref.at[b_idx, kv_head * 2].bitcast(jnp.uint32)
-                v_slice = kv_in_vref.at[b_idx, kv_head * 2 + 1].bitcast(jnp.uint32)
-
-                target_shape = (-1, cfgs.kv_vmem_lanes)
-                k_head_ref = k_slice.reshape(target_shape)
-                v_head_ref = v_slice.reshape(target_shape)
-
-                # Load as uint32 to avoid dtype conversion during strided load
-                k_head_u32 = utils.strided_load(k_head_ref, 0, pack_dim, 1)
-                v_head_u32 = utils.strided_load(v_head_ref, 0, pack_dim, 1)
-                if valid is not None:
-                    # HND packs channels of one token together. Mask the words
-                    # before unpacking, including any co-located V scale channels.
-                    v_head_u32 = jnp.where(
-                        valid,
-                        v_head_u32[:, : cfgs.bkv_sz],
-                        jnp.zeros_like(v_head_u32[:, : cfgs.bkv_sz]),
+            for b_idx in range(cfgs.batch_size):
+                valid = (
+                    _compute_valid_kv_mask(token, b_idx, stitch_meta, step_meta)
+                    if token is not None
+                    else None
+                )
+                ks = []
+                vs = []
+                for kv_head in range(cfgs.model.num_kv_heads):
+                    k_slice = kv_in_vref.at[b_idx, kv_head * 2].bitcast(jnp.uint32)
+                    v_slice = kv_in_vref.at[b_idx, kv_head * 2 + 1].bitcast(
+                        jnp.uint32
                     )
 
-                if cfgs.serve.dtype_kv == jnp.uint8:
-                    fp4 = jnp.float4_e2m1fn
-                    k_head = pltpu.bitcast(k_head_u32, fp4)[:, : cfgs.bkv_sz]
-                    v_head = pltpu.bitcast(v_head_u32, fp4)[:, : cfgs.bkv_sz]
-                    ks.append(k_head)
-                    vs.append(v_head)
-                else:
-                    k_head_loaded = pltpu.bitcast(k_head_u32, cfgs.serve.dtype_kv)
-                    v_head_loaded = pltpu.bitcast(v_head_u32, cfgs.serve.dtype_kv)
-                    k_head = k_head_loaded[:, : cfgs.bkv_sz]
-                    v_head = v_head_loaded[:, : cfgs.bkv_sz]
-                    ks.append(k_head.reshape(cfgs.aligned_kv_head_dim, cfgs.bkv_sz))
-                    vs.append(v_head.reshape(cfgs.aligned_kv_head_dim, cfgs.bkv_sz))
+                    target_shape = (-1, cfgs.kv_vmem_lanes)
+                    k_head_ref = k_slice.reshape(target_shape)
+                    v_head_ref = v_slice.reshape(target_shape)
 
-            k_b.append(jnp.stack(ks, axis=0))
-            v_b.append(jnp.stack(vs, axis=0))
-    else:
-        token = None
-        if cfgs.serve.mask_invalid_v:
-            token = lax.broadcasted_iota(
-                jnp.int32, (cfgs.bkv_sz, cfgs.aligned_kv_head_dim), 0
-            )
-        for b_idx in range(cfgs.batch_size):
-            valid = (
-                _compute_valid_kv_mask(token, b_idx, stitch_meta, step_meta)
-                if token is not None
-                else None
-            )
-            heads_per_load = pl.cdiv(cfgs.serve.packing_kv, 2)
-            ks = []
-            vs = []
-            for kv_head_start in range(0, cfgs.model.num_kv_heads, heads_per_load):
-                bkv_lst = strided_load_bkv(
-                    kv_in_vref,
-                    b_idx,
-                    kv_head_start * 2,
-                    valid_mask=valid,
+                    # Load as uint32 to avoid dtype conversion during strided load
+                    k_head_u32 = utils.strided_load(k_head_ref, 0, pack_dim, 1)
+                    v_head_u32 = utils.strided_load(v_head_ref, 0, pack_dim, 1)
+                    if valid is not None:
+                        # HND packs channels of one token together. Mask the words
+                        # before unpacking, including any co-located V scale channels.
+                        v_head_u32 = jnp.where(
+                            valid,
+                            v_head_u32[:, : cfgs.bkv_sz],
+                            jnp.zeros_like(v_head_u32[:, : cfgs.bkv_sz]),
+                        )
+
+                    if cfgs.serve.dtype_kv == jnp.uint8:
+                        fp4 = jnp.float4_e2m1fn
+                        k_head = pltpu.bitcast(k_head_u32, fp4)[:, : cfgs.bkv_sz]
+                        v_head = pltpu.bitcast(v_head_u32, fp4)[:, : cfgs.bkv_sz]
+                        ks.append(k_head)
+                        vs.append(v_head)
+                    else:
+                        k_head_loaded = pltpu.bitcast(
+                            k_head_u32, cfgs.serve.dtype_kv
+                        )
+                        v_head_loaded = pltpu.bitcast(
+                            v_head_u32, cfgs.serve.dtype_kv
+                        )
+                        k_head = k_head_loaded[:, : cfgs.bkv_sz]
+                        v_head = v_head_loaded[:, : cfgs.bkv_sz]
+                        ks.append(
+                            k_head.reshape(cfgs.aligned_kv_head_dim, cfgs.bkv_sz)
+                        )
+                        vs.append(
+                            v_head.reshape(cfgs.aligned_kv_head_dim, cfgs.bkv_sz)
+                        )
+
+                k_b.append(jnp.stack(ks, axis=0))
+                v_b.append(jnp.stack(vs, axis=0))
+        else:
+            token = None
+            if masked and cfgs.serve.mask_invalid_v:
+                token = lax.broadcasted_iota(
+                    jnp.int32, (cfgs.bkv_sz, cfgs.aligned_kv_head_dim), 0
+                )
+            for b_idx in range(cfgs.batch_size):
+                valid = (
+                    _compute_valid_kv_mask(token, b_idx, stitch_meta, step_meta)
+                    if token is not None
+                    else None
+                )
+                heads_per_load = pl.cdiv(cfgs.serve.packing_kv, 2)
+                ks = []
+                vs = []
+                for kv_head_start in range(
+                    0, cfgs.model.num_kv_heads, heads_per_load
+                ):
+                    bkv_lst = strided_load_bkv(
+                        kv_in_vref,
+                        b_idx,
+                        kv_head_start * 2,
+                        valid_mask=valid,
+                        cfgs=cfgs,
+                    )
+                    ks.append(jnp.stack([k for k, _ in bkv_lst], axis=0))
+                    vs.append(jnp.stack([v for _, v in bkv_lst], axis=0))
+                k, v = jnp.concat(ks, axis=0), jnp.concat(vs, axis=0)
+                k = k.reshape(-1, cfgs.bkv_sz, cfgs.aligned_kv_head_dim)
+                v = v.reshape(-1, cfgs.bkv_sz, cfgs.aligned_kv_head_dim)
+
+                k = k[: cfgs.model.num_kv_heads]
+                v = v[: cfgs.model.num_kv_heads]
+                k_b.append(k)
+                v_b.append(v)
+
+        # Stack to (batch, num_heads, bkv_sz, num_lanes)
+        k = jnp.stack(k_b, axis=0)
+        v = jnp.stack(v_b, axis=0)
+
+        k, v, k_scale, v_scale = get_scale_factors(k, v, cfgs=cfgs)
+
+        # Step 3: Perform compute.
+        m_val = m_scratch_ref[...]
+        l_val = l_scratch_ref[...]
+        acc_val = acc_scratch_ref[...]
+
+        l_new_list = []
+        m_new_list = []
+        acc_new_list = []
+
+        prev_p = prev_alpha_list = prev_q_slice = None
+        for bq_start in range(0, cfgs.bq_sz, cfgs.bq_c_sz):
+            bq_end = min(bq_start + cfgs.bq_c_sz, cfgs.bq_sz)
+            q_start = bq_start * cfgs.aligned_num_q_heads_per_kv_head
+            q_end = bq_end * cfgs.aligned_num_q_heads_per_kv_head
+            q_slice = slice(q_start, q_end)
+
+            custom_mask = (
+                generate_mask(
+                    shape=(
+                        cfgs.batch_size,
+                        cfgs.model.num_kv_heads,
+                        q_end - q_start,
+                        cfgs.bkv_sz,
+                    ),
+                    bq_start=bq_start,
+                    step_meta=step_meta,
                     cfgs=cfgs,
                 )
-                ks.append(jnp.stack([k for k, _ in bkv_lst], axis=0))
-                vs.append(jnp.stack([v for _, v in bkv_lst], axis=0))
-            k, v = jnp.concat(ks, axis=0), jnp.concat(vs, axis=0)
-            k = k.reshape(-1, cfgs.bkv_sz, cfgs.aligned_kv_head_dim)
-            v = v.reshape(-1, cfgs.bkv_sz, cfgs.aligned_kv_head_dim)
+                if masked
+                else None
+            )
 
-            k = k[: cfgs.model.num_kv_heads]
-            v = v[: cfgs.model.num_kv_heads]
-            k_b.append(k)
-            v_b.append(v)
+            p, alpha_list, m_next, l_next, m_carry, l_carry = (
+                flash_attention.flash_attention_qk_softmax(
+                    step,
+                    q[:, :, q_slice],
+                    k,
+                    m_val[:, q_slice],
+                    l_val[:, q_slice],
+                    schedule_ref.is_last_k,
+                    custom_mask=custom_mask,
+                    cfgs=cfgs,
+                    bq_start=bq_start,
+                    k_scale=k_scale,
+                )
+            )
+            m_scratch_ref[:, q_slice] = m_carry
+            l_scratch_ref[:, q_slice] = l_carry
+            if cfgs.serve.return_lse:
+                m_new_list.append(m_next)
+            l_new_list.append(l_next)
 
-    # Stack to (batch, num_heads, bkv_sz, num_lanes)
-    k = jnp.stack(k_b, axis=0)
-    v = jnp.stack(v_b, axis=0)
+            if prev_p is not None:
+                o_next, o_carry = flash_attention.flash_attention_pv(
+                    prev_p,
+                    v,
+                    cast(list[jax.Array], prev_alpha_list),
+                    acc_val[:, prev_q_slice],
+                    step,
+                    schedule_ref.is_last_k,
+                    cfgs=cfgs,
+                    v_scale=v_scale,
+                )
+                acc_scratch_ref[:, prev_q_slice] = o_carry
+                acc_new_list.append(o_next)
 
-    k, v, k_scale, v_scale = get_scale_factors(k, v, cfgs=cfgs)
+            prev_p = p
+            prev_alpha_list = alpha_list
+            prev_q_slice = q_slice
 
-    # Step 3: Perform compute.
-    m_val = m_scratch_ref[...]
-    l_val = l_scratch_ref[...]
-    acc_val = acc_scratch_ref[...]
+        assert prev_p is not None
+        o_next, o_carry = flash_attention.flash_attention_pv(
+            prev_p,
+            v,
+            cast(list[jax.Array], prev_alpha_list),
+            acc_val[:, prev_q_slice],
+            step,
+            schedule_ref.is_last_k,
+            cfgs=cfgs,
+            v_scale=v_scale,
+        )
+        acc_scratch_ref[:, prev_q_slice] = o_carry
+        acc_new_list.append(o_next)
+        if cfgs.serve.return_lse:
+            m_next = jnp.concatenate(m_new_list, axis=2)
+        l_next = jnp.concatenate(l_new_list, axis=2)
+        acc_next = jnp.concatenate(acc_new_list, axis=2)
 
-    l_new_list = []
-    m_new_list = []
-    acc_new_list = []
-
-    prev_p = prev_alpha_list = prev_q_slice = None
-    for bq_start in range(0, cfgs.bq_sz, cfgs.bq_c_sz):
-        bq_end = min(bq_start + cfgs.bq_c_sz, cfgs.bq_sz)
-        q_start = bq_start * cfgs.aligned_num_q_heads_per_kv_head
-        q_end = bq_end * cfgs.aligned_num_q_heads_per_kv_head
-        q_slice = slice(q_start, q_end)
-
-        custom_mask = generate_mask(
-            shape=(
-                cfgs.batch_size,
-                cfgs.model.num_kv_heads,
-                q_end - q_start,
-                cfgs.bkv_sz,
-            ),
-            bq_start=bq_start,
-            step_meta=step_meta,
+        # Step 4: Write back outputs.
+        calculate_and_store_out(
+            step,
+            schedule_ref,
+            acc_next,
+            l_next,
+            m_next,
+            o_vref,
+            lse_o_vref,
             cfgs=cfgs,
         )
 
-        p, alpha_list, m_next, l_next, m_carry, l_carry = (
-            flash_attention.flash_attention_qk_softmax(
-                step,
-                q[:, :, q_slice],
-                k,
-                m_val[:, q_slice],
-                l_val[:, q_slice],
-                schedule_ref.is_last_k,
-                custom_mask=custom_mask,
-                cfgs=cfgs,
-                bq_start=bq_start,
-                k_scale=k_scale,
-            )
-        )
-        m_scratch_ref[:, q_slice] = m_carry
-        l_scratch_ref[:, q_slice] = l_carry
-        if cfgs.serve.return_lse:
-            m_new_list.append(m_next)
-        l_new_list.append(l_next)
+    if cfgs.serve.unmasked_interior_prefill and cfgs.mode == configs.RpaCase.MIXED:
+        is_interior = _is_interior_step(stitch_meta, step_meta, cfgs)
 
-        if prev_p is not None:
-            o_next, o_carry = flash_attention.flash_attention_pv(
-                prev_p,
-                v,
-                cast(list[jax.Array], prev_alpha_list),
-                acc_val[:, prev_q_slice],
-                step,
-                schedule_ref.is_last_k,
-                cfgs=cfgs,
-                v_scale=v_scale,
-            )
-            acc_scratch_ref[:, prev_q_slice] = o_carry
-            acc_new_list.append(o_next)
+        @pl.when(is_interior)
+        def _run_unmasked():
+            _run_step_compute(False)
 
-        prev_p = p
-        prev_alpha_list = alpha_list
-        prev_q_slice = q_slice
-
-    assert prev_p is not None
-    o_next, o_carry = flash_attention.flash_attention_pv(
-        prev_p,
-        v,
-        cast(list[jax.Array], prev_alpha_list),
-        acc_val[:, prev_q_slice],
-        step,
-        schedule_ref.is_last_k,
-        cfgs=cfgs,
-        v_scale=v_scale,
-    )
-    acc_scratch_ref[:, prev_q_slice] = o_carry
-    acc_new_list.append(o_next)
-    if cfgs.serve.return_lse:
-        m_next = jnp.concatenate(m_new_list, axis=2)
-    l_next = jnp.concatenate(l_new_list, axis=2)
-    acc_next = jnp.concatenate(acc_new_list, axis=2)
-
-    # Step 4: Write back outputs.
-    calculate_and_store_out(
-        step,
-        schedule_ref,
-        acc_next,
-        l_next,
-        m_next,
-        o_vref,
-        lse_o_vref,
-        cfgs=cfgs,
-    )
+        @pl.when(jnp.logical_not(is_interior))
+        def _run_masked():
+            _run_step_compute(True)
+    else:
+        _run_step_compute(True)
 
 
 # Define main kernel.
