@@ -329,11 +329,13 @@ class ErgoRoutedExperts(RoutedExperts):
             self, "_ergo_local_expert_ids", None
         )
         if custom_ids is not None:
+            if tensor.shape[0] == local_n:
+                return tensor
             if tensor.shape[0] != self.global_num_experts:
                 raise ValueError(
-                    f"{self.layer_name}: ERGO_EXPERT_PLACEMENT requires full "
-                    f"stacked tensors of dim 0={self.global_num_experts} "
-                    f"(got {tuple(tensor.shape)}); omit --enable-ep-weight-filter."
+                    f"{self.layer_name}: ERGO_EXPERT_PLACEMENT requires stacked "
+                    f"tensors of dim 0={self.global_num_experts} (global) or "
+                    f"{local_n} (pre-selected local), got {tuple(tensor.shape)}."
                 )
             idx = torch.tensor(custom_ids, dtype=torch.long, device=tensor.device)
             return tensor.index_select(0, idx)
@@ -752,16 +754,22 @@ class ErgoMoE(nn.Module):
         self, param: nn.Parameter, loaded_weight: torch.Tensor
     ) -> None:
         if self._ergo_local_expert_ids is not None:
-            if loaded_weight.shape[0] != self.n_logical_experts:
-                raise ValueError(
-                    "ERGO_EXPERT_PLACEMENT requires full expert_output_norm.scale "
-                    f"of dim 0={self.n_logical_experts} (got {tuple(loaded_weight.shape)}); "
-                    "omit --enable-ep-weight-filter."
+            if loaded_weight.shape[0] == self.n_local_physical_experts:
+                shard = loaded_weight
+            elif loaded_weight.shape[0] == self.n_logical_experts:
+                idx = torch.tensor(
+                    self._ergo_local_expert_ids,
+                    dtype=torch.long,
+                    device=loaded_weight.device,
                 )
-            idx = torch.tensor(
-                self._ergo_local_expert_ids, dtype=torch.long, device=loaded_weight.device
-            )
-            shard = loaded_weight.index_select(0, idx)
+                shard = loaded_weight.index_select(0, idx)
+            else:
+                raise ValueError(
+                    "ERGO_EXPERT_PLACEMENT requires expert_output_norm.scale "
+                    f"of dim 0={self.n_logical_experts} (global) or "
+                    f"{self.n_local_physical_experts} (pre-selected local), "
+                    f"got {tuple(loaded_weight.shape)}."
+                )
         elif loaded_weight.shape[0] == self.n_local_physical_experts:
             shard = loaded_weight
         elif self.use_ep:

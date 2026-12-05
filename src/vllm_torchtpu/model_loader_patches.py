@@ -54,12 +54,14 @@ import gc
 import json
 import logging
 import os
+import re
 import struct
 import threading
 import time
 import typing
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -343,7 +345,10 @@ class _OnlineFp8LayerFinisher:
 # 3D/2D stacked-expert tensor suffixes whose leading axis indexes global
 # experts (e.g. Amazon Ergo's [256, ...] routed expert tensors). When EP uses
 # contiguous linear placement, each rank streams only its [e_start:e_end]
-# byte range instead of fetching the whole stacked tensor.
+# byte range instead of fetching the whole stacked tensor. When a per-layer
+# ERGO_EXPERT_PLACEMENT permutation is active, each rank streams only the
+# byte ranges of its assigned expert IDs and assembles them in local slot
+# order.
 _STACKED_EXPERT_SUFFIXES: tuple[str, ...] = (
     ".feed_forward.up_proj",
     ".feed_forward.up_proj_scale",
@@ -351,6 +356,27 @@ _STACKED_EXPERT_SUFFIXES: tuple[str, ...] = (
     ".feed_forward.down_proj_scale",
     ".feed_forward.expert_output_norm.scale",
 )
+_STACKED_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+# Avoid splitting small stacked tensors (e.g. 4 MiB expert_output_norm.scale)
+# into dozens of tiny GCS HTTP range requests when a single contiguous read is
+# faster and the model slices it in microseconds on CPU.
+_STACKED_SCATTER_MIN_SKIP_BYTES = 8 << 20
+
+
+@dataclass(frozen=True)
+class _StackedExpertPiece:
+    name: str
+    piece_meta: Any
+    src_offsets: tuple[int, ...]
+    dst_slots: tuple[int, ...]
+
+
+@dataclass
+class _StackedExpertAssembly:
+    local_n: int
+    tail_shape: tuple[int, ...]
+    remaining: int
+    out: torch.Tensor | None = None
 
 
 def _contiguous_expert_slice(
@@ -365,6 +391,73 @@ def _contiguous_expert_slice(
     if end - start != len(local_expert_ids):
         return None
     return start, end
+
+
+def _contiguous_expert_runs(expert_ids: tuple[int, ...]) -> list[tuple[int, int]]:
+    """Coalesce unique expert IDs into sorted maximal half-open ``[start, end)`` runs."""
+    sorted_ids = sorted(set(expert_ids))
+    if not sorted_ids:
+        return []
+    runs: list[tuple[int, int]] = []
+    run_s = run_e = sorted_ids[0]
+    for eid in sorted_ids[1:]:
+        if eid == run_e + 1:
+            run_e = eid
+        else:
+            runs.append((run_s, run_e + 1))
+            run_s = run_e = eid
+    runs.append((run_s, run_e + 1))
+    return runs
+
+
+def _collect_ergo_layer_local_expert_ids(
+    model: torch.nn.Module | None,
+) -> dict[int, tuple[int, ...]]:
+    """Collect ``layer_id -> local checkpoint expert IDs`` from ErgoMoE modules."""
+    if model is None:
+        return {}
+    layer_map: dict[int, tuple[int, ...]] = {}
+    for module in model.modules():
+        local_ids = getattr(module, "_ergo_local_expert_ids", None)
+        layer_id = getattr(module, "_layer_id", None)
+        if local_ids is not None and isinstance(layer_id, int):
+            layer_map[layer_id] = tuple(int(e) for e in local_ids)
+    return layer_map
+
+
+def _resolve_stacked_expert_ids(
+    tensor_name: str,
+    num_experts: int,
+    expert_slice: tuple[int, int] | None,
+    model_layer_ids: dict[int, tuple[int, ...]],
+    has_model: bool,
+) -> tuple[int, ...] | None:
+    """Resolve the ordered local checkpoint expert IDs for a stacked tensor."""
+    match = _STACKED_LAYER_RE.search(tensor_name)
+    layer_id = int(match.group(1)) if match is not None else None
+    if layer_id is not None and layer_id in model_layer_ids:
+        return model_layer_ids[layer_id]
+    placement_spec = os.environ.get("ERGO_EXPERT_PLACEMENT", "").strip()
+    if placement_spec and placement_spec.lower() != "linear":
+        if layer_id is None:
+            return None
+        if not has_model:
+            if expert_slice is None:
+                return None
+            e_start, e_end = expert_slice
+            local_n = e_end - e_start
+            if local_n <= 0 or num_experts <= 0 or num_experts % local_n != 0:
+                return None
+            from vllm_torchtpu.models.ergo.layers import resolve_ergo_expert_placement
+
+            slot_order = resolve_ergo_expert_placement(
+                num_experts, num_experts // local_n, layer_id, spec=placement_spec
+            )
+            if slot_order is not None:
+                return slot_order[e_start:e_end]
+    if expert_slice is None:
+        return None
+    return tuple(range(expert_slice[0], expert_slice[1]))
 
 
 def _stacked_expert_byte_slice(
@@ -409,6 +502,83 @@ def _stacked_expert_byte_slice(
     return lead_skip, slice_bytes, trail_skip, sliced_meta
 
 
+def _stacked_expert_scatter_plan(
+    tensor_meta: Any,
+    size: int,
+    local_ids: tuple[int, ...] | None,
+    *,
+    min_skip_bytes: int = _STACKED_SCATTER_MIN_SKIP_BYTES,
+) -> tuple[Any, ...] | None:
+    """Build either a contiguous slice plan or a multi-range scatter-gather plan
+    for a stacked ``[E, ...]`` expert tensor with ordered ``local_ids``.
+
+    Returns:
+      - ``("contiguous", lead_skip, slice_bytes, trail_skip, sliced_meta)`` when
+        ``local_ids`` is a single contiguous ascending range;
+      - ``("scatter", fetch_bytes, skip_bytes, local_n, tail_shape, pieces)``
+        where ``pieces`` is a list of ``(rel_offset, chunk_bytes, _StackedExpertPiece)``
+        to fetch and assemble in exact ``local_ids`` order;
+      - ``None`` when the tensor should be fetched in full.
+    """
+    if not local_ids or size <= 0:
+        return None
+    if not tensor_meta.name.endswith(_STACKED_EXPERT_SUFFIXES):
+        return None
+    shape = getattr(tensor_meta, "shape", None)
+    if not shape or len(shape) < 2:
+        return None
+    num_experts = int(shape[0])
+    local_n = len(local_ids)
+    if (
+        num_experts <= 0
+        or local_n >= num_experts
+        or size % num_experts != 0
+        or any(e < 0 or e >= num_experts for e in local_ids)
+    ):
+        return None
+
+    runs = _contiguous_expert_runs(local_ids)
+    if len(runs) == 1 and local_ids == tuple(range(runs[0][0], runs[0][1])):
+        res = _stacked_expert_byte_slice(tensor_meta, size, runs[0])
+        return None if res is None else ("contiguous", *res)
+
+    row_bytes = size // num_experts
+    fetch_bytes = sum((e - s) * row_bytes for s, e in runs)
+    skip_bytes = size - fetch_bytes
+    if len(runs) > 1 and skip_bytes < min_skip_bytes:
+        return None
+
+    import copy
+
+    pieces: list[tuple[int, int, _StackedExpertPiece]] = []
+    for run_s, run_e in runs:
+        dst_slots: list[int] = []
+        src_offsets: list[int] = []
+        for slot_idx, eid in enumerate(local_ids):
+            if run_s <= eid < run_e:
+                dst_slots.append(slot_idx)
+                src_offsets.append(eid - run_s)
+        piece_meta = copy.copy(tensor_meta)
+        piece_shape = [run_e - run_s, *shape[1:]]
+        piece_meta.shape = (
+            tuple(piece_shape) if isinstance(shape, tuple) else piece_shape
+        )
+        pieces.append(
+            (
+                run_s * row_bytes,
+                (run_e - run_s) * row_bytes,
+                _StackedExpertPiece(
+                    name=tensor_meta.name,
+                    piece_meta=piece_meta,
+                    src_offsets=tuple(src_offsets),
+                    dst_slots=tuple(dst_slots),
+                ),
+            )
+        )
+    tail_shape = tuple(int(d) for d in shape[1:])
+    return ("scatter", fetch_bytes, skip_bytes, local_n, tail_shape, pieces)
+
+
 def _sharded_runai_weights_iterator(
     hf_weights_files: list[str],
     local_expert_ids: set[int],
@@ -448,6 +618,7 @@ def _sharded_runai_weights_iterator(
         # (and a zero-byte group at the head of its queue aborts the whole
         # remaining stream). They are yielded directly as empty tensors.
         zero_size_tensors: list = []
+        pending_assemblies: dict[str, _StackedExpertAssembly] = {}
         kept = skipped = 0
         kept_bytes = skipped_bytes = 0
 
@@ -467,6 +638,8 @@ def _sharded_runai_weights_iterator(
             run_start, run_sizes, run_tensors = None, [], []
 
         expert_slice = _contiguous_expert_slice(local_expert_ids)
+        model_layer_ids = _collect_ergo_layer_local_expert_ids(model)
+        has_model = model is not None
 
         for path, meta in zip(hf_weights_files, metas):
             pos = meta.offset
@@ -483,30 +656,71 @@ def _sharded_runai_weights_iterator(
                 elif size == 0:
                     kept += 1
                     zero_size_tensors.append(tensor_meta)
-                elif (
-                    stacked := _stacked_expert_byte_slice(
-                        tensor_meta, size, expert_slice
-                    )
-                ) is not None:
-                    lead_skip, slice_bytes, trail_skip, sliced_meta = stacked
-                    if lead_skip:
-                        _flush(path)
-                    kept += 1
-                    kept_bytes += slice_bytes
-                    skipped_bytes += lead_skip + trail_skip
-                    if run_start is None:
-                        run_start = pos + lead_skip
-                    run_sizes.append(slice_bytes)
-                    run_tensors.append(sliced_meta)
-                    if trail_skip:
-                        _flush(path)
                 else:
-                    kept += 1
-                    kept_bytes += size
-                    if run_start is None:
-                        run_start = pos
-                    run_sizes.append(size)
-                    run_tensors.append(tensor_meta)
+                    stacked_plan = None
+                    if tensor_meta.name.endswith(_STACKED_EXPERT_SUFFIXES):
+                        shape = getattr(tensor_meta, "shape", None)
+                        if shape and len(shape) >= 2:
+                            stacked_ids = _resolve_stacked_expert_ids(
+                                tensor_meta.name,
+                                int(shape[0]),
+                                expert_slice,
+                                model_layer_ids,
+                                has_model,
+                            )
+                            stacked_plan = _stacked_expert_scatter_plan(
+                                tensor_meta, size, stacked_ids
+                            )
+                    if stacked_plan is not None and stacked_plan[0] == "contiguous":
+                        _, lead_skip, slice_bytes, trail_skip, sliced_meta = (
+                            stacked_plan
+                        )
+                        if lead_skip:
+                            _flush(path)
+                        kept += 1
+                        kept_bytes += slice_bytes
+                        skipped_bytes += lead_skip + trail_skip
+                        if run_start is None:
+                            run_start = pos + lead_skip
+                        run_sizes.append(slice_bytes)
+                        run_tensors.append(sliced_meta)
+                        if trail_skip:
+                            _flush(path)
+                    elif stacked_plan is not None and stacked_plan[0] == "scatter":
+                        (
+                            _,
+                            fetch_bytes,
+                            skip_bytes,
+                            local_n,
+                            tail_shape,
+                            pieces,
+                        ) = stacked_plan
+                        _flush(path)
+                        kept += 1
+                        kept_bytes += fetch_bytes
+                        skipped_bytes += skip_bytes
+                        pending_assemblies[tensor_meta.name] = _StackedExpertAssembly(
+                            local_n=local_n,
+                            tail_shape=tail_shape,
+                            remaining=len(pieces),
+                        )
+                        for rel_offset, chunk_bytes, piece in pieces:
+                            requests.append(
+                                FileChunks.contiguous(
+                                    len(requests),
+                                    path,
+                                    pos + rel_offset,
+                                    [chunk_bytes],
+                                )
+                            )
+                            tensors_by_request.append([piece])
+                    else:
+                        kept += 1
+                        kept_bytes += size
+                        if run_start is None:
+                            run_start = pos
+                        run_sizes.append(size)
+                        run_tensors.append(tensor_meta)
                 pos += size
             _flush(path)
 
@@ -522,8 +736,12 @@ def _sharded_runai_weights_iterator(
 
         finisher = None
         if model is not None:
-            names = [t.name for group in tensors_by_request for t in group]
-            names.extend(t.name for t in zero_size_tensors)
+            names = list(
+                dict.fromkeys(
+                    [t.name for group in tensors_by_request for t in group]
+                    + [t.name for t in zero_size_tensors]
+                )
+            )
             finisher = _OnlineFp8LayerFinisher(model, names)
 
         fs.stream_files(requests, credentials=None, device="cpu", is_distributed=False)
@@ -553,6 +771,7 @@ def _sharded_runai_weights_iterator(
             disable=not enable_tqdm(use_tqdm_on_load),
             mininterval=2,
         )
+        yielded = 0
         try:
             for tensor_meta in zero_size_tensors:
                 # create_torch_tensor returns torch.empty for zero-element
@@ -564,19 +783,38 @@ def _sharded_runai_weights_iterator(
                 if finisher is not None:
                     finisher.consumed(tensor_meta.name)
                 progress.update(1)
-            for yielded, (request_id, chunk_index, buffer) in enumerate(
-                fs.get_chunks(), start=1
-            ):
-                tensor_meta = tensors_by_request[request_id][chunk_index]
-                yield (
-                    tensor_meta.name,
-                    sp.create_torch_tensor(buffer, tensor_meta).clone(),
-                )
+            for request_id, chunk_index, buffer in fs.get_chunks():
+                item = tensors_by_request[request_id][chunk_index]
+                if isinstance(item, _StackedExpertPiece):
+                    piece_tensor = sp.create_torch_tensor(buffer, item.piece_meta)
+                    asm = pending_assemblies[item.name]
+                    if asm.out is None:
+                        asm.out = torch.empty(
+                            (asm.local_n, *asm.tail_shape), dtype=piece_tensor.dtype
+                        )
+                    for dst_slot, src_off in zip(item.dst_slots, item.src_offsets):
+                        asm.out[dst_slot].copy_(piece_tensor[src_off])
+                    asm.remaining -= 1
+                    if asm.remaining > 0:
+                        continue
+                    pending_assemblies.pop(item.name)
+                    out_name = item.name
+                    out_tensor = asm.out
+                else:
+                    out_name = item.name
+                    out_tensor = sp.create_torch_tensor(buffer, item).clone()
+                yield (out_name, out_tensor)
+                yielded += 1
                 if finisher is not None:
-                    finisher.consumed(tensor_meta.name)
+                    finisher.consumed(out_name)
                 progress.update(1)
                 if sync_every and yielded % sync_every == 0:
                     _device_sync()
+            if pending_assemblies:
+                raise RuntimeError(
+                    "[sharded-ep-load] incomplete stacked-expert scatter-gather "
+                    f"for {sorted(pending_assemblies)}"
+                )
         finally:
             progress.close()
         if sync_every:

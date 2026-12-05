@@ -639,3 +639,146 @@ def test_real_safetensors_streamer_uses_floored_auto_memory_limit(
     assert buffer_size == largest_bytes
     assert num_buffers == 1
     assert num_buffers * buffer_size < total_bytes
+
+
+def test_stacked_expert_scatter_plan_coalesces_runs_and_respects_threshold():
+    from vllm_torchtpu.model_loader_patches import (
+        _contiguous_expert_runs,
+        _stacked_expert_scatter_plan,
+    )
+
+    assert _contiguous_expert_runs((19, 2, 3, 250, 4)) == [(2, 5), (19, 20), (250, 251)]
+
+    # Large stacked weight (256 * 16 MiB = 4 GiB): contiguous ascending uses fast-path.
+    meta = SimpleNamespace(
+        name="layers.17.feed_forward.up_proj", shape=[256, 4096, 4096]
+    )
+    full_bytes = 256 * 4096 * 4096
+    plan_lin = _stacked_expert_scatter_plan(meta, full_bytes, tuple(range(32, 64)))
+    assert plan_lin is not None and plan_lin[0] == "contiguous"
+    assert plan_lin[2] == 32 * 4096 * 4096
+
+    # Non-contiguous permuted placement coalesces adjacent IDs {2,3} -> 3 range pieces.
+    plan_scat = _stacked_expert_scatter_plan(meta, full_bytes, (19, 2, 3, 250))
+    assert plan_scat is not None and plan_scat[0] == "scatter"
+    _, fetch_bytes, skip_bytes, local_n, tail_shape, pieces = plan_scat
+    assert local_n == 4
+    assert tail_shape == (4096, 4096)
+    assert fetch_bytes == 4 * 4096 * 4096
+    assert skip_bytes == 252 * 4096 * 4096
+    assert len(pieces) == 3
+    assert [p[2].src_offsets for p in pieces] == [(0, 1), (0,), (0,)]
+    assert [p[2].dst_slots for p in pieces] == [(1, 2), (0,), (3,)]
+
+    # Contiguous block in permuted order -> single range request + in-memory reorder.
+    plan_rev = _stacked_expert_scatter_plan(meta, full_bytes, (3, 2, 1, 0))
+    assert plan_rev is not None and plan_rev[0] == "scatter"
+    assert len(plan_rev[5]) == 1
+    assert plan_rev[5][0][2].dst_slots == (0, 1, 2, 3)
+    assert plan_rev[5][0][2].src_offsets == (3, 2, 1, 0)
+
+    # Small stacked norm scale (4 MiB < 8 MiB min_skip_bytes) stays 1 contiguous read.
+    norm_meta = SimpleNamespace(
+        name="layers.17.feed_forward.expert_output_norm.scale", shape=[256, 8192]
+    )
+    assert _stacked_expert_scatter_plan(norm_meta, 256 * 8192 * 2, (19, 2, 3, 250)) is None
+
+
+def test_sharded_runai_streams_real_safetensors_with_ergo_expert_placement(
+    monkeypatch, tmp_path
+):
+    """End-to-end real SafetensorsStreamer test proving ERGO_EXPERT_PLACEMENT
+    streams only local expert byte ranges and yields bit-exact [local_n, ...]
+    tensors in exact slot order (both via model._ergo_local_expert_ids and via
+    ERGO_EXPERT_PLACEMENT JSON / strided env fallback)."""
+    pytest.importorskip("runai_model_streamer")
+    import json
+    import torch
+    from safetensors.torch import save_file
+
+    from vllm_torchtpu import model_loader_patches as mlp
+
+    # 16 experts x 1 MiB each = 16 MiB (> 8 MiB skip threshold at EP=4 -> 12 MiB skipped).
+    up_l1 = torch.arange(16, dtype=torch.uint8)[:, None, None].expand(16, 1024, 1024).clone()
+    up_l2 = (torch.arange(16, dtype=torch.uint8) + 100)[:, None, None].expand(16, 1024, 1024).clone()
+    norm_l1 = torch.arange(16 * 32, dtype=torch.bfloat16).reshape(16, 32)
+    dense = torch.arange(64, dtype=torch.float32)
+
+    sf_path = tmp_path / "ergo_test.safetensors"
+    save_file(
+        {
+            "layers.1.feed_forward.up_proj": up_l1,
+            "layers.1.feed_forward.expert_output_norm.scale": norm_l1,
+            "layers.2.feed_forward.up_proj": up_l2,
+            "layers.1.attention.wqkv.weight": dense,
+        },
+        str(sf_path),
+    )
+
+    # 1. Model-driven placement: layer 1 has permuted non-contiguous IDs, layer 2 is unlisted (linear).
+    class _FakeMoE(torch.nn.Module):
+        def __init__(self, layer_id: int, local_ids: tuple[int, ...] | None):
+            super().__init__()
+            self._layer_id = layer_id
+            self._ergo_local_expert_ids = local_ids
+
+    model = torch.nn.Module()
+    model.l1 = _FakeMoE(1, (11, 2, 3, 14))
+    model.l2 = _FakeMoE(2, None)
+
+    monkeypatch.delenv("ERGO_EXPERT_PLACEMENT", raising=False)
+    with patch.object(mlp.envs, "TPU_SHARDED_LOAD_SYNC_EVERY", 0):
+        loaded = dict(
+            _sharded_runai_weights_iterator(
+                [str(sf_path)],
+                local_expert_ids={4, 5, 6, 7},
+                use_tqdm_on_load=False,
+                model=model,
+            )
+        )
+    assert torch.equal(loaded["layers.1.feed_forward.up_proj"], up_l1[[11, 2, 3, 14]])
+    assert torch.equal(loaded["layers.2.feed_forward.up_proj"], up_l2[4:8])
+    assert torch.equal(loaded["layers.1.feed_forward.expert_output_norm.scale"], norm_l1)
+    assert torch.equal(loaded["layers.1.attention.wqkv.weight"], dense)
+
+    # 2. Env JSON placement with model=None (rank 1 -> local_expert_ids={4,5,6,7}).
+    table = {
+        "experts": 16,
+        "shards": 4,
+        "layers": {
+            "1": [
+                [0, 1, 4, 5],
+                [11, 2, 3, 14],
+                [6, 7, 8, 9],
+                [10, 12, 13, 15],
+            ]
+        },
+    }
+    json_path = tmp_path / "placement.json"
+    json_path.write_text(json.dumps(table))
+    monkeypatch.setenv("ERGO_EXPERT_PLACEMENT", str(json_path))
+    with patch.object(mlp.envs, "TPU_SHARDED_LOAD_SYNC_EVERY", 0):
+        loaded_json = dict(
+            _sharded_runai_weights_iterator(
+                [str(sf_path)],
+                local_expert_ids={4, 5, 6, 7},
+                use_tqdm_on_load=False,
+                model=None,
+            )
+        )
+    assert torch.equal(loaded_json["layers.1.feed_forward.up_proj"], up_l1[[11, 2, 3, 14]])
+    assert torch.equal(loaded_json["layers.2.feed_forward.up_proj"], up_l2[4:8])
+
+    # 3. Env strided placement with model=None (rank 1 -> [1, 5, 9, 13]).
+    monkeypatch.setenv("ERGO_EXPERT_PLACEMENT", "strided")
+    with patch.object(mlp.envs, "TPU_SHARDED_LOAD_SYNC_EVERY", 0):
+        loaded_strided = dict(
+            _sharded_runai_weights_iterator(
+                [str(sf_path)],
+                local_expert_ids={4, 5, 6, 7},
+                use_tqdm_on_load=False,
+                model=None,
+            )
+        )
+    assert torch.equal(loaded_strided["layers.1.feed_forward.up_proj"], up_l1[[1, 5, 9, 13]])
+    assert torch.equal(loaded_strided["layers.2.feed_forward.up_proj"], up_l2[[1, 5, 9, 13]])

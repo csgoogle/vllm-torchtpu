@@ -4131,3 +4131,43 @@ def test_ergo_sp_hierrs_tc_eligibility_dispatch_and_lowering(monkeypatch) -> Non
                 .as_text()
             )
             assert hlo.count("tpu_custom_call") >= 2
+
+
+def test_ergo_custom_placement_accepts_preselected_and_full_tensors() -> None:
+    """ErgoRoutedExperts._select_local_experts and ErgoMoE._load_expert_output_norm_scale
+    must accept both pre-selected [local_n, ...] tensors (from EP-filtered Run:AI
+    scatter-gather) and full [global_n, ...] tensors (unfiltered / DefaultModelLoader)."""
+    import torch
+
+    from vllm_torchtpu.models.ergo import model as ergo_model
+
+    fake_experts = ergo_model.ErgoRoutedExperts.__new__(ergo_model.ErgoRoutedExperts)
+    fake_experts.layer_name = "layers.1.feed_forward.experts"
+    fake_experts.local_num_experts = 4
+    fake_experts.global_num_experts = 16
+    fake_experts._ergo_local_expert_ids = (11, 2, 3, 14)
+
+    full_w = torch.arange(16 * 8, dtype=torch.float32).reshape(16, 8)
+    preselected_w = full_w[[11, 2, 3, 14]].clone()
+
+    assert torch.equal(fake_experts._select_local_experts(full_w), preselected_w)
+    assert torch.equal(fake_experts._select_local_experts(preselected_w), preselected_w)
+    with pytest.raises(ValueError, match="ERGO_EXPERT_PLACEMENT requires stacked"):
+        fake_experts._select_local_experts(torch.zeros(7, 8))
+
+    fake_moe = ergo_model.ErgoMoE.__new__(ergo_model.ErgoMoE)
+    fake_moe.n_local_physical_experts = 4
+    fake_moe.n_logical_experts = 16
+    fake_moe._ergo_local_expert_ids = (11, 2, 3, 14)
+
+    param = torch.nn.Parameter(torch.zeros(4, 8, dtype=torch.bfloat16), requires_grad=False)
+    full_s = torch.arange(16 * 8, dtype=torch.bfloat16).reshape(16, 8)
+    preselected_s = full_s[[11, 2, 3, 14]].clone()
+
+    fake_moe._load_expert_output_norm_scale(param, full_s)
+    assert torch.equal(param.data, preselected_s)
+    param.data.zero_()
+    fake_moe._load_expert_output_norm_scale(param, preselected_s)
+    assert torch.equal(param.data, preselected_s)
+    with pytest.raises(ValueError, match="ERGO_EXPERT_PLACEMENT requires expert_output_norm.scale"):
+        fake_moe._load_expert_output_norm_scale(param, torch.zeros(7, 8, dtype=torch.bfloat16))
