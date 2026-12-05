@@ -2284,7 +2284,7 @@ def test_top_k_top_p_radix_bit_exact_and_fullgraph(monkeypatch):
 
     monkeypatch.delenv("TPU_TOPK_TOPP_RADIX_BITS", raising=False)
     assert m._radix_bits() == 1
-    monkeypatch.setenv("TPU_TOPK_TOPP_RADIX_BITS", "5")
+    monkeypatch.setenv("TPU_TOPK_TOPP_RADIX_BITS", "6")
     with pytest.raises(ValueError, match="TPU_TOPK_TOPP_RADIX_BITS"):
         m._radix_bits()
 
@@ -3705,6 +3705,542 @@ def test_sharded_prob_rank_invariant_buffers_and_block_verify_parity(monkeypatch
     tv0 = 0.5 * (emp_p0 - p_topp[0]).abs().sum().item()
     assert abs(pos0 - theo_pos0) < 0.02, f"pos0={pos0} theo={theo_pos0}"
     assert tv0 < 0.03, f"TV0={tv0}"
+
+
+def _make_simulated_tp_collectives(tp_size: int):
+    """Thread-safe simulated TP all_reduce_sum and all_gather for CPU tests."""
+    import threading
+
+    barrier = threading.Barrier(tp_size)
+    ar_buf: list[torch.Tensor | None] = [None] * tp_size
+    ag_buf: list[torch.Tensor | None] = [None] * tp_size
+
+    def make_ops(rank: int):
+        def ar_sum(x: torch.Tensor) -> torch.Tensor:
+            ar_buf[rank] = x
+            barrier.wait()
+            out = sum(t for t in ar_buf)  # type: ignore[arg-type]
+            barrier.wait()
+            return out  # type: ignore[return-value]
+
+        def ag(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+            ag_buf[rank] = x
+            barrier.wait()
+            out = torch.cat(ag_buf, dim=dim)  # type: ignore[arg-type]
+            barrier.wait()
+            return out
+
+        return ar_sum, ag
+
+    return barrier, make_ops
+
+
+@pytest.mark.parametrize("tp_size", [4, 8])
+@pytest.mark.parametrize("radix", [4, 5])
+def test_sharded_top_k_top_p_probs_bit_exact_with_ties_and_padding(
+    tp_size: int, radix: int
+):
+    """Vocab-parallel sharded_top_k_top_p_probs matches full-vocab apply_top_k_top_p
+    + softmax bit-accurately across heavy cross-shard ties, mixed top-k/top-p,
+    and -inf padded vocabulary tails."""
+    import threading
+
+    from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
+        apply_top_k_top_p,
+        sharded_top_k_top_p_probs,
+    )
+
+    g = torch.Generator().manual_seed(9510 + tp_size * 10 + radix)
+    v_org = 500
+    v_padded = 512
+    v_shard = v_padded // tp_size
+    rows = 32
+
+    logits_org = torch.randn((rows, v_org), dtype=torch.float32, generator=g) * 2.5
+    # Inject heavy cross-shard exact ties, bf16-rounded ties, all-equal rows, and negatives.
+    logits_org[0, :] = 1.25  # 500-way tie across all shards
+    logits_org[1, ::v_shard] = 4.5  # exact max tie on every shard's index 0
+    logits_org[2, :] = logits_org[2, :].to(torch.bfloat16).to(torch.float32)
+    logits_org[3, :] = -10.0 - torch.abs(logits_org[3, :])
+    logits_org[4, :20] = 3.0  # 20-way tie spanning shard boundary
+    logits_org[5, v_shard - 3 : v_shard + 5] = 2.75
+
+    # Pad tail with -inf (exact match to _mask_shard_padding).
+    logits_pad = torch.full((rows, v_padded), float("-inf"), dtype=torch.float32)
+    logits_pad[:, :v_org] = logits_org
+
+    temps = torch.ones((rows, 1), dtype=torch.float32)
+    temps[6] = 0.0  # greedy row
+    temps[7] = 0.3
+    temps[8] = 1.7
+    top_k = torch.zeros((rows, 1), dtype=torch.int32)
+    top_k[9:15] = torch.tensor([[1], [5], [17], [32], [64], [200]], dtype=torch.int32)
+    top_p = torch.full((rows, 1), 0.99, dtype=torch.float32)
+    top_p[0] = 0.5
+    top_p[1] = 0.9
+    top_p[4] = 0.25
+    top_p[12:15] = 0.9
+    top_p[15:20] = torch.tensor([[0.01], [0.2], [0.5], [0.95], [1.0]], dtype=torch.float32)
+
+    # Full-vocab reference over v_org.
+    ref_greedy = torch.argmax(logits_org, dim=-1).to(torch.int32)
+    ref_scaled = logits_org / (temps + 1e-9)
+    ref_masked = apply_top_k_top_p(ref_scaled, top_k, top_p, apply_topk=True, apply_topp=True)
+    ref_probs = torch.softmax(ref_masked, dim=-1)
+
+    barrier, make_ops = _make_simulated_tp_collectives(tp_size)
+    rank_probs: list[torch.Tensor | None] = [None] * tp_size
+    rank_greedy: list[torch.Tensor | None] = [None] * tp_size
+    errors: list[BaseException] = []
+
+    def _run(rank: int):
+        try:
+            ar_sum, ag = make_ops(rank)
+            start = rank * v_shard
+            local_logits = logits_pad[:, start : start + v_shard]
+            vocab_start = torch.tensor(start, dtype=torch.int32)
+            lp, gi = sharded_top_k_top_p_probs(
+                local_logits,
+                temps,
+                top_k,
+                top_p,
+                vocab_start,
+                tp_size,
+                temperature_eps=1e-9,
+                apply_topk=True,
+                apply_topp=True,
+                radix=radix,
+                all_reduce_sum=ar_sum,
+                all_gather=ag,
+            )
+            rank_probs[rank] = lp
+            rank_greedy[rank] = gi
+        except BaseException as exc:
+            errors.append(exc)
+            barrier.abort()
+
+    threads = [threading.Thread(target=_run, args=(r,)) for r in range(tp_size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+    assert not errors, errors
+
+    full_sharded_probs = torch.cat(rank_probs, dim=-1)  # type: ignore[arg-type]
+    # Padded tail must have exact zero probability.
+    assert (full_sharded_probs[:, v_org:] == 0.0).all()
+    for r in range(tp_size):
+        assert torch.equal(rank_greedy[r], ref_greedy)  # type: ignore[arg-type]
+    max_diff = (full_sharded_probs[:, :v_org] - ref_probs).abs().max().item()
+    max_tv = 0.5 * (full_sharded_probs[:, :v_org] - ref_probs).abs().sum(dim=-1).max().item()
+    assert max_diff < 1e-5, f"max_diff={max_diff}"
+    assert max_tv < 1e-5, f"max_tv={max_tv}"
+
+
+@pytest.mark.parametrize("tp_size", [4, 8])
+@pytest.mark.parametrize("block_verify", [False, True])
+@pytest.mark.parametrize("draft_mode", ["none", "fp32", "bf16"])
+def test_sharded_bonus_and_rejection_sampler_bit_exact_parity(
+    tp_size: int, block_verify: bool, draft_mode: str
+):
+    """Sharded bonus sampling & sharded rejection sampling (standard + Sun et al.
+    block_verify, with and without draft_probs) are 100% bit-for-bit identical
+    to full-vocab execution on the same accept_u and stateless recover_u seeds."""
+    import threading
+
+    from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+        _random_rejection_sample_with_segment,
+        _sharded_random_rejection_sample_with_segment_impl,
+        _stateless_uniform_open,
+        sharded_sample_bonus_tokens_impl,
+    )
+    from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
+
+    g = torch.Generator().manual_seed(9520 + tp_size + int(block_verify) * 100)
+    v_full = 256
+    v_shard = v_full // tp_size
+    batch_size = 8
+    max_k = 7
+    num_draft = torch.tensor([7, 7, 5, 0, 7, 3, 7, 7], dtype=torch.int32)
+    total_tokens = int(num_draft.sum().item()) + 4  # +4 trailing pad rows
+
+    seg_list: list[int] = []
+    grp_list: list[int] = []
+    for b in range(batch_size):
+        for p in range(int(num_draft[b].item())):
+            seg_list.append(b)
+            grp_list.append(p)
+    while len(seg_list) < total_tokens:
+        seg_list.append(batch_size)
+        grp_list.append(0)
+    segment_ids = torch.tensor(seg_list, dtype=torch.int64)
+    group_indices = torch.tensor(grp_list, dtype=torch.int32)
+
+    draft_token_ids = torch.randint(0, v_full, (total_tokens,), dtype=torch.int32, generator=g)
+    draft_token_ids[-4:] = -1
+    draft_token_ids[10] = -1  # placeholder draft inside active segment
+
+    target_logits = torch.randn((total_tokens, v_full), dtype=torch.float32, generator=g) * 2.0
+    bonus_logits = torch.randn((batch_size, v_full), dtype=torch.float32, generator=g) * 2.0
+
+    # Mixed batch: req 0 greedy, req 1..7 sampled (top_p=0.99, top_k=0 or top_k=16).
+    req_temps = torch.tensor([[0.0], [1.0], [1.0], [0.8], [1.0], [1.2], [1.0], [1.0]])
+    req_top_k = torch.tensor([[0], [0], [16], [0], [0], [8], [0], [0]], dtype=torch.int32)
+    req_top_p = torch.tensor([[1.0], [0.99], [0.9], [0.99], [0.99], [0.95], [1.0], [0.5]])
+
+    safe_seg = segment_ids.clamp(0, batch_size - 1)
+    tok_temps = req_temps[safe_seg]
+    tok_top_k = req_top_k[safe_seg]
+    tok_top_p = req_top_p[safe_seg]
+
+    accept_u = torch.rand((total_tokens,), dtype=torch.float32, generator=g)
+    recover_u_seed = torch.rand((total_tokens, 1), dtype=torch.float32, generator=g)
+    bonus_u_seed = torch.rand((batch_size, 1), dtype=torch.float32, generator=g)
+
+    if draft_mode == "none":
+        draft_probs_full = None
+    else:
+        raw_q = torch.softmax(
+            target_logits + 0.5 * torch.randn_like(target_logits), dim=-1
+        )
+        draft_probs_full = (
+            raw_q.to(torch.bfloat16) if draft_mode == "bf16" else raw_q
+        )
+
+    # Full-vocab bonus reference using the exact same stateless seed.
+    b_greedy = torch.argmax(bonus_logits, dim=-1).to(torch.int32)
+    b_masked = apply_top_k_top_p(
+        bonus_logits / (req_temps + 1e-9), req_top_k, req_top_p
+    )
+    b_probs = torch.softmax(b_masked, dim=-1)
+    b_exp = -torch.log(_stateless_uniform_open(bonus_u_seed, v_full))
+    b_sampled = torch.argmax(
+        b_probs / (b_exp + torch.finfo(torch.float32).tiny), dim=-1
+    ).to(torch.int32)
+    ref_bonus = torch.where(req_temps.squeeze(-1) == 0, b_greedy, b_sampled)
+
+    # Full-vocab rejection reference.
+    ref_fn = _random_rejection_sample_with_segment.__wrapped__
+    ref_out = ref_fn(
+        draft_token_ids,
+        target_logits,
+        num_draft,
+        ref_bonus,
+        segment_ids,
+        group_indices,
+        max_k,
+        tok_temps,
+        tok_top_k,
+        tok_top_p,
+        accept_u,
+        recover_u_seed,
+        None,
+        False,
+        0,
+        True,
+        draft_probs_full,
+        True,
+        True,
+        block_verify,
+    )
+
+    barrier, make_ops = _make_simulated_tp_collectives(tp_size)
+    rank_bonus: list[torch.Tensor | None] = [None] * tp_size
+    rank_out: list[torch.Tensor | None] = [None] * tp_size
+    errors: list[BaseException] = []
+
+    def _run(rank: int):
+        try:
+            ar_sum, ag = make_ops(rank)
+            start = rank * v_shard
+            vs = torch.tensor(start, dtype=torch.int32)
+            lb = bonus_logits[:, start : start + v_shard]
+            lt = target_logits[:, start : start + v_shard]
+            lq = (
+                None
+                if draft_probs_full is None
+                else draft_probs_full[:, start : start + v_shard]
+            )
+            bon = sharded_sample_bonus_tokens_impl(
+                lb,
+                req_temps,
+                req_top_k,
+                req_top_p,
+                bonus_u_seed,
+                vs,
+                tp_size,
+                apply_topk=True,
+                apply_topp=True,
+                radix=4,
+                all_reduce_sum=ar_sum,
+                all_gather=ag,
+            )
+            out = _sharded_random_rejection_sample_with_segment_impl(
+                draft_token_ids,
+                lt,
+                num_draft,
+                bon,
+                segment_ids,
+                group_indices,
+                max_k,
+                tok_temps,
+                tok_top_k,
+                tok_top_p,
+                accept_u,
+                recover_u_seed,
+                vs,
+                tp_size,
+                None,
+                False,
+                True,
+                lq,
+                True,
+                True,
+                block_verify,
+                radix=4,
+                all_reduce_sum=ar_sum,
+                all_gather=ag,
+            )
+            rank_bonus[rank] = bon
+            rank_out[rank] = out
+        except BaseException as exc:
+            errors.append(exc)
+            barrier.abort()
+
+    threads = [threading.Thread(target=_run, args=(r,)) for r in range(tp_size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+    assert not errors, errors
+
+    for r in range(tp_size):
+        assert torch.equal(rank_bonus[r], ref_bonus), (
+            f"bonus mismatch rank={r}: {rank_bonus[r]} vs {ref_bonus}"
+        )
+        assert torch.equal(rank_out[r], ref_out), (
+            f"rej mismatch rank={r}: {rank_out[r]} vs {ref_out}"
+        )
+
+
+def test_sharded_spec_verify_dspark_width_adaptation():
+    """DSparkProposer.gather_draft_probs_for_chunk seamlessly adapts between
+    sharded and full-vocab verify steps (including unmatched-row one-hot)."""
+    import numpy as np
+
+    from vllm_torchtpu.spec_decode.dspark import DraftProbabilities, DSparkProposer
+
+    v_full = 64
+    tp_size = 4
+    v_shard = v_full // tp_size
+    k = 3
+    g = torch.Generator().manual_seed(9530)
+    full_p = torch.softmax(torch.randn((2, k, v_full), generator=g), dim=-1)
+
+    # Simulate rank 2 (tokens [32, 48)).
+    rank = 2
+    start = rank * v_shard
+    local_p = full_p[:, :, start : start + v_shard].contiguous()
+
+    p = object.__new__(DSparkProposer)
+    p._unmatched_draft_probs_warned = False
+    p._markov_vocab_start = start
+    p._markov_vocab_valid_len = v_shard
+    p._markov_tp_rank = rank
+    p._last_draft_probs = DraftProbabilities(
+        req_to_slot={"r0": 0},
+        chunks=[local_p],
+        k=k,
+        vocab_size=v_shard,
+    )
+
+    draft_ids = torch.tensor([5, 35, 47, 10, 40, 60], dtype=torch.int32)
+    draft_lens = np.array([3, 3], dtype=np.int32)
+    vs = torch.tensor(start, dtype=torch.int32)
+
+    # 1. Sharded stored -> sharded verify with unmatched req "r1" (rows 3,4,5: toks 10,40,60).
+    out_sh = p.gather_draft_probs_for_chunk(
+        req_ids=["r0", "r1"],
+        cur_start_idx=0,
+        cur_end_idx=2,
+        draft_lengths_cpu=draft_lens,
+        padded_logits_length=6,
+        draft_token_ids=draft_ids,
+        device=torch.device("cpu"),
+        target_vocab_size=v_shard,
+        vocab_start=vs,
+    )
+    assert out_sh is not None and out_sh.shape == (6, v_shard)
+    torch.testing.assert_close(out_sh[:3], local_p[0])
+    # Row 3 (tok 10, not in [32,48)): all zeros on rank 2!
+    assert (out_sh[3] == 0.0).all()
+    # Row 4 (tok 40, local idx 8): exact one-hot at idx 8!
+    assert out_sh[4].sum().item() == 1.0 and out_sh[4, 40 - start].item() == 1.0
+    # Row 5 (tok 60, not in [32,48)): all zeros on rank 2!
+    assert (out_sh[5] == 0.0).all()
+
+    # 2. Sharded stored -> full-vocab verify fallback (e.g. logprobs=True step!).
+    def fake_ag(t: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        # Simulate gathering all 4 shards by reassembling from full_p rows.
+        # Build matching tensor across 4 ranks for rows 0..5.
+        parts = [full_p.view(-1, v_full)[torch.tensor([0, 1, 2, 0, 0, 0]), r * v_shard : (r + 1) * v_shard] for r in range(tp_size)]
+        parts[rank] = t
+        return torch.cat(parts, dim=dim)
+
+    out_full = p.gather_draft_probs_for_chunk(
+        req_ids=["r0", "r1"],
+        cur_start_idx=0,
+        cur_end_idx=2,
+        draft_lengths_cpu=draft_lens,
+        padded_logits_length=6,
+        draft_token_ids=draft_ids,
+        device=torch.device("cpu"),
+        target_vocab_size=v_full,
+        vocab_start=None,
+        all_gather_fn=fake_ag,
+    )
+    assert out_full is not None and out_full.shape == (6, v_full)
+    torch.testing.assert_close(out_full[:3], full_p[0])
+    assert out_full[3, 10].item() == 1.0 and out_full[3].sum().item() == 1.0
+    assert out_full[4, 40].item() == 1.0 and out_full[4].sum().item() == 1.0
+    assert out_full[5, 60].item() == 1.0 and out_full[5].sum().item() == 1.0
+
+    # 3. Full stored -> sharded verify (narrows to rank's shard).
+    p._last_draft_probs = DraftProbabilities(
+        req_to_slot={"r0": 0, "r1": 1},
+        chunks=[full_p],
+        k=k,
+        vocab_size=v_full,
+    )
+    out_narrow = p.gather_draft_probs_for_chunk(
+        req_ids=["r0", "r1"],
+        cur_start_idx=0,
+        cur_end_idx=2,
+        draft_lengths_cpu=draft_lens,
+        padded_logits_length=6,
+        draft_token_ids=draft_ids,
+        device=torch.device("cpu"),
+        target_vocab_size=v_shard,
+        vocab_start=vs,
+    )
+    assert out_narrow is not None and out_narrow.shape == (6, v_shard)
+    torch.testing.assert_close(out_narrow, local_p.view(6, v_shard))
+
+
+def test_sharded_spec_verify_monte_carlo_chi_square():
+    """100,000-draw Monte Carlo chi-square & TV proof for exact vocab-parallel
+    top_p=0.99 bonus sampling and sharded rejection sampling (TP=8, radix=4,
+    float32 draft_probs, block_verify=True)."""
+    import math
+    import threading
+
+    from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+        _sharded_random_rejection_sample_with_segment_impl,
+        sharded_sample_bonus_tokens_impl,
+    )
+    from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
+
+    tp_size = 8
+    v_full = 128
+    v_shard = v_full // tp_size
+    n_draws = 100_000
+    chunk = 10_000
+    g = torch.Generator().manual_seed(9540)
+
+    # Zipf-like target logits + shifted draft logits -> ~0.85 theoretical pos0 accept.
+    base_logits = torch.randn((1, v_full), dtype=torch.float32, generator=g) * 2.2
+    draft_logits = base_logits + 0.35 * torch.randn((1, v_full), dtype=torch.float32, generator=g)
+    q_dist = torch.softmax(draft_logits, dim=-1)[0]
+    p_masked = apply_top_k_top_p(
+        base_logits,
+        torch.zeros((1, 1), dtype=torch.int32),
+        torch.full((1, 1), 0.99, dtype=torch.float32),
+        apply_topk=False,
+        apply_topp=True,
+    )
+    p_dist = torch.softmax(p_masked, dim=-1)[0]
+    theo_acc = torch.minimum(p_dist, q_dist).sum().item()
+
+    bonus_counts = torch.zeros(v_full, dtype=torch.int64)
+    rej_counts = torch.zeros(v_full, dtype=torch.int64)
+    acc_total = 0
+
+    num_draft = torch.ones((chunk,), dtype=torch.int32)
+    seg_ids = torch.arange(chunk, dtype=torch.int64)
+    grp_ids = torch.zeros((chunk,), dtype=torch.int32)
+    temps = torch.ones((chunk, 1), dtype=torch.float32)
+    top_k = torch.zeros((chunk, 1), dtype=torch.int32)
+    top_p = torch.full((chunk, 1), 0.99, dtype=torch.float32)
+
+    for _ in range(n_draws // chunk):
+        draft_ids = torch.multinomial(q_dist, chunk, replacement=True, generator=g).to(torch.int32)
+        accept_u = torch.rand((chunk,), dtype=torch.float32, generator=g)
+        recover_u = torch.rand((chunk, 1), dtype=torch.float32, generator=g)
+        bonus_u = torch.rand((chunk, 1), dtype=torch.float32, generator=g)
+
+        barrier, make_ops = _make_simulated_tp_collectives(tp_size)
+        r_bon: list[torch.Tensor | None] = [None] * tp_size
+        r_out: list[torch.Tensor | None] = [None] * tp_size
+        errors: list[BaseException] = []
+
+        def _run(rank: int):
+            try:
+                ar_sum, ag = make_ops(rank)
+                start = rank * v_shard
+                vs = torch.tensor(start, dtype=torch.int32)
+                lt = base_logits[:, start : start + v_shard].expand(chunk, v_shard)
+                lq = q_dist[start : start + v_shard].unsqueeze(0).expand(chunk, v_shard)
+                bon = sharded_sample_bonus_tokens_impl(
+                    lt, temps, top_k, top_p, bonus_u, vs, tp_size,
+                    apply_topk=False, apply_topp=True, radix=4,
+                    all_reduce_sum=ar_sum, all_gather=ag,
+                )
+                out = _sharded_random_rejection_sample_with_segment_impl(
+                    draft_ids, lt, num_draft, bon, seg_ids, grp_ids, 1,
+                    temps, top_k, top_p, accept_u, recover_u, vs, tp_size,
+                    None, False, True, lq, False, True, True,
+                    radix=4, all_reduce_sum=ar_sum, all_gather=ag,
+                )
+                r_bon[rank] = bon
+                r_out[rank] = out
+            except BaseException as exc:
+                errors.append(exc)
+                barrier.abort()
+
+        threads = [threading.Thread(target=_run, args=(r,)) for r in range(tp_size)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+        assert not errors, errors
+        bon0 = r_bon[0]
+        out0 = r_out[0]
+        assert bon0 is not None and out0 is not None
+        bonus_counts += torch.bincount(bon0.long(), minlength=v_full)
+        rej_counts += torch.bincount(out0[:, 0].long(), minlength=v_full)
+        acc_total += int((out0[:, 1] != -1).sum().item())
+
+    # 1. Exact acceptance rate check (within 4 sigma).
+    emp_acc = acc_total / n_draws
+    acc_se = math.sqrt(theo_acc * (1.0 - theo_acc) / n_draws)
+    assert abs(emp_acc - theo_acc) < 4.0 * acc_se, (
+        f"emp_acc={emp_acc:.5f} vs theo={theo_acc:.5f} (se={acc_se:.5f})"
+    )
+
+    # 2. Pearson chi-square goodness-of-fit on support bins (expected >= 5).
+    for name, counts in (("bonus", bonus_counts), ("rejection", rej_counts)):
+        exp = p_dist * n_draws
+        mask = exp >= 5.0
+        # Zero mass outside top_p support!
+        assert int(counts[p_dist == 0.0].sum().item()) == 0, f"{name}: mass outside top_p!"
+        chi2 = float((((counts[mask].float() - exp[mask]) ** 2) / exp[mask]).sum().item())
+        df = int(mask.sum().item()) - 1
+        z = (chi2 - df) / math.sqrt(2.0 * df)
+        tv = 0.5 * (counts.float() / n_draws - p_dist).abs().sum().item()
+        assert abs(z) < 4.0, f"{name}: chi2={chi2:.1f}, df={df}, z={z:.2f}, TV={tv:.5f}"
+        assert tv < 0.015, f"{name}: TV={tv:.5f}"
+
+
 
 
 

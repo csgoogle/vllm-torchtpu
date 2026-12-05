@@ -238,6 +238,7 @@ class DSparkProposer(DFlashProposer):
         self._markov_tp_rank = 0
         self._use_sharded_markov_prob = False
         self._use_sharded_markov_prob_gumbel = False
+        self._keep_draft_probs_sharded = False
         self._markov_global_tok_ids: torch.Tensor | None = None
         self._markov_logit_scale = 1.0
         self._markov_head_dtype: torch.dtype | None = None
@@ -335,6 +336,7 @@ class DSparkProposer(DFlashProposer):
         self._use_sharded_markov_argmax = False
         self._use_sharded_markov_prob = False
         self._use_sharded_markov_prob_gumbel = False
+        self._keep_draft_probs_sharded = False
         self._markov_global_tok_ids = None
         self._local_markov_w2_weight_t = None
         if os.environ.get("TPU_DSPARK_SHARDED_MARKOV", "1").lower() in (
@@ -453,6 +455,12 @@ class DSparkProposer(DFlashProposer):
             self._markov_global_tok_ids = torch.arange(
                 start, eff_end, dtype=torch.int32, device=w2_weight.device
             ).unsqueeze(0)
+        self._keep_draft_probs_sharded = (
+            self._use_sharded_markov_prob
+            and os.environ.get("TPU_SHARDED_SPEC_VERIFY", "0").strip().lower()
+            in ("1", "true", "yes")
+            and getattr(self.runner, "_sharded_spec_verify_owner", None) is not None
+        )
         self._markov_logit_scale = float(getattr(lp, "scale", 1.0))
         self._markov_head_dtype: torch.dtype | None = getattr(lp, "head_dtype", None)
         # Transpose once to canonical (k, n) = [markov_rank, local_vocab] so
@@ -468,7 +476,8 @@ class DSparkProposer(DFlashProposer):
         logger.info(
             "DSpark: enabled vocab-parallel sharded Markov argmax "
             "(tp=%d, local_vocab=[%d, %d), canonical_kn=%s, scale=%g, "
-            "collective=%s, sharded_prob=%s, sharded_prob_gumbel=%s).",
+            "collective=%s, sharded_prob=%s, sharded_prob_gumbel=%s, "
+            "keep_draft_probs_sharded=%s).",
             self._markov_tp_size,
             start,
             eff_end,
@@ -477,6 +486,7 @@ class DSparkProposer(DFlashProposer):
             self._markov_collective,
             self._use_sharded_markov_prob,
             self._use_sharded_markov_prob_gumbel,
+            self._keep_draft_probs_sharded,
         )
 
     def _gather_tp_argmax(
@@ -951,9 +961,12 @@ class DSparkProposer(DFlashProposer):
 
             draft_tokens_chunk = torch.stack(draft_tokens, dim=1)
             local_probs_stack = torch.stack(draft_probs_steps, dim=1)
-            draft_probs_chunk = tensor_model_parallel_all_gather(
-                local_probs_stack, dim=-1
-            )
+            if self._keep_draft_probs_sharded:
+                draft_probs_chunk = local_probs_stack
+            else:
+                draft_probs_chunk = tensor_model_parallel_all_gather(
+                    local_probs_stack, dim=-1
+                )
         else:
             logits = self.draft_model.compute_draft_logits(valid_hidden)
             draft_vocab = logits.shape[-1]
@@ -1275,6 +1288,10 @@ class DSparkProposer(DFlashProposer):
         padded_logits_length: int,
         draft_token_ids: torch.Tensor,
         device: torch.device,
+        *,
+        target_vocab_size: int | None = None,
+        vocab_start: torch.Tensor | None = None,
+        all_gather_fn=None,
     ) -> torch.Tensor | None:
         """Gather stored ``[padded_logits_length, V]`` draft distributions for a
         spec-verify chunk, aligned with ``SpeculativeDecodingManager``'s
@@ -1283,6 +1300,13 @@ class DSparkProposer(DFlashProposer):
         Returns ``None`` if no probabilistic proposal is active or the chunk has
         zero draft tokens. Any unmatched live row (e.g. mixed transition) falls
         back to an exact one-hot distribution at ``draft_token_ids[row]``.
+
+        Supports seamless width adaptation between sharded (``V_shard``) and
+        full-vocab (``V_full``) verify steps when ``target_vocab_size`` is
+        passed: if draft probs were kept sharded but this verify step falls back
+        to full logits (e.g. ``logprobs`` or grammar), gathers on the fly; if
+        draft probs are full-vocab and verify is sharded, narrows to this
+        rank's shard.
         """
         stored = self._last_draft_probs
         if stored is None or padded_logits_length == 0:
@@ -1316,6 +1340,34 @@ class DSparkProposer(DFlashProposer):
         if cursor == 0:
             return None
 
+        need_gather = (
+            target_vocab_size is not None and stored.vocab_size < target_vocab_size
+        )
+        need_narrow = (
+            target_vocab_size is not None and stored.vocab_size > target_vocab_size
+        )
+        ag = (
+            tensor_model_parallel_all_gather
+            if all_gather_fn is None
+            else all_gather_fn
+        )
+
+        def _adapt_width(t: torch.Tensor) -> torch.Tensor:
+            if need_gather:
+                assert target_vocab_size is not None
+                gathered = ag(t, dim=-1)
+                if gathered.shape[-1] > target_vocab_size:
+                    gathered = gathered[..., :target_vocab_size]
+                return gathered
+            if need_narrow:
+                assert target_vocab_size is not None
+                if self._markov_vocab_valid_len == target_vocab_size:
+                    shard_start = self._markov_vocab_start
+                else:
+                    shard_start = self._markov_tp_rank * target_vocab_size
+                return t.narrow(-1, shard_start, target_vocab_size)
+            return t
+
         if len(stored.chunks) == 1:
             flat_probs = stored.chunks[0].view(-1, stored.vocab_size)
             # Zero-copy identity fast path (common steady-state decode case):
@@ -1328,13 +1380,13 @@ class DSparkProposer(DFlashProposer):
                     gather_idx[:cursor], np.arange(cursor, dtype=np.int64)
                 )
             ):
-                return flat_probs
+                return _adapt_width(flat_probs)
         else:
             flat_probs = torch.cat(
                 [c.view(-1, stored.vocab_size) for c in stored.chunks], dim=0
             )
         idx_dev = torch.from_numpy(gather_idx).to(device, non_blocking=True)
-        out = flat_probs.index_select(0, idx_dev)
+        out = _adapt_width(flat_probs.index_select(0, idx_dev))
 
         if unmatched_rows:
             if not self._unmatched_draft_probs_warned:
@@ -1345,14 +1397,18 @@ class DSparkProposer(DFlashProposer):
                     len(unmatched_rows),
                 )
             row_t = torch.tensor(unmatched_rows, dtype=torch.int64, device=device)
-            tok_t = (
-                draft_token_ids.index_select(0, row_t)
-                .to(torch.int64)
-                .clamp(min=0, max=stored.vocab_size - 1)
-            )
+            raw_tok = draft_token_ids.index_select(0, row_t).to(torch.int64)
+            out_v = out.shape[-1]
             out = out.clone()
             out[row_t] = 0.0
-            out[row_t, tok_t] = 1.0
+            if vocab_start is not None and not need_gather:
+                v_start = vocab_start.to(torch.int64)
+                in_shard = (raw_tok >= v_start) & (raw_tok < v_start + out_v)
+                local_tok = (raw_tok - v_start).clamp(0, max(out_v - 1, 0))
+                out[row_t, local_tok] = in_shard.to(out.dtype)
+            else:
+                tok_t = raw_tok.clamp(min=0, max=max(out_v - 1, 0))
+                out[row_t, tok_t] = 1.0
         return out
 
     def _dummy_draft_forward_prob(
