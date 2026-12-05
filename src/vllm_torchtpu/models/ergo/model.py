@@ -86,10 +86,15 @@ from vllm_torchtpu.layers.adapter import (
     moe_routing,
     token_padding,
 )
+from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
     fused_moe_gmm,
     prebuild_fused_moe_kernel,
+)
+from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+    KEEP_VLLM_LAYOUT_ATTR,
+    VllmFp8LinearMethodTPU,
 )
 from vllm_torchtpu.layers.adapter.quantization.mxfp4 import VllmMxfp4MoEMethod
 from vllm_torchtpu.layers.adapter.quantization.mxfp8 import (
@@ -144,6 +149,38 @@ def _sp_reduce_scatter(
     if sp_hierrs_tc is not None and sp_hierrs_tc.armed:
         return sp_hierrs_tc(tensor)
     return tensor_model_parallel_reduce_scatter(tensor.contiguous(), 0)
+
+
+def _supports_sp_prequantized_fp8(linear: nn.Module, sp_min_tokens: int) -> bool:
+    """Whether ``linear`` can consume pre-quantized per-row FP8 activations on SP buckets.
+
+    Mirrors ``VllmFp8LinearMethodTPU.validate_prequantized_config``, except it
+    allows ``0 < w8a16_max_rows < sp_min_tokens`` because every SP bucket
+    (``num_tokens >= sp_min_tokens``) already runs W8A8 FP8 and is therefore
+    bit-exact with ``quantize_all_gather_linear``.
+    """
+    qm = getattr(linear, "quant_method", None)
+    if not isinstance(qm, VllmFp8LinearMethodTPU):
+        return False
+    if qm.w8a16_max_rows and sp_min_tokens <= qm.w8a16_max_rows:
+        return False
+    if qm.online_fp8:
+        policy = qm.online_fp8_policy
+        if policy is not None and policy.weight_scheme == "per_block":
+            return False
+    else:
+        _, requant_dtype, requant_block_size, blockwise_kernel = qm._linear_quant_config
+        if (
+            requant_dtype != torch.float8_e4m3fn
+            or requant_block_size is not None
+            or blockwise_kernel
+        ):
+            return False
+    if getattr(linear, KEEP_VLLM_LAYOUT_ATTR, False) or isinstance(
+        linear, VocabParallelEmbedding
+    ):
+        return False
+    return getattr(linear, "bias", None) is None
 
 
 class ErgoAttention(nn.Module):
@@ -223,8 +260,15 @@ class ErgoAttention(nn.Module):
         x: torch.Tensor,
         *,
         sp_reduce_scatter: bool = False,
+        sp_fp8_ag: bool = False,
+        num_tokens: int | torch.SymInt = 0,
     ) -> torch.Tensor:
-        qkv, _ = self.wqkv(x)
+        if sp_fp8_ag:
+            qkv = dense_sequence_parallel.quantize_all_gather_linear(
+                self.wqkv, x.contiguous(), num_tokens
+            )
+        else:
+            qkv, _ = self.wqkv(x)
         q, k, v = qkv.split((self.q_size, self.kv_size, self.kv_size), dim=-1)
         q = q.reshape(-1, self.num_heads, self.head_dim)
         k = k.reshape(-1, self.num_kv_heads, self.head_dim)
@@ -266,6 +310,7 @@ class ErgoMLP(nn.Module):
         super().__init__()
         assert config.first_dense_intermediate_size is not None
         self._sp_capable = bool(sp_capable)
+        self._sp_fp8_up_ag = False
         self._sp_hierrs_tc = (
             sp_hierrs_tc if sp_hierrs_tc is not None and sp_hierrs_tc.armed else None
         )
@@ -286,9 +331,19 @@ class ErgoMLP(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor, *, sp_reduce_scatter: bool = False
+        self,
+        x: torch.Tensor,
+        *,
+        sp_reduce_scatter: bool = False,
+        sp_fp8_ag: bool = False,
+        num_tokens: int | torch.SymInt = 0,
     ) -> torch.Tensor:
-        up, _ = self.up(x)
+        if sp_fp8_ag:
+            up = dense_sequence_parallel.quantize_all_gather_linear(
+                self.up, x.contiguous(), num_tokens
+            )
+        else:
+            up, _ = self.up(x)
         activated = F.relu(up.float()).square().to(x.dtype)
         output, _ = self.down(activated)
         if sp_reduce_scatter:
@@ -1196,11 +1251,17 @@ class ErgoDecoderLayer(nn.Module):
         sp_active: bool = False,
         num_tokens: int | torch.SymInt = 0,
         tp_rank_buf: torch.Tensor | None = None,
+        sp_fp8_attn_ag: bool = False,
+        gather_next: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if sp_active:
             assert tp_rank_buf is not None
             attn_sp = self.attention(
-                positions, attention_input, sp_reduce_scatter=True
+                positions,
+                attention_input,
+                sp_reduce_scatter=True,
+                sp_fp8_ag=sp_fp8_attn_ag,
+                num_tokens=num_tokens,
             )
             residual, ffn_input_sp = ergo_residual_norm(
                 attn_sp,
@@ -1217,6 +1278,13 @@ class ErgoDecoderLayer(nn.Module):
                     ffn_input_sp, num_tokens, tp_rank_buf
                 )
                 shared_scale = self.feed_forward.shared_expert_output_norm.scale
+            elif getattr(self.feed_forward, "_sp_fp8_up_ag", False):
+                ffn_sp = self.feed_forward(
+                    ffn_input_sp,
+                    sp_reduce_scatter=True,
+                    sp_fp8_ag=True,
+                    num_tokens=num_tokens,
+                )
             else:
                 ffn_input_full = dense_sequence_parallel.all_gather_tokens(
                     ffn_input_sp.contiguous(), num_tokens
@@ -1233,10 +1301,14 @@ class ErgoDecoderLayer(nn.Module):
                 shared=shared_sp,
                 shared_scale=shared_scale,
             )
-            next_full = dense_sequence_parallel.all_gather_tokens(
-                next_sp.contiguous(), num_tokens
+            next_out = (
+                dense_sequence_parallel.all_gather_tokens(
+                    next_sp.contiguous(), num_tokens
+                )
+                if gather_next
+                else next_sp
             )
-            return residual, next_full
+            return residual, next_out
 
         attn_out = self.attention(positions, attention_input)
         residual, ffn_input = ergo_residual_norm(
@@ -1353,6 +1425,10 @@ class ErgoModel(nn.Module, EagleModelMixin):
         self._sp_min_tokens_per_rank = int(
             os.environ.get("ERGO_SP_RESIDUAL_MIN_PER_RANK", "128")
         )
+        self._sp_min_tokens = max(
+            self.ep_ragged_a2a.min_tokens if self.ep_ragged_a2a is not None else 0,
+            self._sp_min_tokens_per_rank * self._tp_size,
+        )
         self.sp_hierrs_tc: ErgoSPHierReduceScatter | None = None
         if self._sp_residual_enabled and _env_bool("ERGO_SP_HIERRS_TC", False):
             hierrs_cand = ErgoSPHierReduceScatter()
@@ -1383,6 +1459,43 @@ class ErgoModel(nn.Module, EagleModelMixin):
             ]
         )
         self.norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
+        self._sp_fp8_attn_ag = False
+        if (
+            self._sp_residual_enabled
+            and _env_bool("ERGO_SP_FP8_ATTN_AG", False)
+            and _ERGO_AUX_CAPTURE != "normed"
+            and self.dtype == torch.bfloat16
+            and self.embed_tokens.weight.device.type == "tpu"
+        ):
+            attn_ok = len(self.layers) > 0 and all(
+                _supports_sp_prequantized_fp8(
+                    cast(ErgoDecoderLayer, layer).attention.wqkv,
+                    self._sp_min_tokens,
+                )
+                for layer in self.layers
+            )
+            up_layers: list[ErgoMLP] = []
+            for layer in self.layers:
+                ff = cast(ErgoDecoderLayer, layer).feed_forward
+                if isinstance(ff, ErgoMLP) and _supports_sp_prequantized_fp8(
+                    ff.up, self._sp_min_tokens
+                ):
+                    up_layers.append(ff)
+            if attn_ok or up_layers:
+                fp8_linear_op.register_fp8_linear_ops()
+                self._sp_fp8_attn_ag = attn_ok
+                for ff in up_layers:
+                    ff._sp_fp8_up_ag = True
+                from vllm_torchtpu.logger import init_logger
+
+                init_logger(__name__).info(
+                    "ERGO_SP_FP8_ATTN_AG armed: attn_layers=%d dense_up_layers=%d "
+                    "(sp_min_tokens=%d, tp_size=%d)",
+                    len(self.layers) if attn_ok else 0,
+                    len(up_layers),
+                    self._sp_min_tokens,
+                    self._tp_size,
+                )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -1402,13 +1515,9 @@ class ErgoModel(nn.Module, EagleModelMixin):
             # Unify inputs_embeds.shape[0] with num_tokens across BOTH SP and
             # non-SP shape_variants traces so their FX input signatures match.
             torch._check(inputs_embeds.shape[0] == num_tokens)
-            sp_min_tokens = max(
-                self.ep_ragged_a2a.min_tokens if self.ep_ragged_a2a is not None else 0,
-                self._sp_min_tokens_per_rank * self._tp_size,
-            )
             sp_active = (
                 shape_variants.can_branch_on_token_count()
-                and num_tokens >= sp_min_tokens
+                and num_tokens >= self._sp_min_tokens
                 and num_tokens % self._tp_size == 0
             )
         else:
@@ -1418,8 +1527,12 @@ class ErgoModel(nn.Module, EagleModelMixin):
                 inputs_embeds.float(), num_tokens, self._tp_rank_buf, self._tp_size
             )
             hidden_sp = self.layers[0].attention_norm(residual, out_dtype=self.dtype)
-            hidden_states = dense_sequence_parallel.all_gather_tokens(
-                hidden_sp.contiguous(), num_tokens
+            hidden_states = (
+                hidden_sp
+                if self._sp_fp8_attn_ag
+                else dense_sequence_parallel.all_gather_tokens(
+                    hidden_sp.contiguous(), num_tokens
+                )
             )
         else:
             residual = inputs_embeds.float()
@@ -1431,6 +1544,7 @@ class ErgoModel(nn.Module, EagleModelMixin):
                 residual, out_dtype=self.dtype
             )
         aux_hidden_states: list[torch.Tensor] = []
+        num_layers = len(self.layers)
         for layer_id, layer in enumerate(self.layers):
             # Aux state for layer i is the residual entering layer i (output of
             # i-1). ERGO_AUX_CAPTURE=normed captures that layer's attention_norm
@@ -1442,10 +1556,9 @@ class ErgoModel(nn.Module, EagleModelMixin):
                     if _ERGO_AUX_CAPTURE == "normed"
                     else residual.to(self.dtype)
                 )
+            is_last = layer_id + 1 == num_layers
             next_norm = (
-                self.layers[layer_id + 1].attention_norm
-                if layer_id + 1 < len(self.layers)
-                else self.norm
+                self.layers[layer_id + 1].attention_norm if not is_last else self.norm
             )
             residual, hidden_states = layer(
                 positions,
@@ -1455,6 +1568,8 @@ class ErgoModel(nn.Module, EagleModelMixin):
                 sp_active=sp_active,
                 num_tokens=num_tokens,
                 tp_rank_buf=self._tp_rank_buf if sp_active else None,
+                sp_fp8_attn_ag=self._sp_fp8_attn_ag,
+                gather_next=(not self._sp_fp8_attn_ag) or is_last,
             )
         if aux_hidden_states:
             if sp_active and _ERGO_AUX_CAPTURE != "normed":

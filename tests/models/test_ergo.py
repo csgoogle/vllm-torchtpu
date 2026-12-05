@@ -4171,3 +4171,297 @@ def test_ergo_custom_placement_accepts_preselected_and_full_tensors() -> None:
     assert torch.equal(param.data, preselected_s)
     with pytest.raises(ValueError, match="ERGO_EXPERT_PLACEMENT requires expert_output_norm.scale"):
         fake_moe._load_expert_output_norm_scale(param, torch.zeros(7, 8, dtype=torch.bfloat16))
+
+
+def test_ergo_sp_fp8_attn_ag_eligibility_and_dispatch(monkeypatch) -> None:
+    """Verify ERGO_SP_FP8_ATTN_AG eligibility checks, bit-exact JAX pre-AG FP8
+    contraction, multi-layer SP collective elimination, and decode-path invariance."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from vllm_torchtpu.layers.adapter import dense_sequence_parallel
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+        KEEP_VLLM_LAYOUT_ATTR,
+        VllmFp8LinearMethodTPU,
+    )
+    from vllm_torchtpu.models.ergo import layers as ergo_layers
+    from vllm_torchtpu.models.ergo import model as ergo_model
+
+    # 1. Eligibility checks (including W8A16 < sp_min_tokens allowance).
+    def _make_linear(
+        *,
+        w8a16_max_rows: int = 0,
+        online_fp8: bool = False,
+        weight_scheme: str = "per_channel",
+        requant_dtype: torch.dtype = torch.float8_e4m3fn,
+        requant_block_size: int | None = None,
+        blockwise_kernel: bool = False,
+        bias: torch.Tensor | None = None,
+        keep_layout: bool = False,
+    ) -> torch.nn.Module:
+        qm = VllmFp8LinearMethodTPU.__new__(VllmFp8LinearMethodTPU)
+        qm.w8a16_max_rows = w8a16_max_rows
+        qm.online_fp8 = online_fp8
+        qm.online_fp8_policy = SimpleNamespace(weight_scheme=weight_scheme)
+        qm._linear_quant_config = (
+            "float8_e4m3fn",
+            requant_dtype,
+            requant_block_size,
+            blockwise_kernel,
+        )
+        lin = torch.nn.Module()
+        lin.quant_method = qm
+        lin.bias = bias
+        if keep_layout:
+            setattr(lin, KEEP_VLLM_LAYOUT_ATTR, True)
+        return lin
+
+    assert ergo_model._supports_sp_prequantized_fp8(_make_linear(w8a16_max_rows=0), 512)
+    assert ergo_model._supports_sp_prequantized_fp8(_make_linear(w8a16_max_rows=216), 512)
+    assert not ergo_model._supports_sp_prequantized_fp8(_make_linear(w8a16_max_rows=512), 512)
+    assert not ergo_model._supports_sp_prequantized_fp8(_make_linear(w8a16_max_rows=1024), 512)
+    assert ergo_model._supports_sp_prequantized_fp8(
+        _make_linear(online_fp8=True, weight_scheme="per_channel"), 512
+    )
+    assert not ergo_model._supports_sp_prequantized_fp8(
+        _make_linear(online_fp8=True, weight_scheme="per_block"), 512
+    )
+    assert not ergo_model._supports_sp_prequantized_fp8(
+        _make_linear(requant_block_size=128), 512
+    )
+    assert not ergo_model._supports_sp_prequantized_fp8(
+        _make_linear(blockwise_kernel=True), 512
+    )
+    assert not ergo_model._supports_sp_prequantized_fp8(
+        _make_linear(requant_dtype=torch.int8), 512
+    )
+    assert not ergo_model._supports_sp_prequantized_fp8(
+        _make_linear(bias=torch.zeros(8)), 512
+    )
+    assert not ergo_model._supports_sp_prequantized_fp8(
+        _make_linear(keep_layout=True), 512
+    )
+    unq = torch.nn.Module()
+    unq.quant_method = object()
+    assert not ergo_model._supports_sp_prequantized_fp8(unq, 512)
+
+    # 2. Bit-exact JAX parity: per-shard quantize -> AG -> prequantized_fp8_matmul
+    #    matches full-tensor BF16 AG -> xla_quantized_matmul bit-for-bit.
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from vllm_torchtpu.kernels.quantized_matmul.util import (
+        quantize_tensor,
+        xla_quantized_matmul,
+    )
+    from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
+
+    key = jax.random.PRNGKey(42)
+    k1, k2 = jax.random.split(key)
+    tp = 8
+    t_full, h_dim, n_out = 64, 256, 128
+    x_full = jax.random.normal(k1, (t_full, h_dim), dtype=jnp.float32).astype(jnp.bfloat16)
+    w_bf16 = jax.random.normal(k2, (n_out, h_dim), dtype=jnp.float32) * 0.1
+    w_q_nk, w_scale = quantize_tensor(w_bf16, jnp.float8_e4m3fn, dim=-1)
+    w_q_kn = jnp.swapaxes(w_q_nk, 0, 1)
+    w_scale_1d = w_scale.reshape(-1)
+
+    ref_out = xla_quantized_matmul(x_full, w_q_kn, w_scale_1d)
+    shards = jnp.split(x_full, tp, axis=0)
+    q_shards, s_shards = zip(
+        *(fp8_linear_op._quantize_fp8_activations_jax(s) for s in shards)
+    )
+    x_q_ag = jnp.concatenate(q_shards, axis=0)
+    x_s_ag = jnp.concatenate(s_shards, axis=0)
+    sp_out = fp8_linear_op._prequantized_fp8_matmul_jax(
+        x_q_ag, x_s_ag, w_q_kn, w_scale_1d
+    )
+    assert bool(jnp.array_equal(ref_out, sp_out)), (
+        f"max diff={float(jnp.max(jnp.abs(ref_out.astype(jnp.float32) - sp_out.astype(jnp.float32))))}"
+    )
+
+    # 3. Multi-layer ErgoDecoderLayer SP dispatch & bit-exact parity + decode invariance.
+    tp_size = 4
+    num_tokens = 16
+    shard_t = num_tokens // tp_size
+    hidden = 8
+    gen = torch.Generator().manual_seed(7)
+
+    def _make_stub_layer(is_dense_mlp: bool) -> ergo_model.ErgoDecoderLayer:
+        layer = ergo_model.ErgoDecoderLayer.__new__(ergo_model.ErgoDecoderLayer)
+        torch.nn.Module.__init__(layer)
+        w_qkv = torch.randn(hidden, 12, generator=gen, dtype=torch.bfloat16) * 0.25
+        w_o = torch.randn(4, hidden, generator=gen, dtype=torch.bfloat16) * 0.25
+
+        attn = ergo_model.ErgoAttention.__new__(ergo_model.ErgoAttention)
+        torch.nn.Module.__init__(attn)
+        attn.head_dim = 4
+        attn.num_heads = 1
+        attn.num_kv_heads = 1
+        attn.q_size = 4
+        attn.kv_size = 4
+        attn._direct_tp_ar = None
+        attn._sp_capable = True
+        attn._sp_hierrs_tc = None
+        attn.rotary_emb = None
+        attn.q_norm = ergo_layers.ErgoRMSNorm(4, 1e-6)
+        attn.k_norm = ergo_layers.ErgoRMSNorm(4, 1e-6)
+        wqkv_mod = torch.nn.Module()
+        wqkv_mod.weight = torch.nn.Parameter(w_qkv, requires_grad=False)
+        wqkv_mod.forward = lambda x, w=w_qkv: (x @ w, None)  # type: ignore[method-assign]
+        attn.wqkv = wqkv_mod
+        attn.attn = lambda q, k, v: q
+        attn.wo = lambda x, w=w_o: (x @ w, None)
+
+        layer.attention_norm = ergo_layers.ErgoRMSNorm(hidden, 1e-6)
+        layer.attention = attn
+        layer.post_attention_norm = ergo_layers.ErgoRMSNorm(hidden, 1e-6)
+        layer.post_attention_residual = ergo_layers.ErgoResidual(hidden)
+        layer.ffn_norm = ergo_layers.ErgoRMSNorm(hidden, 1e-6)
+
+        w_up = torch.randn(hidden, hidden, generator=gen, dtype=torch.bfloat16) * 0.25
+        w_down = torch.randn(hidden, hidden, generator=gen, dtype=torch.bfloat16) * 0.25
+        mlp = ergo_model.ErgoMLP.__new__(ergo_model.ErgoMLP)
+        torch.nn.Module.__init__(mlp)
+        mlp._sp_capable = True
+        mlp._sp_fp8_up_ag = is_dense_mlp
+        mlp._sp_hierrs_tc = None
+        up_mod = torch.nn.Module()
+        up_mod.weight = torch.nn.Parameter(w_up, requires_grad=False)
+        up_mod.forward = lambda x, w=w_up: (x @ w, None)  # type: ignore[method-assign]
+        mlp.up = up_mod
+        mlp.down = lambda x, w=w_down: (x @ w, None)
+        layer.feed_forward = mlp
+
+        layer.post_ffn_norm = ergo_layers.ErgoRMSNorm(hidden, 1e-6)
+        layer.post_ffn_residual = ergo_layers.ErgoResidual(hidden)
+        return layer
+
+    layer0 = _make_stub_layer(is_dense_mlp=True)
+    layer1 = _make_stub_layer(is_dense_mlp=False)
+    final_norm = ergo_layers.ErgoRMSNorm(hidden, 1e-6)
+
+    bf16_ag_calls: list[tuple[int, int]] = []
+    fp8_ag_calls: list[tuple[int, int]] = []
+
+    def _run_two_layers(sp_fp8_attn_ag: bool, sp_active: bool = True):
+        bf16_ag_calls.clear()
+        fp8_ag_calls.clear()
+        layer0.feed_forward._sp_fp8_up_ag = sp_fp8_attn_ag
+        x0_full = torch.randn(
+            num_tokens, hidden, generator=torch.Generator().manual_seed(123), dtype=torch.float32
+        )
+        positions = torch.arange(num_tokens, dtype=torch.int32)
+        if not sp_active:
+            monkeypatch.setattr(
+                ergo_model,
+                "tensor_model_parallel_all_reduce",
+                lambda t: t * tp_size,
+            )
+            h = layer0.attention_norm(x0_full, out_dtype=torch.bfloat16)
+            r, h = layer0(
+                positions,
+                x0_full,
+                h,
+                layer1.attention_norm,
+                sp_active=False,
+                num_tokens=num_tokens,
+                sp_fp8_attn_ag=sp_fp8_attn_ag,
+                gather_next=False,
+            )
+            r, h = layer1(
+                positions,
+                r,
+                h,
+                final_norm,
+                sp_active=False,
+                num_tokens=num_tokens,
+                sp_fp8_attn_ag=sp_fp8_attn_ag,
+                gather_next=True,
+            )
+            return r, h
+
+        # Single-rank equivalent: tile shard `tp_size` times on AG and slice on RS.
+        # Every shard is identical here so tiled AG == exact multi-rank AG.
+        x0_rep = x0_full[:shard_t].repeat(tp_size, 1)
+        r_sp = x0_rep[:shard_t].clone()
+        h_sp = layer0.attention_norm(r_sp, out_dtype=torch.bfloat16)
+
+        monkeypatch.setattr(
+            dense_sequence_parallel,
+            "all_gather_tokens",
+            lambda t, nt: (
+                bf16_ag_calls.append((t.shape[0], t.shape[1]))
+                or t.repeat(tp_size, 1)[:nt]
+            ),
+        )
+        monkeypatch.setattr(
+            dense_sequence_parallel,
+            "quantize_all_gather_linear",
+            lambda lin, t, nt: (
+                fp8_ag_calls.append((t.shape[0], t.shape[1]))
+                or (t.repeat(tp_size, 1)[:nt] @ lin.weight)
+            ),
+        )
+        monkeypatch.setattr(
+            ergo_model,
+            "tensor_model_parallel_reduce_scatter",
+            lambda t, dim=0: (t * tp_size)[:shard_t],
+        )
+        monkeypatch.setattr(
+            ergo_model.small_all_reduce_op,
+            "_RANK",
+            torch.tensor([0], dtype=torch.int32),
+        )
+        monkeypatch.setattr(
+            ergo_model.small_all_reduce_op.shape_variants,
+            "aot_cache_tag",
+            lambda: "trace0",
+        )
+
+        h_in = (
+            h_sp
+            if sp_fp8_attn_ag
+            else dense_sequence_parallel.all_gather_tokens(h_sp.contiguous(), num_tokens)
+        )
+        r_sp, h_mid = layer0(
+            positions,
+            r_sp,
+            h_in,
+            layer1.attention_norm,
+            sp_active=True,
+            num_tokens=num_tokens,
+            tp_rank_buf=torch.tensor([0], dtype=torch.int32),
+            sp_fp8_attn_ag=sp_fp8_attn_ag,
+            gather_next=not sp_fp8_attn_ag,
+        )
+        r_sp, h_out = layer1(
+            positions,
+            r_sp,
+            h_mid,
+            final_norm,
+            sp_active=True,
+            num_tokens=num_tokens,
+            tp_rank_buf=torch.tensor([0], dtype=torch.int32),
+            sp_fp8_attn_ag=sp_fp8_attn_ag,
+            gather_next=True,
+        )
+        return r_sp, h_out, list(bf16_ag_calls), list(fp8_ag_calls)
+
+    r_ref, h_ref, bf16_ref, fp8_ref = _run_two_layers(sp_fp8_attn_ag=False)
+    r_fp8, h_fp8, bf16_fp8, fp8_fp8 = _run_two_layers(sp_fp8_attn_ag=True)
+
+    assert torch.equal(r_ref, r_fp8)
+    assert torch.equal(h_ref, h_fp8)
+    # Without P1: 5 BF16 AGs (l0 attn, l0 mlp, l1 attn, l1 mlp, final norm); 0 FP8 AGs.
+    assert len(bf16_ref) == 5 and len(fp8_ref) == 0
+    # With P1: l0 attn, l0 mlp.up, and l1 attn move to FP8 AG (3 calls); only l1 mlp + final norm stay BF16 AG (2 calls).
+    assert len(fp8_fp8) == 3 and all(s == (shard_t, hidden) for s in fp8_fp8)
+    assert len(bf16_fp8) == 2
+
+    # Non-SP decode path never triggers quantize_all_gather_linear even with sp_fp8_attn_ag=True.
+    r_dec_off, h_dec_off = _run_two_layers(sp_fp8_attn_ag=False, sp_active=False)
+    r_dec_on, h_dec_on = _run_two_layers(sp_fp8_attn_ag=True, sp_active=False)
+    assert torch.equal(r_dec_off, r_dec_on)
+    assert torch.equal(h_dec_off, h_dec_on)
+    assert len(fp8_ag_calls) == 0
