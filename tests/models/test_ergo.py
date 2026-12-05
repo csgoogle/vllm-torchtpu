@@ -3286,6 +3286,35 @@ def test_ergo_sparse_row_vmem_moe_parity(monkeypatch) -> None:
                 assert "tpu_custom_call" in hlo_m
                 assert "stablehlo.while" not in hlo_m and "while(" not in hlo_m
 
+        assert fm._ERGO_VMEM_MOE_SCALE_STRIDE0 is True
+        monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SPARSE_ROW_MIN_TOKENS", 17)
+        for m_r1 in (16, 72):
+            fn_r1 = lambda x_, w1_, w2_, s1_, s2_, tw_, ids_, ns_: fm.ergo_small_batch_vmem_moe(
+                x_, w1_, w2_, s1_, s2_, tw_, ids_, ns_, 1e-12, interpret=False
+            )
+            args_r1 = (
+                jax.ShapeDtypeStruct((m_r1, h_p), jnp.bfloat16),
+                jax.ShapeDtypeStruct((16, h_p, inter_p), jnp.float4_e2m1fn),
+                jax.ShapeDtypeStruct((16, inter_p, h_p), jnp.float4_e2m1fn),
+                jax.ShapeDtypeStruct((16, h_p // 32, inter_p), jnp.uint8),
+                jax.ShapeDtypeStruct((16, inter_p // 32, h_p), jnp.uint8),
+                jax.ShapeDtypeStruct((m_r1, 8), jnp.float32),
+                jax.ShapeDtypeStruct((m_r1, 8), jnp.int32),
+                jax.ShapeDtypeStruct((16, h_p), jnp.float32),
+            )
+            hlo_r1 = jax.jit(fn_r1).trace(*args_r1).lower(lowering_platforms=("tpu",)).as_text()
+            assert "tpu_custom_call" in hlo_r1
+            assert "stablehlo.while" not in hlo_r1 and "while(" not in hlo_r1
+
+    # Verify stride-0 UE8M0 u32 pair decoder matches _decode_ue8m0_bf16 across all 256 byte values.
+    u8_all = jnp.arange(256, dtype=jnp.uint8).reshape(2, 128)
+    ref_bf16_u16 = jax.lax.bitcast_convert_type(
+        fm._decode_ue8m0_bf16(u8_all)[:, 0, :], jnp.uint16
+    ).astype(jnp.uint32)
+    got_pairs = fm._decode_ue8m0_u16_pairs_u32(u8_all)
+    assert bool(jnp.array_equal(got_pairs & jnp.uint32(0xFFFF), ref_bf16_u16))
+    assert bool(jnp.array_equal(got_pairs >> jnp.uint32(16), ref_bf16_u16))
+
 
 def test_ergo_vmem_moe_w4a8_parity_and_tpu7x_lowering(monkeypatch) -> None:
     """Opt-in ERGO_VMEM_MOE_W4A8 e5m2/e4m3 (R=1 & in-SMEM R=2) parity and TPU7x lowering.
