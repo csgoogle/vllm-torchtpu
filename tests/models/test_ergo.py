@@ -3964,3 +3964,170 @@ def test_ergo_vmem_moe_auto_ib_and_vmem_bounds(monkeypatch) -> None:
                 .as_text()
             )
             assert "tpu_custom_call" in hlo
+
+
+def test_ergo_sp_hierrs_tc_eligibility_dispatch_and_lowering(monkeypatch) -> None:
+    """Verify ERGO_SP_HIERRS_TC gating, >=1024 eligibility, module dispatch, and TPU7x split-H lowering."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    import torch
+    from jax.sharding import AbstractDevice, AbstractMesh
+    from jax.sharding import PartitionSpec as P
+
+    import vllm_torchtpu.models.ergo.layers as ergo_layers
+    import vllm_torchtpu.models.ergo.model as ergo_mod
+    from vllm_torchtpu.distributed import small_all_reduce_op
+
+    # 1. Static eligibility checks (T >= 1024 and % 1024 == 0, H=8192 split-H or H=4096 direct).
+    for bad_t in (1, 16, 144, 288, 512, 1536):
+        assert not ergo_layers.ErgoSPHierReduceScatter.is_eligible(
+            torch.empty((bad_t, 8192), dtype=torch.bfloat16)
+        )
+    for good_t in (1024, 2048, 4096):
+        assert ergo_layers.ErgoSPHierReduceScatter.is_eligible(
+            torch.empty((good_t, 8192), dtype=torch.bfloat16)
+        )
+        assert ergo_layers.ErgoSPHierReduceScatter.is_eligible(
+            torch.empty((good_t, 4096), dtype=torch.bfloat16)
+        )
+    assert not ergo_layers.ErgoSPHierReduceScatter.is_eligible(
+        torch.empty((2048, 8192), dtype=torch.float32)
+    )
+    assert not ergo_layers.ErgoSPHierReduceScatter.is_eligible(
+        torch.empty((2048, 16384), dtype=torch.bfloat16)
+    )
+
+    # 2. _sp_reduce_scatter dispatch + ErgoAttention retain + ErgoMLP routing.
+    op_calls: list[tuple[int, int]] = []
+    rs_calls: list[tuple[int, int]] = []
+
+    class _FakeHier(ergo_layers.ErgoSPHierReduceScatter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.armed = True
+            self._op = (
+                lambda x: op_calls.append((x.shape[0], x.shape[1])) or x[: x.shape[0] // 8]
+            )
+
+        def __call__(self, x: torch.Tensor) -> torch.Tensor:
+            x_c = x.contiguous()
+            if not self.is_eligible(x_c):
+                return ergo_mod.tensor_model_parallel_reduce_scatter(x_c, 0)
+            return self._op(x_c)
+
+    monkeypatch.setattr(
+        ergo_mod,
+        "tensor_model_parallel_reduce_scatter",
+        lambda tensor, dim=0: (
+            rs_calls.append((tensor.shape[0], tensor.shape[1])) or tensor[: tensor.shape[0] // 8]
+        ),
+    )
+    hier = _FakeHier()
+    monkeypatch.setattr(small_all_reduce_op, "_RANK", torch.tensor([0], dtype=torch.int32))
+    monkeypatch.setattr(small_all_reduce_op.shape_variants, "aot_cache_tag", lambda: "trace0")
+
+    attn_stub = ergo_mod.ErgoAttention.__new__(ergo_mod.ErgoAttention)
+    torch.nn.Module.__init__(attn_stub)
+    attn_stub.head_dim = 4
+    attn_stub.num_heads = 1
+    attn_stub.num_kv_heads = 1
+    attn_stub.q_size = 4
+    attn_stub.kv_size = 4
+    attn_stub._direct_tp_ar = None
+    attn_stub._sp_capable = True
+    attn_stub._sp_hierrs_tc = hier
+    attn_stub.rotary_emb = None
+    attn_stub.q_norm = lambda q, out_dtype=None: q.to(out_dtype or q.dtype)
+    attn_stub.k_norm = lambda k, out_dtype=None: k.to(out_dtype or k.dtype)
+    attn_stub.wqkv = lambda x: (torch.ones((x.shape[0], 12), dtype=x.dtype), None)
+    attn_stub.attn = lambda q, k, v: q
+    attn_stub.wo = lambda x: (torch.ones((x.shape[0], 8192), dtype=x.dtype), None)
+
+    out_512 = attn_stub.forward(
+        torch.zeros((512,), dtype=torch.int32),
+        torch.ones((512, 8192), dtype=torch.bfloat16),
+        sp_reduce_scatter=True,
+    )
+    out_2048 = attn_stub.forward(
+        torch.zeros((2048,), dtype=torch.int32),
+        torch.ones((2048, 8192), dtype=torch.bfloat16),
+        sp_reduce_scatter=True,
+    )
+    assert out_512.shape == (64, 8192) and out_2048.shape == (256, 8192)
+    assert rs_calls == [(512, 8192)]
+    assert op_calls == [(2048, 8192)]
+
+    mlp_stub = ergo_mod.ErgoMLP.__new__(ergo_mod.ErgoMLP)
+    torch.nn.Module.__init__(mlp_stub)
+    mlp_stub._sp_capable = True
+    mlp_stub._sp_hierrs_tc = hier
+    mlp_stub.up = lambda x: (x, None)
+    mlp_stub.down = lambda x: (torch.ones((x.shape[0], 8192), dtype=x.dtype), None)
+    mlp_1024 = mlp_stub.forward(
+        torch.ones((1024, 8192), dtype=torch.bfloat16), sp_reduce_scatter=True
+    )
+    assert mlp_1024.shape == (128, 8192)
+    assert op_calls == [(2048, 8192), (1024, 8192)]
+
+    # Unarmed / off -> pure fallback even at 2048.
+    off_res = ergo_mod._sp_reduce_scatter(
+        torch.ones((2048, 8192), dtype=torch.bfloat16), None
+    )
+    assert off_res.shape == (256, 8192)
+    assert rs_calls[-1] == (2048, 8192)
+
+    # 3. SymInt shape_variants branching: T=512 vs T=1024/2048 record distinct guards.
+    from torch._dynamo.testing import CompileCounter
+    from vllm_torchtpu.compilation import shape_variants
+
+    def _branch_fn(x: torch.Tensor) -> torch.Tensor:
+        if ergo_layers.ErgoSPHierReduceScatter.is_eligible(x):
+            return x[: x.shape[0] // 8] * 2.0
+        return x[: x.shape[0] // 8]
+
+    monkeypatch.setattr(shape_variants, "can_branch_on_token_count", lambda: True)
+    torch._dynamo.reset()
+    seen_envs: dict[int, object] = {}
+
+    def _capture_backend(gm, example_inputs):
+        tensor_in = next(v for v in example_inputs if isinstance(v, torch.Tensor))
+        size = int(tensor_in.shape[0])
+        seen_envs[size] = shape_variants.trace_shape_env(gm)
+        return CompileCounter()(gm, example_inputs)
+
+    compiled = torch.compile(_branch_fn, backend=_capture_backend)
+    with shape_variants.warmup():
+        t_512 = torch.ones((512, 8192), dtype=torch.bfloat16)
+        torch._dynamo.mark_dynamic(t_512, 0)
+        compiled(t_512)
+        assert shape_variants.unsupported_reason(seen_envs[512], 1024) is not None
+        assert shape_variants.unsupported_reason(seen_envs[512], 2048) is not None
+        t_1024 = torch.ones((1024, 8192), dtype=torch.bfloat16)
+        torch._dynamo.mark_dynamic(t_1024, 0)
+        compiled(t_1024)
+        assert shape_variants.unsupported_reason(seen_envs[1024], 512) is not None
+        assert shape_variants.unsupported_reason(seen_envs[1024], 2048) is None
+
+    # 4. Real TPU7x 8-core Mosaic lowering of split-H=4096x2 stream kernel at T=1024 & T=2048.
+    from jax.sharding import NamedSharding
+
+    mesh = AbstractMesh(
+        (8,), ("d",), abstract_device=AbstractDevice("TPU7x", num_cores=2, platform="tpu")
+    )
+    order = (0, 1, 6, 7, 2, 3, 4, 5)
+    local_fn = ergo_layers.ErgoSPHierReduceScatter.make_local_fn(order, "d")
+    spec = P("d", None)
+    sharding = NamedSharding(mesh, spec)
+    with jax.sharding.use_abstract_mesh(mesh):
+        for m_tok in (1024, 2048):
+            hlo = (
+                jax.jit(
+                    jax.shard_map(
+                        local_fn, mesh=mesh, in_specs=spec, out_specs=spec, check_vma=False
+                    )
+                )
+                .trace(jax.ShapeDtypeStruct((8 * m_tok, 8192), jnp.bfloat16, sharding=sharding))
+                .lower(lowering_platforms=("tpu",))
+                .as_text()
+            )
+            assert hlo.count("tpu_custom_call") >= 2

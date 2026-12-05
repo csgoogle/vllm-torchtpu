@@ -575,6 +575,236 @@ class ErgoDirectTPAllReduce:
         return self._dispatch_op(x.contiguous(), self._rank_tensor)
 
 
+_SP_HIERRS_OP_CACHE: dict[tuple[Any, ...], Any] = {}
+_SP_HIERRS_HIDDEN_FITS_CACHE: dict[int, bool] = {}
+
+
+def _sp_hierrs_stream_row_block() -> int:
+    from vllm_torchtpu.kernels.collectives.hierrs_tc.kernel_stream import (
+        _NUM_DEVICES,
+        _ROW_BLOCK,
+    )
+
+    return _NUM_DEVICES * _ROW_BLOCK
+
+
+def _sp_hierrs_hidden_fits(hidden: int) -> bool:
+    cached = _SP_HIERRS_HIDDEN_FITS_CACHE.get(hidden)
+    if cached is not None:
+        return cached
+    from vllm_torchtpu.kernels.collectives.hierrs_tc.kernel_stream import (
+        _VMEM_HEADROOM_BYTES,
+        _VMEM_LIMIT_BYTES,
+        scratch_bytes,
+    )
+
+    vmem_cap = _VMEM_LIMIT_BYTES - _VMEM_HEADROOM_BYTES
+    fits = scratch_bytes(hidden, 2) <= vmem_cap or (
+        hidden % 2 == 0 and scratch_bytes(hidden // 2, 2) <= vmem_cap
+    )
+    _SP_HIERRS_HIDDEN_FITS_CACHE[hidden] = fits
+    return fits
+
+
+class ErgoSPHierReduceScatter:
+    """Opt-in 8-core Pallas hierarchical reduce-scatter for Ergo SP prefill.
+
+    On single-host 4-chip TPU v7x (``4C_PAIR``: ``DP=1, TP=8, EP=8``), replaces
+    XLA's ``tensor_model_parallel_reduce_scatter`` at BF16 ``T >= 1024`` (where
+    per-rank chunk ``T // 8 >= 128`` and ``% 128 == 0``) with split-``H``
+    (``4096 x 2`` -> ``33 MiB`` VMEM scratch) ``reduce_scatter_stream_local``
+    ordered by ``ep_rank_order()``. Gated behind ``ERGO_SP_HIERRS_TC=1``
+    (default off).
+    """
+
+    def __init__(self) -> None:
+        self.armed = False
+        self._op: Any = None
+        self._num_devices = 8
+
+    @staticmethod
+    def is_eligible(x: torch.Tensor) -> bool:
+        from vllm_torchtpu.compilation import shape_variants
+
+        if x.ndim != 2 or x.dtype != torch.bfloat16:
+            return False
+        hidden = x.shape[1]
+        if not isinstance(hidden, int) or hidden <= 0:
+            return False
+        # Check VMEM fit on static hidden width first; avoid divmod() so
+        # TorchDynamo traces rows symbolically without graph breaks.
+        if not _sp_hierrs_hidden_fits(hidden):
+            return False
+        if torch.compiler.is_compiling() and not shape_variants.can_branch_on_token_count():
+            return False
+        rows = x.shape[0]
+        row_block = _sp_hierrs_stream_row_block()  # 1024 on 8-core TPU v7x
+        return bool(rows >= row_block and rows % row_block == 0)
+
+    @staticmethod
+    def make_local_fn(
+        order: tuple[int, ...], axis_name: str
+    ):
+        """Build the ``shard_map`` local body (direct or split-H stream RS)."""
+        import jax.numpy as jnp
+
+        from vllm_torchtpu.kernels.collectives.hierrs_tc.kernel_stream import (
+            reduce_scatter_stream_local,
+            supports_stream,
+        )
+
+        order_t = tuple(int(r) for r in order)
+        num_devices = len(order_t)
+
+        def _local(part: jax.Array) -> jax.Array:
+            rows, hidden = part.shape
+            itemsize = part.dtype.itemsize
+            if supports_stream(rows, hidden, itemsize):
+                return reduce_scatter_stream_local(
+                    part, axis_name=axis_name, order=order_t
+                )
+            if hidden % 2 == 0 and supports_stream(rows, hidden // 2, itemsize):
+                half = hidden // 2
+                out0 = reduce_scatter_stream_local(
+                    part[:, :half], axis_name=axis_name, order=order_t
+                )
+                out1 = reduce_scatter_stream_local(
+                    part[:, half:], axis_name=axis_name, order=order_t
+                )
+                return jnp.concatenate([out0, out1], axis=-1)
+            sharded = jnp.concatenate(
+                [
+                    part.reshape(num_devices, rows // num_devices, hidden)[r]
+                    for r in order_t
+                ],
+                axis=0,
+            )
+            return jax.lax.psum_scatter(
+                sharded, axis_name, scatter_dimension=0, tiled=True
+            )
+
+        return _local
+
+    def arm(self, device: torch.device) -> bool:
+        """Build/reuse ``pallas::ergo_sp_hierrs_tc`` op. Collective over TP."""
+        if self.armed or device.type != "tpu":
+            return self.armed
+        if not torch.distributed.is_initialized():
+            return False
+
+        from vllm.distributed import parallel_state
+
+        from vllm_torchtpu.distributed.chip_topology import get_chip_topology
+        from vllm_torchtpu.distributed.ep_mesh import (
+            EP_AXIS_NAME,
+            build_ep_mesh,
+            ep_rank_order,
+            get_ep_group,
+        )
+        from vllm_torchtpu.kernels.collectives.hierrs_tc.wrapper import (
+            supports_chip_topology,
+            supports_num_devices,
+        )
+        from vllm_torchtpu.logger import init_logger
+
+        logger = init_logger(__name__)
+        tp = parallel_state.get_tp_group()
+        dp = parallel_state.get_dp_group()
+        ep = get_ep_group()
+        reason: str | None = None
+        if int(dp.world_size) != 1:
+            reason = f"DP world_size={dp.world_size} != 1"
+        elif ep is None:
+            reason = "expert parallelism is off"
+        elif not supports_num_devices(int(tp.world_size)):
+            reason = f"TP world_size={tp.world_size} != 8"
+        elif tuple(int(r) for r in tp.ranks) != tuple(int(r) for r in ep.ranks):
+            reason = "TP ranks differ from EP ranks"
+        elif int(tp.world_size) != int(torch.distributed.get_world_size()):
+            reason = "TP/EP group does not span world"
+        else:
+            topo = get_chip_topology()
+            if topo is None:
+                reason = "chip topology unknown"
+            elif not supports_chip_topology(topo.num_chips, topo.cores_per_chip):
+                reason = f"topology {topo.num_chips}x{topo.cores_per_chip} != 4x2"
+            else:
+                from jax.experimental.pallas import tpu as pltpu
+
+                chip = pltpu.get_tpu_info().chip_version
+                if chip != pltpu.ChipVersion.TPU_7X:
+                    reason = f"chip version {chip} != TPU_7X"
+
+        seen_reasons: list[str | None] = [None] * int(tp.world_size)
+        torch.distributed.all_gather_object(seen_reasons, reason, group=tp.cpu_group)
+        if any(r is not None for r in seen_reasons):
+            logger.info("ERGO_SP_HIERRS_TC=1 skipped: %s", seen_reasons)
+            return False
+
+        mesh = build_ep_mesh(axis_name=EP_AXIS_NAME)
+        order = ep_rank_order()
+        assert mesh is not None and order is not None
+        ids = tuple(int(d.id) for d in mesh.devices.flat)
+        if list(ids) != sorted(ids):
+            logger.warning("ERGO_SP_HIERRS_TC=1 skipped: unsorted mesh ids %s", ids)
+            return False
+
+        tp_ranks = tuple(int(r) for r in tp.ranks)
+        order_t = tuple(int(r) for r in order)
+        num_devices = len(order_t)
+        cache_key = (tp_ranks, order_t, ids)
+        op = _SP_HIERRS_OP_CACHE.get(cache_key)
+        if op is None:
+            from jax.sharding import PartitionSpec as P
+            from torch_tpu._internal import pallas
+
+            spec = P(EP_AXIS_NAME, None)
+            local_fn = self.make_local_fn(order_t, EP_AXIS_NAME)
+
+            def _fn(x: jax.Array) -> jax.Array:
+                return jax.shard_map(
+                    local_fn,
+                    mesh=mesh,
+                    in_specs=spec,
+                    out_specs=spec,
+                    check_vma=False,
+                )(x)
+
+            op = pallas.jax_op(
+                "pallas::ergo_sp_hierrs_tc",
+                _fn,
+                mesh=mesh,
+                input_partition_specs=(spec,),
+                output_partition_specs=(spec,),
+            )
+            op.register_fake(
+                lambda x: x.new_empty((x.shape[0] // num_devices, x.shape[1]))
+            )
+            _SP_HIERRS_OP_CACHE[cache_key] = op
+
+        self._op = op
+        self._num_devices = num_devices
+        self.armed = True
+        logger.info_once(
+            "ERGO_SP_HIERRS_TC armed: 8c TPU v7x split-H hierrs_tc stream (order=%s)",
+            order_t,
+        )
+        return True
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        from vllm.distributed import tensor_model_parallel_reduce_scatter
+
+        x_c = x.contiguous()
+        if (
+            not self.armed
+            or self._op is None
+            or x_c.device.type != "tpu"
+            or not self.is_eligible(x_c)
+        ):
+            return tensor_model_parallel_reduce_scatter(x_c, 0)
+        return self._op(x_c)
+
+
 class ErgoEPRaggedA2AMoE:
     """Optional sequence-parallel ``EP`` ``ragged_all_to_all`` MoE bridge.
 
