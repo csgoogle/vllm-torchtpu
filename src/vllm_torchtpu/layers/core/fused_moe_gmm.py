@@ -1041,11 +1041,20 @@ _ERGO_VMEM_MOE_IB = (
 # Largest token count routed to the VMEM kernel (rounded up to 16 rows inside).
 _ERGO_VMEM_MOE_MAX_TOKENS = int(os.environ.get("ERGO_VMEM_MOE_MAX_TOKENS", "16"))
 # Inner register sub-tile for W1/W2 inside ib=1024 VMEM MoE (1024 measured 42.3us
-# vs 256 45.3us on TPU v7x wave2b/wave2c; override to sweep 256|512|1024).
-_ERGO_VMEM_MOE_SUBTILE = int(os.environ.get("ERGO_VMEM_MOE_SUBTILE", "1024"))
+# vs 256 45.3us at mt=16; set "auto" / "0" for empirical per-bucket subtile:
+# 1024 for mt<=16, 256 for mt>=32 with ib>=1024 [zero VREG spill], 512 for ib=512).
+_ERGO_VMEM_MOE_SUBTILE_RAW = os.environ.get(
+    "ERGO_VMEM_MOE_SUBTILE", "1024"
+).strip().lower()
+_ERGO_VMEM_MOE_SUBTILE = (
+    0
+    if _ERGO_VMEM_MOE_SUBTILE_RAW in ("", "0", "auto")
+    else int(_ERGO_VMEM_MOE_SUBTILE_RAW)
+)
 # 100%-dropless sparse-row VMEM MoE (K1): packs each active expert's routed tokens
-# into compact mt=16 row chunks (looping ceil(cnt/16) chunks on overflow) to eliminate
-# T=36..128 VREG spills and wasted zero-row GEMMs (1.24x faster at T=72, max_diff=0.0).
+# into compact mt-row chunks (looping ceil(cnt/mt) chunks on overflow) to eliminate
+# T=36..432 VREG spills and wasted zero-row GEMMs. Set "auto" / "0" for empirical
+# per-bucket tile selection on TPU v7x (16 for T<=72, 32 for 72<T<=144, 64 for T>144).
 _ERGO_VMEM_MOE_SPARSE_ROW = os.environ.get(
     "ERGO_VMEM_MOE_SPARSE_ROW", "1"
 ).strip().lower() not in ("", "0", "false", "no", "off")
@@ -1055,14 +1064,41 @@ _ERGO_VMEM_MOE_SPARSE_ROW_MIN_TOKENS = int(
 _ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS = int(
     os.environ.get("ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS", "160")
 )
-_ERGO_VMEM_MOE_SPARSE_ROW_TILE = int(
-    os.environ.get("ERGO_VMEM_MOE_SPARSE_ROW_TILE", "16")
+_ERGO_VMEM_MOE_SPARSE_ROW_TILE_RAW = os.environ.get(
+    "ERGO_VMEM_MOE_SPARSE_ROW_TILE", "16"
+).strip().lower()
+_ERGO_VMEM_MOE_SPARSE_ROW_TILE = (
+    0
+    if _ERGO_VMEM_MOE_SPARSE_ROW_TILE_RAW in ("", "0", "auto")
+    else int(_ERGO_VMEM_MOE_SPARSE_ROW_TILE_RAW)
 )
+
+
+def _resolve_ergo_sparse_row_tile(num_tokens: int) -> int:
+    """Select sparse-row ``m_tile`` for ``num_tokens`` (auto: 16 / 32 / 64)."""
+    if _ERGO_VMEM_MOE_SPARSE_ROW_TILE > 0:
+        return _ERGO_VMEM_MOE_SPARSE_ROW_TILE
+    if num_tokens <= 72:
+        return 16
+    if num_tokens <= 144:
+        return 32
+    return 64
+
+
+def _resolve_ergo_vmem_moe_subtile(
+    ib: int, *, use_sparse_row: bool, m_tile: int
+) -> int:
+    """Select inner register ``subtile`` (auto: 1024 for mt<=16, 256 if ib>=1024 else 512)."""
+    if _ERGO_VMEM_MOE_SUBTILE > 0:
+        return _ERGO_VMEM_MOE_SUBTILE
+    if not use_sparse_row or m_tile <= 16:
+        return 1024
+    return 256 if ib >= 1024 else 512
 
 
 def _should_use_ergo_sparse_row(num_tokens: int) -> bool:
     """Return True when ``num_tokens`` selects the sparse-row VMEM MoE kernel."""
-    m_tile = _ERGO_VMEM_MOE_SPARSE_ROW_TILE
+    m_tile = _resolve_ergo_sparse_row_tile(num_tokens)
     min_tokens = max(m_tile + 1, _ERGO_VMEM_MOE_SPARSE_ROW_MIN_TOKENS)
     return (
         _ERGO_VMEM_MOE_SPARSE_ROW
@@ -1462,17 +1498,18 @@ def _vmem_moe_block_step(
     fp8_dtype: jnp.dtype,
     s_scr_ref: jax.Ref | None = None,
     use_stride0_bcast: bool = False,
+    subtile: int = 1024,
 ) -> jax.Array:
     """Shared W1 -> ReLU^2 -> W2 -> RMSNorm sum_sq step for dense & sparse-row VMEM MoE."""
     is_first = b_idx == 0
     is_last = b_idx == n_blocks - 1
-    tib = min(_ERGO_VMEM_MOE_SUBTILE, ib)
+    tib = min(subtile, ib)
     n_tib = ib // tib
-    tn2_sub = min(_ERGO_VMEM_MOE_SUBTILE, tn2)
+    tn2_sub = min(subtile, tn2)
 
     if q_block_size == 32:
         k_blocks = tk // 32
-        tk_sub = min(_ERGO_VMEM_MOE_SUBTILE, tk)
+        tk_sub = min(subtile, tk)
         tk_sub_blocks = tk_sub // 32
         tib_blocks = tib // 32
         ib_blocks = ib // 32
@@ -1715,6 +1752,7 @@ def _run_vmem_moe_active_loop(
     w4a8_mode: str = "off",
     fp8_dtype: jnp.dtype = jnp.float8_e5m2,
     use_stride0_bcast: bool = False,
+    subtile: int = 1024,
 ) -> None:
     """Shared cross-expert double-buffered VMEM MoE inner loop for ``count`` experts."""
     expert_columns = lax.broadcasted_iota(jnp.int32, coeff_ref.shape, 1)
@@ -1796,6 +1834,7 @@ def _run_vmem_moe_active_loop(
                     fp8_dtype=fp8_dtype,
                     s_scr_ref=s_scr_ref,
                     use_stride0_bcast=use_stride0_bcast,
+                    subtile=subtile,
                 )
 
             rstd = lax.rsqrt(sum_sq * inv_h + eps)
@@ -1859,6 +1898,7 @@ def _ergo_small_batch_vmem_moe_kernel(
     w4a8_mode: str = "off",
     fp8_dtype: jnp.dtype = jnp.float8_e5m2,
     use_stride0_bcast: bool = False,
+    subtile: int = 1024,
 ) -> None:
     """Cross-expert double-buffered VMEM MoE for Ergo MXFP8/MXFP4 (R=1)."""
 
@@ -1901,6 +1941,7 @@ def _ergo_small_batch_vmem_moe_kernel(
         w4a8_mode=w4a8_mode,
         fp8_dtype=fp8_dtype,
         use_stride0_bcast=use_stride0_bcast,
+        subtile=subtile,
     )
 
 
@@ -1944,6 +1985,7 @@ def _ergo_replicated_vmem_moe_kernel(
     w4a8_mode: str = "off",
     fp8_dtype: jnp.dtype = jnp.float8_e5m2,
     use_stride0_bcast: bool = False,
+    subtile: int = 1024,
 ) -> None:
     """In-kernel 2-pass SMEM deterministic R-choice load balancer + VMEM MoE.
 
@@ -2058,6 +2100,7 @@ def _ergo_replicated_vmem_moe_kernel(
         w4a8_mode=w4a8_mode,
         fp8_dtype=fp8_dtype,
         use_stride0_bcast=use_stride0_bcast,
+        subtile=subtile,
     )
 
 
@@ -2146,6 +2189,7 @@ def _run_sparse_row_vmem_moe_loop(
     w4a8_mode: str = "off",
     fp8_dtype: jnp.dtype = jnp.float8_e5m2,
     use_stride0_bcast: bool = False,
+    subtile: int = 1024,
 ) -> None:
     """Shared double-buffered sparse-row VMEM MoE chunk loop (R=1 & R=2)."""
     inv_h = 1.0 / float(h)
@@ -2236,6 +2280,7 @@ def _run_sparse_row_vmem_moe_loop(
                 fp8_dtype=fp8_dtype,
                 s_scr_ref=s_scr_ref,
                 use_stride0_bcast=use_stride0_bcast,
+                subtile=subtile,
             )
 
         # Per-expert FP32 RMSNorm on compact m_tile rows + bit-exact scatter-add.
@@ -2306,6 +2351,7 @@ def _ergo_sparse_row_vmem_moe_kernel(
     w4a8_mode: str = "off",
     fp8_dtype: jnp.dtype = jnp.float8_e5m2,
     use_stride0_bcast: bool = False,
+    subtile: int = 1024,
 ) -> None:
     """100%-dropless sparse-row VMEM MoE (K1, R=1) with hoisted x_tile_ref."""
     _run_sparse_row_vmem_moe_loop(
@@ -2343,6 +2389,7 @@ def _ergo_sparse_row_vmem_moe_kernel(
         w4a8_mode=w4a8_mode,
         fp8_dtype=fp8_dtype,
         use_stride0_bcast=use_stride0_bcast,
+        subtile=subtile,
     )
 
 
@@ -2392,6 +2439,7 @@ def _ergo_replicated_sparse_row_vmem_moe_kernel(
     w4a8_mode: str = "off",
     fp8_dtype: jnp.dtype = jnp.float8_e5m2,
     use_stride0_bcast: bool = False,
+    subtile: int = 1024,
 ) -> None:
     """In-kernel 0.6us SMEM 2-pass R-choice balancer + sparse-row VMEM MoE (K1, R>1)."""
     e_tot = ep_size * n_prim
@@ -2522,6 +2570,7 @@ def _ergo_replicated_sparse_row_vmem_moe_kernel(
         w4a8_mode=w4a8_mode,
         fp8_dtype=fp8_dtype,
         use_stride0_bcast=use_stride0_bcast,
+        subtile=subtile,
     )
 
 
@@ -2539,11 +2588,17 @@ def _ergo_vmem_stride0_eligible(
     tn2: int,
     *,
     interpret: bool = False,
+    subtile: int | None = None,
 ) -> tuple[int, int, int, bool]:
     """Return ``(tib, tk_sub, tn2_sub, use_stride0_bcast)`` with loop-exact guards."""
-    tib = min(_ERGO_VMEM_MOE_SUBTILE, ib)
-    tk_sub = min(_ERGO_VMEM_MOE_SUBTILE, tk)
-    tn2_sub = min(_ERGO_VMEM_MOE_SUBTILE, tn2)
+    eff_sub = (
+        subtile
+        if subtile is not None
+        else (_ERGO_VMEM_MOE_SUBTILE if _ERGO_VMEM_MOE_SUBTILE > 0 else 1024)
+    )
+    tib = min(eff_sub, ib)
+    tk_sub = min(eff_sub, tk)
+    tn2_sub = min(eff_sub, tn2)
     use_stride0 = (
         _ERGO_VMEM_MOE_SCALE_STRIDE0
         and q_block_size == 32
@@ -2620,8 +2675,14 @@ def can_use_ergo_small_batch_vmem_moe(
     if spec is None:
         return False
     qbs, scale_dtype, _ = spec
+    m_pad = max(16, -(-m // 16) * 16)
+    m_tile = _resolve_ergo_sparse_row_tile(m)
+    use_sparse_row = _should_use_ergo_sparse_row(m)
+    subtile = _resolve_ergo_vmem_moe_subtile(
+        ib, use_sparse_row=use_sparse_row, m_tile=m_tile
+    )
     tib, tk_sub, tn2_sub, use_stride0_bcast = _ergo_vmem_stride0_eligible(
-        qbs, ib, tk, tn2, interpret=False
+        qbs, ib, tk, tn2, interpret=False, subtile=subtile
     )
     if (
         tib <= 0
@@ -2640,9 +2701,6 @@ def can_use_ergo_small_batch_vmem_moe(
         return False
     w_bits = jax.dtypes.itemsize_bits(w1.dtype)
     scale_bytes = jnp.dtype(scale_dtype).itemsize
-    m_pad = max(16, -(-m // 16) * 16)
-    m_tile = _ERGO_VMEM_MOE_SPARSE_ROW_TILE
-    use_sparse_row = _should_use_ergo_sparse_row(m)
     w4a8_mode, _ = _resolve_ergo_vmem_w4a8_mode(m_tile if use_sparse_row else m_pad)
     x_q_bytes = (
         (m_tile if use_sparse_row else m_pad) * h
@@ -2736,8 +2794,11 @@ def ergo_small_batch_vmem_moe(
     s1_in = w1_scale.squeeze(2) if is_4d_scale else w1_scale
     s2_in = w2_scale.squeeze(2) if is_4d_scale else w2_scale
 
-    m_tile = _ERGO_VMEM_MOE_SPARSE_ROW_TILE
+    m_tile = _resolve_ergo_sparse_row_tile(num_tokens)
     use_sparse_row = _should_use_ergo_sparse_row(num_tokens)
+    subtile = _resolve_ergo_vmem_moe_subtile(
+        ib, use_sparse_row=use_sparse_row, m_tile=m_tile
+    )
     m_act = m_tile if use_sparse_row else m
     w4a8_mode, fp8_dtype = _resolve_ergo_vmem_w4a8_mode(m_act)
     if q_block_size >= 128 and w4a8_mode == "off":
@@ -2778,7 +2839,7 @@ def ergo_small_batch_vmem_moe(
         pl.BlockSpec(memory_space=pltpu.HBM),
     ]
     tib, _, tn2_sub, use_stride0_bcast = _ergo_vmem_stride0_eligible(
-        q_block_size, ib, tk, tn2, interpret=interpret
+        q_block_size, ib, tk, tn2, interpret=interpret, subtile=subtile
     )
     s_scr_shape = (
         (max(tk // 32, ib // 32), 1, max(tib, tn2_sub))
@@ -2797,7 +2858,8 @@ def ergo_small_batch_vmem_moe(
         pltpu.VMEM(s_scr_shape, jnp.uint32),
         pltpu.SemaphoreType.DMA((2, 4)),
     ]
-    mode_tag = f"_b{q_block_size}_{w4a8_mode}" if q_block_size >= 128 else ""
+    sub_tag = f"_st{subtile}" if subtile != 1024 else ""
+    mode_tag = (f"_b{q_block_size}_{w4a8_mode}" if q_block_size >= 128 else "") + sub_tag
 
     def _call_sparse_row(coeff_active: jax.Array, name_tag: str) -> jax.Array:
         chunk_e, chunk_p, num_chunks = _build_sparse_vmem_chunks(
@@ -2826,6 +2888,7 @@ def ergo_small_batch_vmem_moe(
                 w4a8_mode=w4a8_mode,
                 fp8_dtype=fp8_dtype,
                 use_stride0_bcast=use_stride0_bcast,
+                subtile=subtile,
             ),
             out_shape=jax.ShapeDtypeStruct((m, h), jnp.bfloat16),
             grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -2942,6 +3005,7 @@ def ergo_small_batch_vmem_moe(
                     w4a8_mode=w4a8_mode,
                     fp8_dtype=fp8_dtype,
                     use_stride0_bcast=use_stride0_bcast,
+                    subtile=subtile,
                 ),
                 out_shape=jax.ShapeDtypeStruct((m, h), jnp.bfloat16),
                 grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -3015,6 +3079,7 @@ def ergo_small_batch_vmem_moe(
                 w4a8_mode=w4a8_mode,
                 fp8_dtype=fp8_dtype,
                 use_stride0_bcast=use_stride0_bcast,
+                subtile=subtile,
             ),
             out_shape=jax.ShapeDtypeStruct((m, h), jnp.bfloat16),
             grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -3080,6 +3145,7 @@ def ergo_small_batch_vmem_moe(
             w4a8_mode=w4a8_mode,
             fp8_dtype=fp8_dtype,
             use_stride0_bcast=use_stride0_bcast,
+            subtile=subtile,
         ),
         out_shape=jax.ShapeDtypeStruct((m, h), jnp.bfloat16),
         grid_spec=pltpu.PrefetchScalarGridSpec(

@@ -4465,3 +4465,51 @@ def test_ergo_sp_fp8_attn_ag_eligibility_and_dispatch(monkeypatch) -> None:
     assert torch.equal(r_dec_off, r_dec_on)
     assert torch.equal(h_dec_off, h_dec_on)
     assert len(fp8_ag_calls) == 0
+
+
+def test_ergo_sparse_row_auto_tile_and_subtile(monkeypatch):
+    """Per-bucket auto m_tile/subtile selection matches TPU v7x empirical law."""
+    from vllm_torchtpu.layers.core import fused_moe_gmm as gmm
+
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW", True)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_MIN_TOKENS", 17)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS", 432)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_IB", 0)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE", 0)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SUBTILE", 0)
+
+    expected = {
+        1: (False, 16, 1024),
+        16: (False, 16, 1024),
+        18: (True, 16, 1024),
+        72: (True, 16, 1024),
+        128: (True, 32, 256),
+        144: (True, 32, 256),
+        180: (True, 64, 256),
+        216: (True, 64, 256),
+        256: (True, 64, 256),
+        288: (True, 64, 512),
+        432: (True, 64, 512),
+    }
+    for t, (exp_sr, exp_tile, exp_sub) in expected.items():
+        ib = gmm._resolve_ergo_vmem_moe_ib(t, 4096)
+        use_sr = gmm._should_use_ergo_sparse_row(t)
+        m_tile = gmm._resolve_ergo_sparse_row_tile(t)
+        sub = gmm._resolve_ergo_vmem_moe_subtile(
+            ib, use_sparse_row=use_sr, m_tile=m_tile
+        )
+        assert (use_sr, m_tile, sub) == (exp_sr, exp_tile, exp_sub), (
+            f"T={t}: got {(use_sr, m_tile, sub)}, expected {(exp_sr, exp_tile, exp_sub)}"
+        )
+        tib, tk_sub, tn2_sub, _ = gmm._ergo_vmem_stride0_eligible(
+            32, ib, 1024, 1024, interpret=False, subtile=sub
+        )
+        assert ib % tib == 0 and 1024 % tk_sub == 0 and 1024 % tn2_sub == 0
+
+    # Explicit int overrides take precedence over auto.
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE", 32)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SUBTILE", 512)
+    assert gmm._resolve_ergo_sparse_row_tile(18) == 32
+    assert gmm._should_use_ergo_sparse_row(18) is False
+    assert gmm._should_use_ergo_sparse_row(72) is True
+    assert gmm._resolve_ergo_vmem_moe_subtile(1024, use_sparse_row=True, m_tile=32) == 512
