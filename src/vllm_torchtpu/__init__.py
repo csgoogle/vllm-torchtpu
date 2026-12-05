@@ -1278,6 +1278,45 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
             try:
                 return original_promote(kv_cache_spec)
             except ValueError:
+                from vllm.v1.kv_cache_interface import (
+                    FullAttentionSpec,
+                    SlidingWindowSpec,
+                )
+
+                # Heterogeneous sliding windows alongside full-attention layers
+                # (e.g. target SWA-512 + Full + DSpark SWA-32768 when unifying
+                # with --disable-hybrid-kv-cache-manager): full-attention slots
+                # already retain every token, so clear window bounds before
+                # retrying uniform promotion; Mamba/incompatible dicts keep
+                # falling back unchanged.
+                if (
+                    kv_cache_spec
+                    and all(
+                        isinstance(s, (FullAttentionSpec, SlidingWindowSpec))
+                        for s in kv_cache_spec.values()
+                    )
+                    and any(
+                        isinstance(s, FullAttentionSpec)
+                        for s in kv_cache_spec.values()
+                    )
+                    and any(
+                        isinstance(s, SlidingWindowSpec)
+                        for s in kv_cache_spec.values()
+                    )
+                ):
+                    normalized = {
+                        name: (
+                            replace(spec, sliding_window=None)
+                            if isinstance(spec, (FullAttentionSpec, SlidingWindowSpec))
+                            and spec.sliding_window is not None
+                            else spec
+                        )
+                        for name, spec in kv_cache_spec.items()
+                    }
+                    try:
+                        return original_promote(normalized)
+                    except ValueError:
+                        return kv_cache_spec
                 return kv_cache_spec
 
         patched_promote._tpu_hybrid_promote_patch = True

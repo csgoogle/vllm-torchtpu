@@ -275,10 +275,14 @@ def _stage3_recycled_transfer_pages(
 
 def _stage3_group_window_tokens(group_spec: Any) -> int | None:
     """The sliding window of a cache group, or None if it is full attention."""
-    # A UniformTypeKVCacheSpecs wrapper has no sliding_window of its own, and
-    # its layers are uniform, so any one of them answers for the group.
+    # A UniformTypeKVCacheSpecs wrapper has no sliding_window of its own; when
+    # --disable-hybrid-kv-cache-manager mixes SWA + Full layers into one group,
+    # any unwindowed layer retains the full prompt so old blocks are never freed.
     specs = getattr(group_spec, "kv_cache_specs", None)
     if specs:
+        windows = [getattr(s, "sliding_window", None) for s in specs.values()]
+        if any(not w for w in windows):
+            return None
         group_spec = next(iter(specs.values()))
     window = getattr(group_spec, "sliding_window", None)
     return int(window) if window else None
@@ -2233,9 +2237,18 @@ class TPURaidenConnectorWorker:
             return
 
         topology = self._raiden_hybrid_admission_topology()
-        head_geometry = None if self._stage3_kimi else self._gdn_head_geometry()
-        if self.is_producer and head_geometry is not None:
-            self._validate_gdn_transfer_geometry(head_geometry)
+        has_gdn_heads = (
+            self._model_config_int("linear_num_key_heads", 0) > 0
+            or self._model_config_int("linear_num_value_heads", 0) > 0
+        )
+        head_geometry = (
+            None
+            if (self._stage3_kimi or not has_gdn_heads)
+            else self._gdn_head_geometry()
+        )
+        if self.is_producer and not self._stage3_kimi:
+            if head_geometry is not None:
+                self._validate_gdn_transfer_geometry(head_geometry)
             _raiden_dst_dcp_size(self.vllm_config)
         controller_address = self._require_reshard_controller_address()
 
@@ -2270,13 +2283,19 @@ class TPURaidenConnectorWorker:
             raw_tensors=raw_tensors,
             mamba_group_ordinal_by_layer=mamba_group_ordinal_by_layer,
         )
-        # The MTP draft's attention layers order and tag after the target's
-        # layers, so `mtp.layers.0` never collides with `model.layers.0`.
+        # The MTP / DFlash / DSpark draft's attention layers order and tag
+        # after the target's layers, so `mtp.layers.0` never collides with
+        # `model.layers.0` and checkpoints whose draft layers already start at
+        # `num_hidden_layers` preserve their index.
+        from vllm_torchtpu.spec_decode.dflash import DFlashProposer
         from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
         layer_index_by_name: dict[str, int] = {}
         drafter = getattr(runner, "drafter", None)
-        if isinstance(drafter, Eagle3Proposer) and drafter._draft_attn_layer_names:
+        if (
+            isinstance(drafter, (Eagle3Proposer, DFlashProposer))
+            and drafter._draft_attn_layer_names
+        ):
             num_hidden_layers = self._model_config_int("num_hidden_layers", 0)
             for name in drafter._draft_attn_layer_names:
                 index = rpm.layer_index_from_name(name)
@@ -2284,7 +2303,9 @@ class TPURaidenConnectorWorker:
                     raise ValueError(
                         f"draft attention layer has no layer index: {name}"
                     )
-                layer_index_by_name[name] = num_hidden_layers + index
+                layer_index_by_name[name] = (
+                    index if index >= num_hidden_layers else num_hidden_layers + index
+                )
         if self._stage3_kimi:
             if runner.bm_pool_layout is not None:
                 raise NotImplementedError(
@@ -2293,17 +2314,27 @@ class TPURaidenConnectorWorker:
                 )
             manifest = rpm.build_kimi_k3_pool_manifest(**manifest_args)
         else:
-            assert head_geometry is not None
-            gdn_geometry = rpm.GdnHeadGeometry(
-                local_key_heads=head_geometry.local_num_kq_heads,
-                local_value_heads=head_geometry.local_num_v_heads,
-                key_head_dim=self._model_config_int("linear_key_head_dim", 1),
-                value_head_dim=self._model_config_int(
-                    "linear_value_head_dim",
-                    self._model_config_int("linear_key_head_dim", 1),
-                ),
-                conv_kernel_size=self._model_config_int("linear_conv_kernel_dim", 4),
-            )
+            if head_geometry is None and group_ordinals:
+                head_geometry = self._gdn_head_geometry()
+            if head_geometry is None:
+                gdn_geometry = rpm.GdnHeadGeometry(
+                    local_key_heads=0,
+                    local_value_heads=0,
+                    key_head_dim=1,
+                    value_head_dim=1,
+                    conv_kernel_size=4,
+                )
+            else:
+                gdn_geometry = rpm.GdnHeadGeometry(
+                    local_key_heads=head_geometry.local_num_kq_heads,
+                    local_value_heads=head_geometry.local_num_v_heads,
+                    key_head_dim=self._model_config_int("linear_key_head_dim", 1),
+                    value_head_dim=self._model_config_int(
+                        "linear_value_head_dim",
+                        self._model_config_int("linear_key_head_dim", 1),
+                    ),
+                    conv_kernel_size=self._model_config_int("linear_conv_kernel_dim", 4),
+                )
             if _raiden_seq_on_lane_layout():
                 if runner.bm_pool_layout is not None:
                     raise NotImplementedError(
