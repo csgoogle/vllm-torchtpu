@@ -1188,7 +1188,7 @@ class DFlashProposer:
 
         r_idx = torch.arange(r_count, dtype=torch.int32, device=dev)
         active = (r_idx < orig_rd[2]) & (q_s > 0)
-        n_active = active.to(torch.int32).sum()
+        n_active = active.sum(dtype=torch.int32)
         order = torch.argsort((~active).to(torch.int32), stable=True)
 
         zero_r = torch.zeros_like(q_s)
@@ -1202,7 +1202,7 @@ class DFlashProposer:
         kv_comp = torch.where(active[order], kv_s[order], zero_r)
         bt_comp = orig_bt.view(r_count, -1)[order].reshape(-1)
         zero_s = torch.zeros((), dtype=torch.int32, device=dev)
-        rd_comp = torch.stack([zero_s, zero_s, n_active])
+        rd_comp = torch.stack([zero_s, zero_s, n_active]).to(torch.int32)
 
         return AttentionMetadata(
             input_positions=sub_positions,

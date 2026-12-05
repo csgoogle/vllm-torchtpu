@@ -4355,6 +4355,11 @@ def test_p3_chunked_ctx_kv_metadata_and_cache_bit_exact(monkeypatch):
     for lo in range(0, total_tokens, chunk_s):
         hi = lo + chunk_s
         sub_md = DFlashProposer._slice_ctx_kv_metadata(md_full, lo, hi, pos_all[lo:hi])
+        assert sub_md.query_start_loc.dtype == torch.int32
+        assert sub_md.seq_lens.dtype == torch.int32
+        assert sub_md.block_tables.dtype == torch.int32
+        assert sub_md.request_distribution.dtype == torch.int32
+        assert sub_md.input_positions.dtype == torch.int32
         _run_scatter(kv_chunked, k_all[lo:hi], v_all[lo:hi], sub_md)
 
     assert torch.equal(kv_chunked, kv_ref), "Chunked ctx-KV write diverged from full write!"
