@@ -4241,6 +4241,173 @@ def test_sharded_spec_verify_monte_carlo_chi_square():
         assert tv < 0.015, f"{name}: TV={tv:.5f}"
 
 
+def test_sharded_fc_rank_invariant_index_select_parity(monkeypatch):
+    """Wave-5 #1228: TPU_DFLASH_SHARDED_FC=1 uses device tensor `_fc_rank_t` +
+    `index_select` (zero rank-specialized Python int slice) and matches full fc."""
+    from vllm_torchtpu.spec_decode import dflash as dflash_mod
+    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+
+    tp_size = 8
+    in_dim = 64
+    out_dim = 16
+    num_tokens = 12
+    g = torch.Generator().manual_seed(1228)
+    x = torch.randn((num_tokens, in_dim), dtype=torch.float32, generator=g)
+    w_full = torch.randn((out_dim, in_dim), dtype=torch.float32, generator=g)
+    ref_out = F.linear(x, w_full)
+
+    partials = []
+    for rank in range(tp_size):
+        p = object.__new__(DFlashProposer)
+        p._draft_replicated = False
+        fc_mod = SimpleNamespace(weight=w_full, bias=None, quant_method=None)
+        p.draft_model = SimpleNamespace(
+            model=SimpleNamespace(use_aux_hidden_state=True, fc=fc_mod)
+        )
+        monkeypatch.setenv("TPU_DFLASH_SHARDED_FC", "1")
+        monkeypatch.setattr(dflash_mod, "get_tensor_model_parallel_world_size", lambda: tp_size)
+        monkeypatch.setattr(dflash_mod, "get_tensor_model_parallel_rank", lambda r=rank: r)
+        p._init_sharded_fc()
+        assert p._use_sharded_fc is True
+        assert p._fc_tp_size == tp_size
+        assert p._fc_col_chunk == in_dim // tp_size
+        assert isinstance(p._fc_rank_t, torch.Tensor) and p._fc_rank_t.tolist() == [rank]
+        local_in = (
+            x.view(num_tokens, p._fc_tp_size, p._fc_col_chunk)
+            .index_select(1, p._fc_rank_t)
+            .squeeze(1)
+        )
+        # Bit-exact match to legacy slice.
+        assert torch.equal(local_in, x[:, p._fc_col_start : p._fc_col_end])
+        partials.append(torch.matmul(local_in, p._local_fc_weight))
+
+    sharded_sum = sum(partials)
+    torch.testing.assert_close(sharded_sum, ref_out, atol=1e-5, rtol=1e-5)
+
+
+def test_p3_chunked_ctx_kv_metadata_and_cache_bit_exact(monkeypatch):
+    """Wave-5 P3 (#1201/#1202): splitting ctx-KV update into <= S-token
+    sub-chunks writes the EXACT same physical KV cache slots bit-for-bit across
+    mixed decode + straddling prefill + trailing prefill + empty trailing chunk."""
+    from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+
+    block_size = 4
+    num_blocks_per_req = 8
+    total_phys_blocks = 40
+    nkv = 2
+    hd = 4
+    num_reqs_pad = 6
+    total_tokens = 32  # split into 2 x 16 sub-chunks!
+    chunk_s = 16
+
+    def _run_scatter(kv_cache, k_tok, v_tok, md):
+        # Reference RPA v3 paged KV-cache writer (pure per-token write).
+        n_active = int(md.request_distribution[2].item())
+        cu = md.query_start_loc
+        kv_lens = md.seq_lens
+        bt = md.block_tables.view(num_reqs_pad, num_blocks_per_req)
+        for r in range(n_active):
+            q_lo = int(cu[r].item())
+            q_hi = int(cu[r + 1].item())
+            q_len = q_hi - q_lo
+            assert q_len > 0, f"RPA invariant violated: active req {r} has q_len=0!"
+            kv_end = int(kv_lens[r].item())
+            kv_start = kv_end - q_len
+            assert kv_start >= 0
+            for j in range(q_len):
+                log_pos = kv_start + j
+                blk_idx = log_pos // block_size
+                blk_off = log_pos % block_size
+                phys_blk = int(bt[r, blk_idx].item())
+                kv_cache[phys_blk, blk_off, 0] = k_tok[q_lo + j]
+                kv_cache[phys_blk, blk_off, 1] = v_tok[q_lo + j]
+
+    g = torch.Generator().manual_seed(4096)
+    k_all = torch.randn((total_tokens, nkv, hd), generator=g)
+    v_all = torch.randn((total_tokens, nkv, hd), generator=g)
+    pos_all = torch.arange(total_tokens, dtype=torch.int32)
+
+    # Scenario 1: Mixed batch!
+    # req 0: decode (q=1, kv_end=7) -> tok [0, 1)
+    # req 1: verify (q=5, kv_end=14) -> tok [1, 6)
+    # req 2: huge prefill STRADDLING 16 (q=18, kv_end=22) -> tok [6, 24)
+    # req 3: trailing prefill ONLY in chunk 1 (q=4, kv_end=10) -> tok [24, 28)
+    # req 4..5: inactive padded slots (stale cu/bt must be ignored!)
+    bt = torch.zeros((num_reqs_pad, num_blocks_per_req), dtype=torch.int32)
+    for r in range(4):
+        bt[r] = torch.arange(r * num_blocks_per_req, (r + 1) * num_blocks_per_req, dtype=torch.int32)
+    cu = torch.tensor([0, 1, 6, 24, 28, 28, 28], dtype=torch.int32)
+    kv_lens = torch.tensor([7, 14, 22, 10, 99, 99], dtype=torch.int32)
+    rd = torch.tensor([1, 2, 4], dtype=torch.int32)
+    md_full = AttentionMetadata(
+        input_positions=pos_all,
+        block_tables=bt.reshape(-1),
+        seq_lens=kv_lens,
+        query_start_loc=cu,
+        request_distribution=rd,
+    )
+
+    kv_ref = torch.zeros((total_phys_blocks, block_size, 2, nkv, hd))
+    _run_scatter(kv_ref, k_all, v_all, md_full)
+
+    kv_chunked = torch.zeros_like(kv_ref)
+    for lo in range(0, total_tokens, chunk_s):
+        hi = lo + chunk_s
+        sub_md = DFlashProposer._slice_ctx_kv_metadata(md_full, lo, hi, pos_all[lo:hi])
+        _run_scatter(kv_chunked, k_all[lo:hi], v_all[lo:hi], sub_md)
+
+    assert torch.equal(kv_chunked, kv_ref), "Chunked ctx-KV write diverged from full write!"
+
+    # Scenario 2: Actual tokens (10) < chunk_s (16) padded to 32 -> chunk 1 is empty!
+    cu2 = torch.tensor([0, 10, 10, 10, 10, 10, 10], dtype=torch.int32)
+    kv2 = torch.tensor([12, 0, 0, 0, 0, 0], dtype=torch.int32)
+    rd2 = torch.tensor([0, 1, 1], dtype=torch.int32)
+    md_short = AttentionMetadata(
+        input_positions=pos_all,
+        block_tables=bt.reshape(-1),
+        seq_lens=kv2,
+        query_start_loc=cu2,
+        request_distribution=rd2,
+    )
+    sub0 = DFlashProposer._slice_ctx_kv_metadata(md_short, 0, chunk_s, pos_all[:chunk_s])
+    sub1 = DFlashProposer._slice_ctx_kv_metadata(md_short, chunk_s, total_tokens, pos_all[chunk_s:])
+    assert int(sub0.request_distribution[2].item()) == 1
+    assert int(sub1.request_distribution[2].item()) == 0
+    kv_ref2 = torch.zeros_like(kv_ref)
+    _run_scatter(kv_ref2, k_all, v_all, md_short)
+    kv_chk2 = torch.zeros_like(kv_ref)
+    _run_scatter(kv_chk2, k_all[:chunk_s], v_all[:chunk_s], sub0)
+    _run_scatter(kv_chk2, k_all[chunk_s:], v_all[chunk_s:], sub1)
+    assert torch.equal(kv_chk2, kv_ref2)
+
+    # Scenario 3: precompile() caps ctx-KV at TPU_DFLASH_CTX_KV_MAX_TOKENS=2048.
+    p = object.__new__(DFlashProposer)
+    p.draft_model = SimpleNamespace()
+    p.speculative_config = SimpleNamespace(num_speculative_tokens=7, enable_adaptive_verification=False)
+    p.runner = SimpleNamespace(
+        num_tokens_paddings=[8, 16, 2048, 4096],
+        num_reqs_max_model_len=32,
+        max_num_blocks_per_req=16,
+        most_model_len=None,
+        _precompile_timed=lambda _name: __import__("contextlib").nullcontext(),
+    )
+    traced_ctx: list[int] = []
+    traced_draft: list[int] = []
+    p._draft_token_paddings = lambda: [8, 16, 2048, 4096]
+    p.draft_forward_buckets = lambda: [8, 16]
+    p._fuse_ctx_kv_enabled = lambda: False
+    p._dummy_precompute_and_update_kv_cache = lambda *, num_tokens, **kw: traced_ctx.append(num_tokens)
+    p._dummy_draft_forward = lambda *, num_tokens, **kw: traced_draft.append(num_tokens)
+
+    monkeypatch.setenv("TPU_DFLASH_CTX_KV_MAX_TOKENS", "2048")
+    p.precompile()
+    assert traced_ctx == [8, 16, 2048], f"Unexpected ctx buckets: {traced_ctx}"
+    assert max(traced_ctx) <= 2048
+    assert traced_draft == [8, 16]
+
+
+
 
 
 

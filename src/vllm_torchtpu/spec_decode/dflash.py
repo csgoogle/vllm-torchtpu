@@ -467,8 +467,16 @@ class DFlashProposer:
         col_start = tp_rank * col_chunk
         col_end = col_start + col_chunk
         self._use_sharded_fc = True
+        self._fc_tp_size = tp_size
+        self._fc_col_chunk = col_chunk
         self._fc_col_start = col_start
         self._fc_col_end = col_end
+        # Device scalar rank buffer so XLA compiles the IDENTICAL HLO on every
+        # TP rank (zero rank-specialized Python int literals before the
+        # SC-offloaded all-reduce; prevents Wave-3/4 SC3 UserFatal deadlocks).
+        self._fc_rank_t = torch.tensor(
+            [tp_rank], dtype=torch.int64, device=weight.device
+        )
         if flipped:
             # Already [in_dim, out_dim] from VllmUnquantizedLinearMethod.
             self._local_fc_weight = weight[col_start:col_end, :].contiguous()
@@ -1118,6 +1126,9 @@ class DFlashProposer:
         """
         raw_max = os.environ.get("TPU_DFLASH_FUSE_CTX_KV_MAX_TOKENS", "128").strip()
         max_ctx = int(raw_max) if raw_max else 128
+        ctx_cap = self._ctx_kv_max_tokens()
+        if ctx_cap > 0:
+            max_ctx = min(max_ctx, ctx_cap) if max_ctx > 0 else ctx_cap
         target_buckets = sorted(self.runner.num_tokens_paddings)
         draft_buckets = sorted(self.draft_forward_buckets())
         target_set = set(target_buckets)
@@ -1139,6 +1150,152 @@ class DFlashProposer:
             if include_trimmed and b in target_set and (max_ctx <= 0 or b <= max_ctx):
                 pairs.add((b, b))
         return sorted(pairs)
+
+    @staticmethod
+    def _slice_ctx_kv_metadata(
+        md: AttentionMetadata,
+        lo: int,
+        hi: int,
+        sub_positions: torch.Tensor,
+    ) -> AttentionMetadata:
+        """Exact on-device RPA v3 metadata slice for token range ``[lo, hi)``.
+
+        Preserves exact logical KV write offsets for every request (including
+        requests that start before ``lo`` and/or continue past ``hi``) and
+        compacts out requests with 0 tokens in ``[lo, hi)`` so RPA v3 never
+        sees a zero-query active request.
+        """
+        assert md.query_start_loc is not None
+        assert md.seq_lens is not None
+        assert md.block_tables is not None
+        assert md.request_distribution is not None
+        orig_cu = md.query_start_loc
+        orig_kv = md.seq_lens
+        orig_bt = md.block_tables
+        orig_rd = md.request_distribution
+        dev = orig_cu.device
+        width = hi - lo
+        r_count = orig_kv.shape[0]
+
+        r_start = orig_cu[:-1]
+        r_end = orig_cu[1:]
+        s_start = (r_start - lo).clamp(0, width)
+        s_end = (r_end - lo).clamp(0, width)
+        q_s = s_end - s_start
+        # Tokens belonging to request r that fall strictly AFTER `hi`.
+        own_after = (r_end - torch.maximum(r_start, r_end.clamp(max=hi))).clamp(min=0)
+        kv_s = orig_kv - own_after
+
+        r_idx = torch.arange(r_count, dtype=torch.int32, device=dev)
+        active = (r_idx < orig_rd[2]) & (q_s > 0)
+        n_active = active.to(torch.int32).sum()
+        order = torch.argsort((~active).to(torch.int32), stable=True)
+
+        zero_r = torch.zeros_like(q_s)
+        q_comp = torch.where(active[order], q_s[order], zero_r)
+        cu_comp = torch.cat(
+            [
+                torch.zeros((1,), dtype=torch.int32, device=dev),
+                torch.cumsum(q_comp, dim=0, dtype=torch.int32),
+            ]
+        )
+        kv_comp = torch.where(active[order], kv_s[order], zero_r)
+        bt_comp = orig_bt.view(r_count, -1)[order].reshape(-1)
+        zero_s = torch.zeros((), dtype=torch.int32, device=dev)
+        rd_comp = torch.stack([zero_s, zero_s, n_active])
+
+        return AttentionMetadata(
+            input_positions=sub_positions,
+            block_tables=bt_comp,
+            seq_lens=kv_comp,
+            query_start_loc=cu_comp,
+            request_distribution=rd_comp,
+        )
+
+    def _ctx_kv_max_tokens(self) -> int:
+        """Maximum token width per draft ctx-KV update call (default 2048).
+
+        Splitting target prefill steps with ``num_tokens > max_ctx`` (e.g.
+        ``mbt=4096``) into ``<=2048``-token sub-chunks keeps the draft RPA
+        ``sw=1`` KV write below the SparseCore stack limit while staying 100%
+        bit-exact. Set ``TPU_DFLASH_CTX_KV_MAX_TOKENS=0`` to disable splitting.
+        """
+        raw = os.environ.get("TPU_DFLASH_CTX_KV_MAX_TOKENS", "2048").strip()
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"TPU_DFLASH_CTX_KV_MAX_TOKENS={raw!r}: expected non-negative int."
+            ) from exc
+        if val < 0:
+            raise ValueError(
+                f"TPU_DFLASH_CTX_KV_MAX_TOKENS={val}: expected non-negative int."
+            )
+        if val == 0:
+            return 0
+        paddings = getattr(self.runner, "num_tokens_paddings", None)
+        if paddings:
+            eligible = [int(p) for p in paddings if int(p) <= val]
+            if eligible:
+                return max(eligible)
+        return val
+
+    def _run_chunked_ctx_kv_update(
+        self,
+        target_hidden: tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor,
+        positions: torch.Tensor,
+        draft_md_tuple: tuple[AttentionMetadata, ...],
+    ) -> None:
+        """Run ``_tpu_precompute_and_update_kv_cache`` in ``<= _ctx_kv_max_tokens``
+        exact sub-chunks when ``num_tokens`` exceeds the SC-safe ceiling."""
+        aux0 = (
+            target_hidden[0]
+            if isinstance(target_hidden, (list, tuple))
+            else target_hidden
+        )
+        num_tokens = int(aux0.shape[0])
+        max_ctx = self._ctx_kv_max_tokens()
+        if max_ctx <= 0 or num_tokens <= max_ctx:
+            self._tpu_precompute_and_update_kv_cache(
+                target_hidden, positions, draft_md_tuple
+            )
+            return
+
+        paddings = sorted(
+            int(p) for p in getattr(self.runner, "num_tokens_paddings", [max_ctx])
+        )
+        for lo in range(0, num_tokens, max_ctx):
+            hi = min(lo + max_ctx, num_tokens)
+            width = hi - lo
+            padded_w = next((p for p in paddings if p >= width), width)
+            if isinstance(target_hidden, (list, tuple)):
+                sub_hidden: tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor = [
+                    F.pad(h[lo:hi], (0, 0, 0, padded_w - width))
+                    if padded_w > width
+                    else h[lo:hi]
+                    for h in target_hidden
+                ]
+            else:
+                sub_hidden = (
+                    F.pad(target_hidden[lo:hi], (0, 0, 0, padded_w - width))
+                    if padded_w > width
+                    else target_hidden[lo:hi]
+                )
+            sub_pos = (
+                F.pad(positions[lo:hi], (0, padded_w - width))
+                if padded_w > width
+                else positions[lo:hi]
+            )
+            md_cache: dict[int, AttentionMetadata] = {}
+            sub_mds: list[AttentionMetadata] = []
+            for md in draft_md_tuple:
+                mid = id(md)
+                if mid not in md_cache:
+                    md_cache[mid] = self._slice_ctx_kv_metadata(md, lo, hi, sub_pos)
+                sub_mds.append(md_cache[mid])
+            self._tpu_precompute_and_update_kv_cache(
+                sub_hidden, sub_pos, tuple(sub_mds)
+            )
 
     def _update_draft_kv_cache_from_target(self, chunk: DraftChunkInputs) -> None:
         """
@@ -1167,9 +1324,7 @@ class DFlashProposer:
             ),
             self._draft_kv_write_sw1(),
         ):
-            self._tpu_precompute_and_update_kv_cache(
-                target_hidden, positions, draft_md_tuple
-            )
+            self._run_chunked_ctx_kv_update(target_hidden, positions, draft_md_tuple)
 
     def _update_context_kv(self, chunks: list[DraftChunkInputs]) -> int:
         """Update all context chunks before any draft forward (DP lockstep)."""
@@ -1566,13 +1721,16 @@ class DFlashProposer:
         # XLA mid-serving.
         draft_buckets = set(self.draft_forward_buckets())
         target_buckets = set(runner.num_tokens_paddings)
+        max_ctx = self._ctx_kv_max_tokens()
 
         with runner._precompile_timed("drafter first pass"):
             for num_tokens in self._draft_token_paddings():
                 # Precompile KV Cache Update Graph (used in both prefill and
-                # decode). It runs at the target's bucket, so the draft-only
-                # buckets past the largest target bucket skip it.
-                if num_tokens in target_buckets:
+                # decode). It runs at the target's bucket, capped at `max_ctx`
+                # because larger buckets split into `<= max_ctx` sub-chunks.
+                if num_tokens in target_buckets and (
+                    max_ctx <= 0 or num_tokens <= max_ctx
+                ):
                     self._dummy_precompute_and_update_kv_cache(
                         num_tokens=num_tokens,
                         num_reqs=runner.num_reqs_max_model_len,
@@ -1905,6 +2063,19 @@ class DFlashProposer:
         runner = self.runner
         bucket = runner._dp_target_bucket
         assert bucket is not None, "_dp_target_bucket unset in lockstep step"
+        max_ctx = self._ctx_kv_max_tokens()
+        if max_ctx > 0 and bucket > max_ctx:
+            paddings = sorted(int(p) for p in runner.num_tokens_paddings)
+            for lo in range(0, bucket, max_ctx):
+                width = min(max_ctx, bucket - lo)
+                sub_bucket = next((p for p in paddings if p >= width), width)
+                self._dummy_precompute_and_update_kv_cache(
+                    num_tokens=sub_bucket,
+                    num_reqs=runner.num_reqs_max_model_len,
+                    num_blocks=runner.max_num_blocks_per_req,
+                    sync=False,
+                )
+            return
         self._dummy_precompute_and_update_kv_cache(
             num_tokens=bucket,
             num_reqs=runner.num_reqs_max_model_len,
@@ -2017,9 +2188,22 @@ class DFlashProposer:
         # target hidden size per tagged layer.
         if getattr(self, "_use_sharded_fc", False):
             assert self._local_fc_weight is not None
-            local_in = target_hidden[:, self._fc_col_start : self._fc_col_end].to(
-                self._local_fc_weight.dtype
-            )
+            fc_rank_t = getattr(self, "_fc_rank_t", None)
+            if fc_rank_t is not None:
+                local_in = (
+                    target_hidden.view(
+                        target_hidden.shape[0],
+                        self._fc_tp_size,
+                        self._fc_col_chunk,
+                    )
+                    .index_select(1, fc_rank_t)
+                    .squeeze(1)
+                    .to(self._local_fc_weight.dtype)
+                )
+            else:
+                local_in = target_hidden[:, self._fc_col_start : self._fc_col_end].to(
+                    self._local_fc_weight.dtype
+                )
             target_hidden = tensor_model_parallel_all_reduce(
                 torch.matmul(local_in, self._local_fc_weight)
             )
