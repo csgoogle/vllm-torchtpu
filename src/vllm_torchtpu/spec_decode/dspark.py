@@ -97,7 +97,9 @@ def _stateless_gumbel(
     arithmetic (all constants kept in signed ``int32`` range to prevent silent
     ``int64`` promotion) so every ``(row, step, global_token_id)`` across all
     TP shards receives an independent, reproducible open-interval uniform in
-    ``[2^-25, 1 - 2^-25]`` with zero ``log(0)``/``log(1)`` NaNs or cross-rank
+    ``[2^-24, 1 - 2^-24]`` via 23-bit midpoints ``(n + 0.5) * 2^-23`` (exact
+    in IEEE-754 ``float32`` without ``(2^24 - 1) + 0.5 -> 2^24 == 1.0``
+    round-to-even overflow), with zero ``log(0)``/``log(1)`` NaNs or cross-rank
     RNG correlation.
     """
     b = seed_u.shape[0]
@@ -112,7 +114,7 @@ def _stateless_gumbel(
     h = (h ^ ((h >> 16) & 0xFFFF)) * (-2048144789)
     h = (h ^ ((h >> 13) & 0x7FFFF)) * (-1028477387)
     h = h ^ ((h >> 16) & 0xFFFF)
-    u = ((h & 0x00FFFFFF).to(torch.float32) + 0.5) * (1.0 / 16777216.0)
+    u = ((h & 0x007FFFFF).to(torch.float32) + 0.5) * (1.0 / 8388608.0)
     return -torch.log(-torch.log(u))
 
 
@@ -242,6 +244,9 @@ class DSparkProposer(DFlashProposer):
         self._local_markov_w2_weight_t: torch.Tensor | None = None
         self._markov_collective = "all_gather"
         self._markov_rank_mask: torch.Tensor | None = None
+        self._markov_rank_mask_f32: torch.Tensor | None = None
+        self._markov_vocab_start_t: torch.Tensor | None = None
+        self._markov_tp_rank_t: torch.Tensor | None = None
         # The query block follows K, not the block length the checkpoint was
         # trained at; upstream vLLM likewise only enforces K == block for
         # Qwen3-Omni DSpark. The checkpoint's block is a query-block length in
@@ -403,13 +408,25 @@ class DSparkProposer(DFlashProposer):
             tp_rank = get_tensor_model_parallel_rank()
         self._markov_tp_rank = int(tp_rank)
         self._markov_collective = collective
-        self._markov_rank_mask = None
-        if collective == "all_reduce_sum":
-            mask = torch.zeros(
-                (1, self._markov_tp_size, 1), dtype=torch.bool, device=w2_weight.device
-            )
-            mask[0, self._markov_tp_rank, 0] = True
-            self._markov_rank_mask = mask
+        # Always materialize rank/start as device buffers so compiled XLA HLOs
+        # contain zero rank-specific Python literals (required for SparseCore
+        # collective offload determinism across ranks and shared TIER3 reuse).
+        mask = torch.zeros(
+            (1, self._markov_tp_size, 1), dtype=torch.bool, device=w2_weight.device
+        )
+        mask[0, self._markov_tp_rank, 0] = True
+        self._markov_rank_mask = mask
+        mask_f32 = torch.zeros(
+            (1, self._markov_tp_size), dtype=torch.float32, device=w2_weight.device
+        )
+        mask_f32[0, self._markov_tp_rank] = 1.0
+        self._markov_rank_mask_f32 = mask_f32
+        self._markov_vocab_start_t = torch.tensor(
+            start, dtype=torch.int64, device=w2_weight.device
+        )
+        self._markov_tp_rank_t = torch.tensor(
+            self._markov_tp_rank, dtype=torch.int64, device=w2_weight.device
+        )
         # Opt-in vocab-parallel probabilistic Markov drafting: keeps markov_w2,
         # softmax, and inverse-CDF cumsum sharded by TP, then runs ONE batched
         # all_gather of [B, K, V/TP] in _draft_probs_dtype (2x smaller than FP32
@@ -419,6 +436,7 @@ class DSparkProposer(DFlashProposer):
             os.environ.get("TPU_DSPARK_SHARDED_PROB", "0").strip().lower()
             in ("1", "true", "yes")
             and d2t is None
+            and eff_end <= (1 << 24)
             and org_vocab_size % self._markov_tp_size == 0
             and self._markov_vocab_valid_len == org_vocab_size // self._markov_tp_size
         )
@@ -574,6 +592,13 @@ class DSparkProposer(DFlashProposer):
             )
             w2_local_t = self._local_markov_w2_weight_t
             head_dtype = self._markov_head_dtype
+            start_dev = getattr(self, "_markov_vocab_start_t", None)
+            if start_dev is None:
+                start_dev = torch.tensor(
+                    self._markov_vocab_start,
+                    dtype=torch.int64,
+                    device=valid_hidden.device,
+                )
             for i in range(sample_start, block_size):
                 markov_embed = self.draft_model.markov_embed(prev)
                 me = (
@@ -585,7 +610,7 @@ class DSparkProposer(DFlashProposer):
                 if self._markov_logit_scale != 1.0:
                     local_bias = local_bias * self._markov_logit_scale
                 local_vals, local_idx = (logits_3d[:, i] + local_bias).max(dim=-1)
-                global_idx = local_idx + self._markov_vocab_start
+                global_idx = local_idx.to(torch.int64) + start_dev
                 draft_id = self._gather_tp_argmax(local_vals, global_idx)
                 step = self.draft_model.map_draft_to_target(draft_id)
                 draft_tokens.append(step)
@@ -709,6 +734,21 @@ class DSparkProposer(DFlashProposer):
             start = self._markov_vocab_start
             tp_size = self._markov_tp_size
             tp_rank = self._markov_tp_rank
+            dev = valid_hidden.device
+            start_dev = getattr(self, "_markov_vocab_start_t", None)
+            if start_dev is None:
+                start_dev = torch.tensor(start, dtype=torch.int64, device=dev)
+            tp_rank_dev = getattr(self, "_markov_tp_rank_t", None)
+            if tp_rank_dev is None:
+                tp_rank_dev = torch.tensor(tp_rank, dtype=torch.int64, device=dev)
+            rank_mask_dev = getattr(self, "_markov_rank_mask", None)
+            if rank_mask_dev is None:
+                rank_mask_dev = torch.zeros((1, tp_size, 1), dtype=torch.bool, device=dev)
+                rank_mask_dev[0, tp_rank, 0] = True
+            rank_mask_f32 = getattr(self, "_markov_rank_mask_f32", None)
+            if rank_mask_f32 is None:
+                rank_mask_f32 = torch.zeros((1, tp_size), dtype=torch.float32, device=dev)
+                rank_mask_f32[0, tp_rank] = 1.0
             w2_local_t = self._local_markov_w2_weight_t
             head_dtype = self._markov_head_dtype
             use_gumbel = getattr(self, "_use_sharded_markov_prob_gumbel", False)
@@ -718,7 +758,7 @@ class DSparkProposer(DFlashProposer):
                     start,
                     start + v_local,
                     dtype=torch.int32,
-                    device=valid_hidden.device,
+                    device=dev,
                 ).unsqueeze(0)
             logits_local = self.draft_model.compute_draft_logits_local(valid_hidden)
             if logits_local.shape[-1] > v_local:
@@ -742,10 +782,10 @@ class DSparkProposer(DFlashProposer):
                     # each TP rank computes local max, shifted exp/sum, and
                     # local Gumbel-Max winner, then shares 5 floats/req in ONE
                     # TP collective (all_reduce_sum or all_gather) with ZERO
-                    # vocab-length cumsum.
+                    # vocab-length cumsum and rank-identical HLO.
                     assert global_tok_ids is not None
                     local_max_raw, local_idx = local_logits.max(dim=-1)
-                    global_greedy_idx = local_idx + start
+                    global_greedy_idx = local_idx.to(torch.int64) + start_dev
                     local_scaled = local_logits.to(torch.float32) / denom
                     local_max_s = local_max_raw.to(torch.float32).unsqueeze(-1) / denom
                     local_exp = torch.exp(local_scaled - local_max_s)
@@ -756,7 +796,7 @@ class DSparkProposer(DFlashProposer):
                         step_idx,
                     )
                     local_g_max, local_g_rel = (local_scaled + g_local).max(dim=-1)
-                    global_g_idx = local_g_rel + start
+                    global_g_idx = local_g_rel.to(torch.int64) + start_dev
                     local_stats = torch.stack(
                         [
                             local_max_raw.float(),
@@ -770,10 +810,10 @@ class DSparkProposer(DFlashProposer):
                     if (
                         getattr(self, "_markov_collective", "all_gather")
                         == "all_reduce_sum"
-                        and self._markov_rank_mask is not None
+                        and rank_mask_dev is not None
                     ):
                         local_buf = torch.where(
-                            self._markov_rank_mask, local_stats.unsqueeze(1), 0.0
+                            rank_mask_dev, local_stats.unsqueeze(1), 0.0
                         )
                         gathered = tensor_model_parallel_all_reduce(local_buf)
                     else:
@@ -809,42 +849,49 @@ class DSparkProposer(DFlashProposer):
                         .to(torch.int64)
                     )
                 else:
-                    # Single TP all_gather of (max_raw, global_argmax) gives BOTH
-                    # the global max for stable softmax AND the exact greedy token.
+                    # Rank-invariant online-softmax + inverse-CDF sampling:
+                    # 1) Avoid small (B, 1)/(B, 2) all_gather(dim=-1) and Python
+                    #    rank/start constants in XLA HLO (under --xla_tpu_enable_
+                    #    sparse_core_collective_offload_all_gather=true, rank-
+                    #    specialized HLOs corrupt the trailing all_gather(dim=-1)).
+                    # 2) One bool-masked f32[B, TP, 3] all_reduce_sum exchanges
+                    #    (local_max_raw, global_idx, local_sum) together.
                     local_max_raw, local_idx = local_logits.max(dim=-1)
-                    global_idx = local_idx + start
-                    local_pair = torch.stack(
-                        [local_max_raw.float(), global_idx.float()], dim=-1
+                    global_idx = local_idx.to(torch.int64) + start_dev
+                    local_scaled = local_logits.to(torch.float32) / denom
+                    local_max_s = local_max_raw.to(torch.float32).unsqueeze(-1) / denom
+                    local_exp = torch.exp(local_scaled - local_max_s)
+                    local_sum = local_exp.sum(dim=-1)
+
+                    stats_in = torch.stack(
+                        [local_max_raw.float(), global_idx.float(), local_sum],
+                        dim=-1,
                     )
-                    gathered_pair = tensor_model_parallel_all_gather(
-                        local_pair, dim=-1
-                    ).view(padded_num_reqs, tp_size, 2)
-                    max_rank_idx = gathered_pair[:, :, 0].argmax(dim=-1, keepdim=True)
-                    global_max_raw = gathered_pair[:, :, 0].gather(
+                    stats_buf = torch.where(rank_mask_dev, stats_in.unsqueeze(1), 0.0)
+                    stats = tensor_model_parallel_all_reduce(stats_buf)
+
+                    max_rank_idx = stats[:, :, 0].argmax(dim=-1, keepdim=True)
+                    global_max_raw = stats[:, :, 0].gather(
                         dim=-1, index=max_rank_idx
                     )
                     greedy_draft_id = (
-                        gathered_pair[:, :, 1]
+                        stats[:, :, 1]
                         .gather(dim=-1, index=max_rank_idx)
                         .squeeze(-1)
                         .to(torch.int64)
                     )
-
-                    local_scaled = local_logits.to(torch.float32) / denom
-                    global_max_scaled = global_max_raw / denom
-                    local_exp = torch.exp(local_scaled - global_max_scaled)
-                    local_sum = local_exp.sum(dim=-1, keepdim=True)
-                    all_sums = tensor_model_parallel_all_gather(
-                        local_sum, dim=-1
-                    ).view(padded_num_reqs, tp_size)
+                    all_max_s = stats[:, :, 0] / denom
+                    global_max_s = global_max_raw / denom
+                    all_sums = stats[:, :, 2] * torch.exp(all_max_s - global_max_s)
                     rank_cum_hi = torch.cumsum(all_sums, dim=-1)
                     global_sum = rank_cum_hi[:, -1:].clamp_min(1e-30)
 
-                    local_probs_f32 = local_exp / global_sum
-                    local_probs_stored = local_probs_f32.to(probs_dtype)
+                    exp_ratio = torch.exp(local_max_s - global_max_s)
+                    local_probs_stored = (local_exp * (exp_ratio / global_sum)).to(
+                        probs_dtype
+                    )
 
-                    # Exact sharded inverse-CDF over unnormalized local_exp
-                    # (cumsum(exp) > u * sum(exp) <=> cumsum(softmax) > u).
+                    # Exact sharded inverse-CDF aligned with global_max_s scale.
                     thresh = uniform_u[:, step_idx : step_idx + 1] * global_sum
                     rank_hit = rank_cum_hi > thresh
                     win_rank = torch.where(
@@ -852,8 +899,10 @@ class DSparkProposer(DFlashProposer):
                         rank_hit.to(torch.int32).argmax(dim=-1),
                         all_sums.argmax(dim=-1),
                     )
-                    rank_lo = rank_cum_hi[:, tp_rank : tp_rank + 1] - local_sum
-                    local_cdf = torch.cumsum(local_exp, dim=-1)
+                    rank_lo = (rank_cum_hi * rank_mask_f32).sum(
+                        dim=-1, keepdim=True
+                    ) - (all_sums * rank_mask_f32).sum(dim=-1, keepdim=True)
+                    local_cdf = torch.cumsum(local_exp * exp_ratio, dim=-1)
                     local_hit = local_cdf > (thresh - rank_lo)
                     local_tok_rel = torch.where(
                         local_hit.any(dim=-1),
@@ -867,8 +916,10 @@ class DSparkProposer(DFlashProposer):
                     local_tok_rel = torch.where(
                         chosen_p > 0, local_tok_rel, local_exp.argmax(dim=-1)
                     )
-                    local_tok_global = (local_tok_rel + start).to(torch.int32)
-                    is_winner = win_rank == tp_rank
+                    local_tok_global = (local_tok_rel.to(torch.int64) + start_dev).to(
+                        torch.float32
+                    )
+                    is_winner = win_rank.to(torch.int64) == tp_rank_dev
                     sampled_draft_id = tensor_model_parallel_all_reduce(
                         torch.where(
                             is_winner,
@@ -878,11 +929,11 @@ class DSparkProposer(DFlashProposer):
                     ).to(torch.int64)
 
                 draft_id = torch.where(is_greedy, greedy_draft_id, sampled_draft_id)
-                in_shard = (greedy_draft_id >= start) & (
-                    greedy_draft_id < start + v_local
+                in_shard = (greedy_draft_id >= start_dev) & (
+                    greedy_draft_id < start_dev + v_local
                 )
                 local_oh = F.one_hot(
-                    (greedy_draft_id - start).clamp(0, v_local - 1),
+                    (greedy_draft_id - start_dev).clamp(0, v_local - 1),
                     num_classes=v_local,
                 ).to(probs_dtype)
                 local_oh = torch.where(

@@ -1031,9 +1031,13 @@ def expert_major_rms_norm(
 _ERGO_SMALL_BATCH_VMEM_MOE = os.environ.get(
     "ERGO_SMALL_BATCH_VMEM_MOE", "0"
 ).strip().lower() not in ("0", "false", "no", "off")
-# Intermediate block streamed per DMA step. With next-expert prefetch on, 512
-# and 1024 measure the same on TPU v7x MXFP4; 1024 is slightly faster at T=1.
-_ERGO_VMEM_MOE_IB = int(os.environ.get("ERGO_VMEM_MOE_IB", "1024"))
+_ERGO_VMEM_MOE_IB_RAW = os.environ.get("ERGO_VMEM_MOE_IB", "auto").strip().lower()
+# Intermediate block streamed per DMA step. Default "auto" (unset / 0) keeps
+# ib=1024 for T<=256 (faster decode up to T=256) and selects ib=512 for
+# T=257..512 (avoids T>=288 VMEM OOM while beating gmm_v2 up to T=512).
+_ERGO_VMEM_MOE_IB = (
+    0 if _ERGO_VMEM_MOE_IB_RAW in ("", "0", "auto") else int(_ERGO_VMEM_MOE_IB_RAW)
+)
 # Largest token count routed to the VMEM kernel (rounded up to 16 rows inside).
 _ERGO_VMEM_MOE_MAX_TOKENS = int(os.environ.get("ERGO_VMEM_MOE_MAX_TOKENS", "16"))
 # Inner register sub-tile for W1/W2 inside ib=1024 VMEM MoE (1024 measured 42.3us
@@ -2521,6 +2525,45 @@ def _ergo_replicated_sparse_row_vmem_moe_kernel(
     )
 
 
+def _resolve_ergo_vmem_moe_ib(num_tokens: int, inter: int) -> int:
+    """Select DMA intermediate block ``ib`` (auto: 1024 for T<=256, 512 for T>256)."""
+    if _ERGO_VMEM_MOE_IB > 0:
+        return min(_ERGO_VMEM_MOE_IB, inter)
+    return min(1024 if num_tokens <= 256 else 512, inter)
+
+
+def _ergo_vmem_stride0_eligible(
+    q_block_size: int,
+    ib: int,
+    tk: int,
+    tn2: int,
+    *,
+    interpret: bool = False,
+) -> tuple[int, int, int, bool]:
+    """Return ``(tib, tk_sub, tn2_sub, use_stride0_bcast)`` with loop-exact guards."""
+    tib = min(_ERGO_VMEM_MOE_SUBTILE, ib)
+    tk_sub = min(_ERGO_VMEM_MOE_SUBTILE, tk)
+    tn2_sub = min(_ERGO_VMEM_MOE_SUBTILE, tn2)
+    use_stride0 = (
+        _ERGO_VMEM_MOE_SCALE_STRIDE0
+        and q_block_size == 32
+        and (not interpret)
+        and tib >= 128
+        and tib % 128 == 0
+        and tib % min(256, tib) == 0
+        and ib % tib == 0
+        and tn2_sub >= 128
+        and tn2_sub % 128 == 0
+        and tn2 % tn2_sub == 0
+        and tk_sub >= 64
+        and tk_sub % 64 == 0
+        and tk_sub % min(256, tk_sub) == 0
+        and tk % tk_sub == 0
+        and ib % 64 == 0
+    )
+    return tib, tk_sub, tn2_sub, use_stride0
+
+
 def can_use_ergo_small_batch_vmem_moe(
     hidden_states: jax.Array,
     w1: jax.Array,
@@ -2533,6 +2576,7 @@ def can_use_ergo_small_batch_vmem_moe(
     *,
     activation: str,
     rhs_quant_dtype: jnp.dtype | None,
+    topk: int = 8,
 ) -> bool:
     """Check whether Ergo small-batch VMEM MoE (MXFP8/MXFP4 or opt-in W4A8) applies."""
     if not _ERGO_SMALL_BATCH_VMEM_MOE:
@@ -2557,10 +2601,11 @@ def can_use_ergo_small_batch_vmem_moe(
         return False
     if h % 1024 != 0 or inter % 1024 != 0:
         return False
-    ib = min(_ERGO_VMEM_MOE_IB, inter)
-    if inter % ib != 0 or ib % 32 != 0:
+    ib = _resolve_ergo_vmem_moe_ib(m, inter)
+    if ib <= 0 or inter % ib != 0 or ib % 32 != 0:
         return False
     tk = min(1024, h)
+    tn2 = min(1024, h)
     spec = _parse_ergo_vmem_scale_spec(
         w1_scale,
         w2_scale,
@@ -2575,6 +2620,20 @@ def can_use_ergo_small_batch_vmem_moe(
     if spec is None:
         return False
     qbs, scale_dtype, _ = spec
+    tib, tk_sub, tn2_sub, use_stride0_bcast = _ergo_vmem_stride0_eligible(
+        qbs, ib, tk, tn2, interpret=False
+    )
+    if (
+        tib <= 0
+        or tk_sub <= 0
+        or tn2_sub <= 0
+        or ib % tib != 0
+        or tk % tk_sub != 0
+        or tn2 % tn2_sub != 0
+        or tib % qbs != 0
+        or tk_sub % qbs != 0
+    ):
+        return False
     try:
         tpu_info = pltpu.get_tpu_info()
     except ValueError:
@@ -2585,27 +2644,41 @@ def can_use_ergo_small_batch_vmem_moe(
     m_tile = _ERGO_VMEM_MOE_SPARSE_ROW_TILE
     use_sparse_row = _should_use_ergo_sparse_row(m)
     w4a8_mode, _ = _resolve_ergo_vmem_w4a8_mode(m_tile if use_sparse_row else m_pad)
-    x_q_bytes = (m_tile if use_sparse_row else m_pad) * h if (qbs >= 128 and w4a8_mode == "a8") else 0
-    row_bytes = (
-        (m_pad * (h * 6) + m_tile * (h * 6))
-        if use_sparse_row
-        else m_pad * (h * 10)
-    )
-    tib = min(_ERGO_VMEM_MOE_SUBTILE, ib)
-    tn2_sub = min(_ERGO_VMEM_MOE_SUBTILE, min(1024, h))
-    s_scr_bytes = (
-        max(tk // 32, ib // 32) * max(tib, tn2_sub) * 4
-        if (qbs == 32 and _ERGO_VMEM_MOE_SCALE_STRIDE0)
+    x_q_bytes = (
+        (m_tile if use_sparse_row else m_pad) * h
+        if (qbs >= 128 and w4a8_mode == "a8")
         else 0
     )
+    if use_sparse_row:
+        m_p_pad = max(128, -(-m_pad // 128) * 128)
+        max_chunks = min(
+            e * ((m_pad + m_tile - 1) // m_tile),
+            e + (m_pad * min(topk, e)) // m_tile,
+        )
+        row_bytes = (
+            m_p_pad * (h * 2)
+            + m_pad * (h * 6)
+            + m_tile * (h * 6)
+            + m_pad * 128 * 4
+            + max_chunks * m_tile * m_p_pad * 2
+        )
+    else:
+        row_bytes = m_pad * (h * 12) + m_pad * 128 * 4
+    e_norm_pad = max(8, -(-e // 8) * 8)
+    s_scr_bytes = (
+        max(tk // 32, ib // 32) * max(tib, tn2_sub) * 4
+        if use_stride0_bcast
+        else 0
+    )
+    headroom_bytes = 6 * 1024 * 1024 + (10 * 1024 * 1024 if tib > 512 else 0)
     req = (
         2 * (h * ib + ib * h) * w_bits // 8
         + 2 * ((h // qbs) * ib + (ib // qbs) * h) * scale_bytes
-        + e * h * 4
+        + e_norm_pad * h * 4
         + row_bytes
         + x_q_bytes
         + s_scr_bytes
-        + 6 * 1024 * 1024
+        + headroom_bytes
     )
     return req <= int(tpu_info.vmem_capacity_bytes * 0.85)
 
@@ -2639,7 +2712,7 @@ def ergo_small_batch_vmem_moe(
     experts, _, inter = w1.shape
     m = max(16, -(-num_tokens // 16) * 16)
     e_pad = 128
-    ib = min(_ERGO_VMEM_MOE_IB, inter)
+    ib = _resolve_ergo_vmem_moe_ib(num_tokens, inter)
     tk = min(1024, h)
     tn2 = min(1024, h)
 
@@ -2704,20 +2777,8 @@ def ergo_small_batch_vmem_moe(
         pl.BlockSpec(memory_space=pltpu.HBM),
         pl.BlockSpec(memory_space=pltpu.HBM),
     ]
-    tib = min(_ERGO_VMEM_MOE_SUBTILE, ib)
-    tk_sub = min(_ERGO_VMEM_MOE_SUBTILE, tk)
-    tn2_sub = min(_ERGO_VMEM_MOE_SUBTILE, tn2)
-    use_stride0_bcast = (
-        _ERGO_VMEM_MOE_SCALE_STRIDE0
-        and q_block_size == 32
-        and (not interpret)
-        and tib >= 128
-        and tib % 128 == 0
-        and tn2_sub >= 128
-        and tn2_sub % 128 == 0
-        and tk_sub >= 64
-        and tk_sub % 64 == 0
-        and ib % 64 == 0
+    tib, _, tn2_sub, use_stride0_bcast = _ergo_vmem_stride0_eligible(
+        q_block_size, ib, tk, tn2, interpret=interpret
     )
     s_scr_shape = (
         (max(tk // 32, ib // 32), 1, max(tib, tn2_sub))
@@ -3419,6 +3480,7 @@ def fused_moe_func(
                 expert_output_norm_scale,
                 activation=activation,
                 rhs_quant_dtype=rhs_quant_dtype,
+                topk=topk,
             )
         ):
             logger.info_once(
@@ -3479,6 +3541,7 @@ def fused_moe_func(
             expert_output_norm_scale,
             activation=activation,
             rhs_quant_dtype=rhs_quant_dtype,
+            topk=topk,
         )
     ):
         logger.info_once("Selected Ergo small-batch no-permute VMEM MoE kernel")

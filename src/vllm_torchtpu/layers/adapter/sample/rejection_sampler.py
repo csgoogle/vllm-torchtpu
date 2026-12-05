@@ -39,9 +39,12 @@ def unconditional_to_conditional_rates(rates: list[float]) -> list[float]:
 
 def _stateless_uniform_open(seed_u: torch.Tensor, vocab_size: int) -> torch.Tensor:
     """Expand per-row scalar seeds ``f32[T, 1]`` into i.i.d. open-interval
-    uniforms ``f32[T, V]`` in ``[2^-25, 1 - 2^-25]`` inside XLA via 3-round
+    uniforms ``f32[T, V]`` in ``[2^-24, 1 - 2^-24]`` inside XLA via 3-round
     MurmurHash3 ``fmix32`` in pure ``int32`` arithmetic.
 
+    Uses the 23-bit midpoint ``(n + 0.5) * 2^-23`` (all ``0 <= n < 2^23``
+    require 24 significant bits, exact in IEEE-754 ``float32``, avoiding the
+    24-bit round-to-even ``(2^24 - 1) + 0.5 -> 2^24 -> u == 1.0`` overflow).
     Replaces eager ``torch.rand_like(target_logits)`` (134-268 MB HBM R+W per
     verify step at c=16..32) with a fused 1 KB seed + VPU-computed noise.
     """
@@ -53,7 +56,7 @@ def _stateless_uniform_open(seed_u: torch.Tensor, vocab_size: int) -> torch.Tens
     h = (h ^ ((h >> 16) & 0xFFFF)) * (-2048144789)
     h = (h ^ ((h >> 13) & 0x7FFFF)) * (-1028477387)
     h = h ^ ((h >> 16) & 0xFFFF)
-    return ((h & 0x00FFFFFF).to(torch.float32) + 0.5) * (1.0 / 16777216.0)
+    return ((h & 0x007FFFFF).to(torch.float32) + 0.5) * (1.0 / 8388608.0)
 
 
 # Placeholder token ID for rejected tokens

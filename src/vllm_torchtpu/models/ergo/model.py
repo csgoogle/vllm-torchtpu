@@ -34,6 +34,7 @@ TPU architecture notes:
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, cast
@@ -79,6 +80,7 @@ from vllm.sequence import IntermediateTensors
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.distributed import small_all_reduce_op
 from vllm_torchtpu.layers.adapter import (
     dense_sequence_parallel,
     moe_routing,
@@ -225,7 +227,11 @@ class ErgoAttention(nn.Module):
         attn_out = self.attn(q.flatten(1), k.flatten(1), v)
         output, _ = self.wo(attn_out)
         if sp_reduce_scatter:
-            output = tensor_model_parallel_reduce_scatter(output.contiguous(), 0)
+            # Keep small_all_reduce_op._RANK lifted at the identical FX
+            # placeholder position as non-SP tensor_model_parallel_all_reduce.
+            output = small_all_reduce_op.retain(
+                tensor_model_parallel_reduce_scatter(output.contiguous(), 0)
+            )
         elif self._direct_tp_ar is not None:
             output = self._direct_tp_ar(output)
         elif self._sp_capable:
@@ -533,6 +539,7 @@ class ErgoMoE(nn.Module):
             ep_ragged_a2a if ep_ragged_a2a is not None and ep_ragged_a2a.armed else None
         )
         self.tp_rank = get_tensor_model_parallel_rank()
+        self._layer_id = int(layer_id)
         hidden_size = config.hidden_size
         num_experts = config.num_experts
         assert config.moe_intermediate_size is not None
@@ -639,6 +646,33 @@ class ErgoMoE(nn.Module):
             and self.use_ep
             and self.tp_size > 1
         )
+        self._pack_tp_ar_max_tokens = int(
+            os.environ.get("ERGO_PACK_TP_AR_MAX_TOKENS", "288")
+        )
+        self._hist_log_dir = os.environ.get("ERGO_LOG_EXPERT_HIST_DIR", "").strip()
+        if self._hist_log_dir:
+            self.register_buffer(
+                "_hist_counts",
+                torch.zeros(
+                    num_experts, dtype=torch.int32, device=self.router_bias.device
+                ),
+                persistent=False,
+            )
+            if self._ergo_slot_order is not None:
+                self.register_buffer(
+                    "_hist_slot_map",
+                    torch.tensor(
+                        self._ergo_slot_order,
+                        dtype=torch.int64,
+                        device=self.router_bias.device,
+                    ),
+                    persistent=False,
+                )
+            else:
+                self._hist_slot_map: torch.Tensor | None = None
+        else:
+            self._hist_counts: torch.Tensor | None = None
+            self._hist_slot_map = None
         self._pack_tp_rows_ar = (
             self.use_pack_collectives
             and not self.use_ep
@@ -757,6 +791,26 @@ class ErgoMoE(nn.Module):
         shared, _ = self.shared_down_proj(activated)
         return shared
 
+    def _tp_all_reduce(self, tensor: torch.Tensor) -> torch.Tensor:
+        if self._direct_tp_ar is not None:
+            return self._direct_tp_ar(tensor.contiguous())
+        return tensor_model_parallel_all_reduce(tensor.contiguous())
+
+    def _record_expert_hist(self, weights: torch.Tensor, ids: torch.Tensor) -> None:
+        if self._hist_counts is None:
+            return
+        valid = (weights > 0).to(torch.int32)
+        safe_ids = torch.where(valid > 0, ids.to(torch.int64), 0)
+        if self._hist_slot_map is not None:
+            safe_ids = self._hist_slot_map.index_select(0, safe_ids.reshape(-1)).reshape(
+                safe_ids.shape
+            )
+        counts = (
+            F.one_hot(safe_ids, self.n_logical_experts).to(torch.int32)
+            * valid.unsqueeze(-1)
+        ).sum(dim=(0, 1))
+        self._hist_counts.copy_(self._hist_counts + counts)
+
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if (
             self._ep_ragged_a2a is not None
@@ -803,6 +857,12 @@ class ErgoMoE(nn.Module):
                     shared = tensor_model_parallel_all_reduce(shared.contiguous())
                 return routed.to(x.dtype), shared
 
+        split_shared_ar = (
+            self._pack_tp_ar
+            and self._pack_tp_ar_max_tokens > 0
+            and shape_variants.can_branch_on_token_count()
+            and x.shape[0] > self._pack_tp_ar_max_tokens
+        )
         if self.use_pack_collectives:
             # Launch routing + async DP all-gather BEFORE shared-expert compute
             # so XLA overlaps ICI communication with shared-expert MXU matmuls.
@@ -811,6 +871,7 @@ class ErgoMoE(nn.Module):
                 ids, weights = token_padding.zero_routing_weights_for_padding(
                     ids, weights, is_local_tensor=True
                 )
+            self._record_expert_hist(weights, ids)
             packed_gathered: torch.Tensor | None = None
             packed_fp8_gathered: tuple[torch.Tensor, torch.Tensor] | None = None
             if self.dp_size > 1:
@@ -839,6 +900,8 @@ class ErgoMoE(nn.Module):
                 routed_x = x
 
             shared = self._shared_expert(x)
+            if split_shared_ar:
+                shared = self._tp_all_reduce(shared)
 
             if packed_fp8_gathered is not None:
                 routed_x, weights, ids = unpack_ergo_dp_moe_inputs_fp8(
@@ -855,11 +918,14 @@ class ErgoMoE(nn.Module):
                 )
         else:
             shared = self._shared_expert(x)
+            if split_shared_ar:
+                shared = self._tp_all_reduce(shared)
             weights, ids = self.route(x)
             if self.skip_padded_tokens:
                 ids, weights = token_padding.zero_routing_weights_for_padding(
                     ids, weights, is_local_tensor=True
                 )
+            self._record_expert_hist(weights, ids)
             routed_x = x
             if self.dp_size > 1:
                 assert self.dp_group is not None
@@ -912,20 +978,13 @@ class ErgoMoE(nn.Module):
         if self.dp_size > 1:
             assert self.dp_group is not None
             routed = self.dp_group.reduce_scatter(routed.contiguous(), dim=0)
-        if self._pack_tp_ar:
-            packed_ar = torch.cat([routed, shared], dim=0).contiguous()
-            if self._direct_tp_ar is not None:
-                packed_ar = self._direct_tp_ar(packed_ar)
-            else:
-                packed_ar = tensor_model_parallel_all_reduce(packed_ar)
+        if self._pack_tp_ar and not split_shared_ar:
+            packed_ar = self._tp_all_reduce(torch.cat([routed, shared], dim=0))
             routed, shared = packed_ar.split(x.shape[0], dim=0)
-        elif self.use_ep and self.tp_size > 1:
+        elif split_shared_ar or (self.use_ep and self.tp_size > 1):
             # Under EP=DP*TP each TP rank owns disjoint experts; sum partial
             # token outputs across TP.
-            if self._direct_tp_ar is not None:
-                routed = self._direct_tp_ar(routed.contiguous())
-            else:
-                routed = tensor_model_parallel_all_reduce(routed.contiguous())
+            routed = self._tp_all_reduce(routed)
         return routed.to(x.dtype), shared
 
     def forward_sp(
@@ -936,11 +995,54 @@ class ErgoMoE(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Sequence-parallel prefill MoE on pre-sharded ``x_sp [T/TP, H]``.
 
-        Eliminates the 32 MB output TP ``all_gather`` inside ``_ep_ragged_a2a``,
-        runs router gate/top-k on ``1/TP`` rows, and replaces the 32 MB
-        ``shared_down_proj`` TP ``all_reduce`` with a 16 MB ``reduce_scatter``.
+        Eliminates the 32 MB output TP ``all_gather`` (when ``_ep_ragged_a2a``
+        is armed) or halves MoE combine bytes (``reduce_scatter`` vs ``all_reduce``
+        on ``L_R1``), overlaps ``shared_down_proj`` ``reduce_scatter`` with
+        routed MoE compute, and shards sandwich norms across TP ranks.
         """
-        assert self._ep_ragged_a2a is not None
+        if self._ep_ragged_a2a is None:
+            x_full = dense_sequence_parallel.all_gather_tokens(
+                x_sp.contiguous(), num_tokens
+            )
+            weights_full, ids_full = self.route(x_full)
+            if self.skip_padded_tokens:
+                ids_full, weights_full = token_padding.zero_routing_weights_for_padding(
+                    ids_full, weights_full, is_local_tensor=True
+                )
+            self._record_expert_hist(weights_full, ids_full)
+            shared_partial = self._shared_expert(x_full)
+            if self._pack_tp_ar:
+                shared_sp = tensor_model_parallel_reduce_scatter(
+                    shared_partial.contiguous(), 0
+                )
+            routed_full = _fused_expert_output(
+                self.experts,
+                x_full,
+                weights_full,
+                ids_full,
+                self.expert_output_norm.scale,
+                self.eps,
+                skip_padded_tokens=self.skip_padded_tokens,
+                ep_num_replicas=self.ep_num_replicas,
+                ep_size=self.ep_size,
+            )
+            combine_dtype = x_sp.dtype if self.use_bf16_combine else torch.float32
+            if routed_full.dtype != combine_dtype:
+                routed_full = routed_full.to(combine_dtype)
+            if self.use_ep and self.tp_size > 1:
+                routed_sp = tensor_model_parallel_reduce_scatter(
+                    routed_full.contiguous(), 0
+                )
+            else:
+                routed_sp = dense_sequence_parallel.slice_token_shard(
+                    routed_full, num_tokens, tp_rank_buf, self.tp_size
+                )
+            if not self._pack_tp_ar:
+                shared_sp = dense_sequence_parallel.slice_token_shard(
+                    shared_partial, num_tokens, tp_rank_buf, self.tp_size
+                )
+            return routed_sp.to(x_sp.dtype), shared_sp
+
         layer = cast("TpuRoutedExperts", self.experts)
         w1_scale = getattr(layer, "w13_weight_scale", None)
         w2_scale = getattr(layer, "w2_weight_scale", None)
@@ -1203,12 +1305,20 @@ class ErgoModel(nn.Module, EagleModelMixin):
             if a2a_cand.arm(self.embed_tokens.weight.device):
                 self.ep_ragged_a2a = a2a_cand
         self._tp_size = get_tensor_model_parallel_world_size()
+        sp_capable_moe = (
+            self.ep_ragged_a2a is not None
+            and self.ep_ragged_a2a._op_sp_scaled is not None
+            and vllm_config.quant_config is not None
+        ) or (
+            self.ep_ragged_a2a is None
+            and vllm_config.parallel_config.enable_expert_parallel
+            and _env_bool("ERGO_FUSED_EXPERT_NORM", True)
+            and get_dp_group().world_size == 1
+        )
         self._sp_residual_enabled = (
             _env_bool("ERGO_SP_RESIDUAL", False)
             and self._tp_size > 1
-            and self.ep_ragged_a2a is not None
-            and self.ep_ragged_a2a._op_sp_scaled is not None
-            and vllm_config.quant_config is not None
+            and sp_capable_moe
         )
         self._sp_min_tokens_per_rank = int(
             os.environ.get("ERGO_SP_RESIDUAL_MIN_PER_RANK", "128")
@@ -1261,8 +1371,7 @@ class ErgoModel(nn.Module, EagleModelMixin):
                 self._sp_min_tokens_per_rank * self._tp_size,
             )
             sp_active = (
-                self.ep_ragged_a2a is not None
-                and shape_variants.can_branch_on_token_count()
+                shape_variants.can_branch_on_token_count()
                 and num_tokens >= sp_min_tokens
                 and num_tokens % self._tp_size == 0
             )
@@ -1375,6 +1484,12 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         )
 
         moe_ffns = [m for m in self.modules() if isinstance(m, ErgoMoE)]
+        self._moe_ffns = moe_ffns
+        self._hist_log_dir = os.environ.get("ERGO_LOG_EXPERT_HIST_DIR", "").strip()
+        self._hist_flush_steps = max(
+            1, int(os.environ.get("ERGO_LOG_EXPERT_HIST_FLUSH_STEPS", "20"))
+        )
+        self._hist_steps = 0
         self.moe_layers = [m.experts for m in moe_ffns]
         example = moe_ffns[0]
         self.num_moe_layers = len(moe_ffns)
@@ -1396,6 +1511,56 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
+    def _maybe_reset_expert_hist(self) -> None:
+        if not self._hist_log_dir:
+            return
+        if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
+            return
+        reset_flag = os.path.join(self._hist_log_dir, "RESET")
+        if os.path.exists(reset_flag):
+            for moe in self._moe_ffns:
+                if moe._hist_counts is not None:
+                    moe._hist_counts.zero_()
+            self._hist_steps = 0
+            try:
+                os.remove(reset_flag)
+            except OSError:
+                pass
+
+    def _maybe_flush_expert_hist(self) -> None:
+        if not self._hist_log_dir:
+            return
+        if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
+            return
+        self._hist_steps += 1
+        if self._hist_steps != 1 and (self._hist_steps % self._hist_flush_steps) != 0:
+            return
+        counts_t = torch.stack(
+            [m._hist_counts for m in self._moe_ffns if m._hist_counts is not None],
+            dim=0,
+        )
+        rows = counts_t.detach().cpu().tolist()
+        layers_out = {
+            str(m._layer_id): row
+            for m, row in zip(
+                (m for m in self._moe_ffns if m._hist_counts is not None), rows
+            )
+        }
+        os.makedirs(self._hist_log_dir, exist_ok=True)
+        out_path = os.path.join(self._hist_log_dir, "hist_rank0.json")
+        tmp_path = f"{out_path}.tmp"
+        with open(tmp_path, "w") as f:
+            json.dump(
+                {
+                    "num_experts": self.num_logical_experts,
+                    "steps": self._hist_steps,
+                    "layers": layers_out,
+                },
+                f,
+                separators=(",", ":"),
+            )
+        os.replace(tmp_path, out_path)
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -1403,7 +1568,10 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-        return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+        self._maybe_reset_expert_hist()
+        out = self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+        self._maybe_flush_expert_hist()
+        return out
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         if self._bf16_lm_head_ag and self._tp_size > 1:

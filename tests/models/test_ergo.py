@@ -3611,3 +3611,356 @@ def test_ergo_vmem_moe_w4a8_parity_and_tpu7x_lowering(monkeypatch) -> None:
         )
         assert "e2m1fn" in hlo_req.lower() or "float4" in hlo_req.lower()
 
+
+def test_ergo_split_shared_ar_and_sp_l_r1_parity(monkeypatch) -> None:
+    """Verify (P1) split shared AR and (P2) L_R1 forward_sp match packed baseline."""
+    import torch
+    from vllm.distributed import parallel_state
+
+    import vllm_torchtpu.models.ergo.model as ergo_mod
+    from vllm_torchtpu.layers.adapter import dense_sequence_parallel
+    from vllm_torchtpu.models.ergo.layers import (
+        ErgoNormScale,
+        ergo_post_expert_finalize,
+        selected_ergo_expert_outputs_cpu,
+    )
+
+    # 1. Verify split shared AR (P1) threshold & exact TP sum parity for T > 288.
+    g = torch.Generator().manual_seed(101)
+    tp_size, hidden = 4, 64
+    for num_tokens in (288, 432, 512):
+        r_parts = [
+            torch.randn((num_tokens, hidden), generator=g, dtype=torch.bfloat16)
+            for _ in range(tp_size)
+        ]
+        s_parts = [
+            torch.randn((num_tokens, hidden), generator=g, dtype=torch.bfloat16)
+            for _ in range(tp_size)
+        ]
+        packed_sum = sum(
+            torch.cat([r, s], dim=0).float() for r, s in zip(r_parts, s_parts)
+        ).to(torch.bfloat16)
+        r_pack, s_pack = packed_sum.split(num_tokens, dim=0)
+        r_split = sum(r.float() for r in r_parts).to(torch.bfloat16)
+        s_split = sum(s.float() for s in s_parts).to(torch.bfloat16)
+        assert torch.equal(r_split, r_pack)
+        assert torch.equal(s_split, s_pack)
+
+    # 2. Verify (P2) L_R1 forward_sp reduces identical token shards vs forward.
+    num_tokens, ep_size, num_experts, top_k, inter = 16, 4, 16, 4, 32
+    x_full = torch.randn((num_tokens, hidden), generator=g, dtype=torch.bfloat16)
+    gate_w = torch.randn((num_experts, hidden), generator=g, dtype=torch.bfloat16) * 0.2
+    w1 = torch.randn((num_experts, hidden, inter), generator=g, dtype=torch.bfloat16) * 0.2
+    w2 = torch.randn((num_experts, inter, hidden), generator=g, dtype=torch.bfloat16) * 0.2
+    norm_s = torch.randn((num_experts, hidden), generator=g, dtype=torch.float32) * 0.1 + 1.0
+    shared_partials = [
+        torch.randn((num_tokens, hidden), generator=g, dtype=torch.bfloat16) * 0.2
+        for _ in range(ep_size)
+    ]
+
+    scores = torch.sigmoid(torch.matmul(x_full.float(), gate_w.float().t()))
+    _, top_ids = torch.topk(scores, k=top_k, dim=-1)
+    top_w = scores.gather(1, top_ids)
+    top_w = top_w / top_w.sum(dim=-1, keepdim=True)
+
+    routed_partials = []
+    local_n = num_experts // ep_size
+    for r in range(ep_size):
+        start = r * local_n
+        local_ids = top_ids - start
+        owned = (local_ids >= 0) & (local_ids < local_n)
+        rows = selected_ergo_expert_outputs_cpu(
+            x_full,
+            local_ids.clamp(0, local_n - 1),
+            w1[start : start + local_n],
+            w2[start : start + local_n],
+        ).masked_fill(~owned[..., None], 0)
+        routed_partials.append(
+            ergo_post_expert_finalize(
+                rows,
+                norm_s[start : start + local_n],
+                top_w,
+                top_ids.to(torch.int32),
+                1e-6,
+                experts_start=start,
+                round_routes=True,
+                out_dtype=torch.bfloat16,
+            )
+        )
+
+    routed_ar = sum(p.float() for p in routed_partials).to(torch.bfloat16)
+    shared_ar = sum(p.float() for p in shared_partials).to(torch.bfloat16)
+    t_sp = num_tokens // ep_size
+    routed_rs = torch.cat(
+        [
+            sum(p[r * t_sp : (r + 1) * t_sp].float() for p in routed_partials).to(
+                torch.bfloat16
+            )
+            for r in range(ep_size)
+        ],
+        dim=0,
+    )
+    shared_rs = torch.cat(
+        [
+            sum(p[r * t_sp : (r + 1) * t_sp].float() for p in shared_partials).to(
+                torch.bfloat16
+            )
+            for r in range(ep_size)
+        ],
+        dim=0,
+    )
+    assert torch.equal(routed_rs, routed_ar)
+    assert torch.equal(shared_rs, shared_ar)
+
+    # 3. Smoke-test ErgoMoE.forward_sp with mocked TP/EP collectives & ep_ragged_a2a=None.
+    class _StubMoe(ergo_mod.ErgoMoE):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self._direct_tp_ar = None
+            self._ep_ragged_a2a = None
+            self._layer_id = 1
+            self.tp_rank = 0
+            self.tp_size = ep_size
+            self.eps = 1e-6
+            self.use_ep = True
+            self.ep_size = ep_size
+            self.ep_num_replicas = 1
+            self.dp_group = None
+            self.dp_size = 1
+            self.top_k = top_k
+            self.n_logical_experts = num_experts
+            self._ergo_slot_order = None
+            self.skip_padded_tokens = False
+            self.use_bf16_combine = True
+            self.use_pack_collectives = True
+            self._pack_tp_ar = True
+            self._pack_tp_ar_max_tokens = 288
+            self._hist_counts = None
+            self._hist_slot_map = None
+            self.expert_output_norm = ErgoNormScale(local_n, hidden)
+            self.expert_output_norm.scale.data.copy_(norm_s[:local_n])
+
+            class _Experts:
+                _experts_start = 0
+                w13_weight = w1[:local_n]
+                w2_weight = w2[:local_n]
+
+            self.experts = _Experts()  # type: ignore[assignment]
+
+        def route(self, x):
+            sc = torch.sigmoid(torch.matmul(x.float(), gate_w.float().t()))
+            _, ids = torch.topk(sc, k=top_k, dim=-1)
+            w = sc.gather(1, ids)
+            return w / w.sum(dim=-1, keepdim=True), ids.to(torch.int32)
+
+        def _shared_expert(self, x):
+            return x * 0.25
+
+    stub = _StubMoe()
+    monkeypatch.setattr(
+        dense_sequence_parallel,
+        "all_gather_tokens",
+        lambda x_shard, _n: x_full,
+    )
+    monkeypatch.setattr(
+        ergo_mod,
+        "tensor_model_parallel_reduce_scatter",
+        lambda tensor, dim=0: tensor[:t_sp] * float(ep_size),
+    )
+    sp_routed, sp_shared = stub.forward_sp(
+        x_full[:t_sp], num_tokens, torch.tensor([0], dtype=torch.int32)
+    )
+    assert sp_routed.shape == (t_sp, hidden)
+    assert sp_shared.shape == (t_sp, hidden)
+    assert torch.equal(sp_shared, ((x_full * 0.25)[:t_sp].float() * ep_size).to(torch.bfloat16))
+    assert isinstance(parallel_state.get_dp_group, object)
+
+    # 4. Verify ErgoAttention keeps small_all_reduce_op._RANK retained when
+    # sp_reduce_scatter=True so SP and non-SP shape_variants traces share the
+    # exact same lifted placeholder signature.
+    from vllm_torchtpu.distributed import small_all_reduce_op
+
+    rank_sentinel = torch.tensor([0], dtype=torch.int32)
+    monkeypatch.setattr(small_all_reduce_op, "_RANK", rank_sentinel)
+    monkeypatch.setattr(
+        small_all_reduce_op.shape_variants, "aot_cache_tag", lambda: "trace0"
+    )
+    monkeypatch.setattr(
+        ergo_mod,
+        "tensor_model_parallel_reduce_scatter",
+        lambda tensor, dim=0: tensor[:1],
+    )
+    attn_stub = ergo_mod.ErgoAttention.__new__(ergo_mod.ErgoAttention)
+    torch.nn.Module.__init__(attn_stub)
+    attn_stub.head_dim = 4
+    attn_stub.num_heads = 1
+    attn_stub.num_kv_heads = 1
+    attn_stub.q_size = 4
+    attn_stub.kv_size = 4
+    attn_stub._direct_tp_ar = None
+    attn_stub._sp_capable = True
+    attn_stub.rotary_emb = None
+    attn_stub.q_norm = lambda q, out_dtype=None: q.to(out_dtype or q.dtype)
+    attn_stub.k_norm = lambda k, out_dtype=None: k.to(out_dtype or k.dtype)
+    attn_stub.wqkv = lambda x: (torch.ones((x.shape[0], 12), dtype=x.dtype), None)
+    attn_stub.attn = lambda q, k, v: q
+    attn_stub.wo = lambda x: (torch.ones((x.shape[0], 8), dtype=x.dtype), None)
+
+    captured_sp = attn_stub.forward(
+        torch.zeros((2,), dtype=torch.int32),
+        torch.ones((2, 8), dtype=torch.bfloat16),
+        sp_reduce_scatter=True,
+    )
+    assert captured_sp.shape == (1, 8)
+    # Verify retain actually reads _RANK during warmup by poisoning with NaN.
+    monkeypatch.setattr(
+        small_all_reduce_op, "_RANK", torch.tensor([float("nan")])
+    )
+    poisoned_sp = attn_stub.forward(
+        torch.zeros((2,), dtype=torch.int32),
+        torch.ones((2, 8), dtype=torch.bfloat16),
+        sp_reduce_scatter=True,
+    )
+    assert torch.isnan(poisoned_sp).all()
+
+
+def test_ergo_pytorch_hist_collector_and_reset(tmp_path) -> None:
+    """Verify buffer expert histogram counting, padding masking, RESET & JSON flush."""
+    import json
+
+    import torch
+
+    import vllm_torchtpu.models.ergo.model as ergo_mod
+
+    hist_dir = tmp_path / "hist"
+    num_experts = 8
+    moe = ergo_mod.ErgoMoE.__new__(ergo_mod.ErgoMoE)
+    torch.nn.Module.__init__(moe)
+    moe._layer_id = 3
+    moe.n_logical_experts = num_experts
+    moe.register_buffer(
+        "_hist_counts", torch.zeros(num_experts, dtype=torch.int32), persistent=False
+    )
+    moe.register_buffer(
+        "_hist_slot_map",
+        torch.tensor([7, 6, 5, 4, 3, 2, 1, 0], dtype=torch.int64),
+        persistent=False,
+    )
+
+    weights = torch.tensor([[0.6, 0.4], [0.0, 0.0]], dtype=torch.float32)
+    ids = torch.tensor([[0, 2], [-1, 3]], dtype=torch.int32)
+    moe._record_expert_hist(weights, ids)
+    # Physical slots 0 and 2 reverse-map to logical 7 and 5; padded row ignored.
+    assert moe._hist_counts.tolist() == [0, 0, 0, 0, 0, 1, 0, 1]
+
+    lm = ergo_mod.ErgoForCausalLM.__new__(ergo_mod.ErgoForCausalLM)
+    torch.nn.Module.__init__(lm)
+    lm._moe_ffns = [moe]
+    lm.num_logical_experts = num_experts
+    lm._hist_log_dir = str(hist_dir)
+    lm._hist_flush_steps = 2
+    lm._hist_steps = 0
+
+    lm._maybe_flush_expert_hist()
+    out_json = hist_dir / "hist_rank0.json"
+    assert out_json.exists()
+    data = json.loads(out_json.read_text())
+    assert data["num_experts"] == num_experts
+    assert data["steps"] == 1
+    assert data["layers"]["3"] == [0, 0, 0, 0, 0, 1, 0, 1]
+
+    # Trigger RESET flag before next forward step.
+    hist_dir.mkdir(parents=True, exist_ok=True)
+    (hist_dir / "RESET").write_text("")
+    lm._maybe_reset_expert_hist()
+    assert not (hist_dir / "RESET").exists()
+    assert lm._hist_steps == 0
+    assert moe._hist_counts.tolist() == [0] * num_experts
+
+
+def test_ergo_vmem_moe_auto_ib_and_vmem_bounds(monkeypatch) -> None:
+    """Verify auto IB (<=256->1024, >256->512), VMEM capacity bounds, and stride0 guards."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.sharding import AbstractDevice, AbstractMesh
+
+    import vllm_torchtpu.layers.core.fused_moe_gmm as fm
+
+    # 1. Auto-IB helper & explicit override behavior.
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_IB", 0)
+    assert [fm._resolve_ergo_vmem_moe_ib(t, 4096) for t in (1, 16, 144, 256)] == [1024] * 4
+    assert [fm._resolve_ergo_vmem_moe_ib(t, 4096) for t in (257, 288, 432, 512)] == [512] * 4
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_IB", 512)
+    assert fm._resolve_ergo_vmem_moe_ib(144, 4096) == 512
+
+    # 2. Stride-0 subtile divisibility guard (% min(256, subtile) == 0).
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SCALE_STRIDE0", True)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SUBTILE", 1024)
+    assert fm._ergo_vmem_stride0_eligible(32, 1024, 1024, 1024)[3] is True
+    assert fm._ergo_vmem_stride0_eligible(32, 512, 1024, 1024)[3] is True
+    assert fm._ergo_vmem_stride0_eligible(32, 384, 1024, 1024)[3] is False
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SUBTILE", 384)
+    assert fm._ergo_vmem_stride0_eligible(32, 1024, 1024, 1024)[3] is False
+
+    # 3. TPU7x 64 MiB VMEM bounds match silicon OOM boundaries.
+    mesh = AbstractMesh(
+        (1,), ("d",), abstract_device=AbstractDevice("TPU7x", num_cores=2, platform="tpu")
+    )
+    h, inter = 8192, 4096
+    monkeypatch.setattr(fm, "_ERGO_SMALL_BATCH_VMEM_MOE", True)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SPARSE_ROW", True)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SPARSE_ROW_MIN_TOKENS", 17)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_MAX_TOKENS", 640)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS", 640)
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_W4A8", "0")
+    monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_SUBTILE", 1024)
+
+    def _can(e_cnt: int, m_tok: int) -> bool:
+        return fm.can_use_ergo_small_batch_vmem_moe(
+            jax.ShapeDtypeStruct((m_tok, h), jnp.bfloat16),
+            jax.ShapeDtypeStruct((e_cnt, h, inter), jnp.float4_e2m1fn),
+            jax.ShapeDtypeStruct((e_cnt, inter, h), jnp.float4_e2m1fn),
+            jax.ShapeDtypeStruct((e_cnt, h // 32, inter), jnp.uint8),
+            jax.ShapeDtypeStruct((e_cnt, inter // 32, h), jnp.uint8),
+            None,
+            None,
+            jax.ShapeDtypeStruct((e_cnt, h), jnp.float32),
+            activation="relu2_no_mul",
+            rhs_quant_dtype=None,
+            topk=8,
+        )
+
+    with jax.sharding.use_abstract_mesh(mesh):
+        monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_IB", 0)
+        for e_cnt in (16, 32):
+            for m_tok in (16, 144, 256, 288, 432, 512):
+                assert _can(e_cnt, m_tok) is True
+            assert _can(e_cnt, 576) is False
+
+        monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_IB", 1024)
+        assert _can(16, 256) is True
+        for m_tok in (288, 432, 576):
+            assert _can(16, m_tok) is False
+
+        monkeypatch.setattr(fm, "_ERGO_VMEM_MOE_IB", 0)
+        for m_tok in (256, 288, 432, 512):
+            hlo = (
+                jax.jit(
+                    lambda x_, w1_, w2_, s1_, s2_, tw_, ids_, ns_: fm.ergo_small_batch_vmem_moe(
+                        x_, w1_, w2_, s1_, s2_, tw_, ids_, ns_, 1e-12, interpret=False
+                    )
+                )
+                .trace(
+                    jax.ShapeDtypeStruct((m_tok, h), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((16, h, inter), jnp.float4_e2m1fn),
+                    jax.ShapeDtypeStruct((16, inter, h), jnp.float4_e2m1fn),
+                    jax.ShapeDtypeStruct((16, h // 32, inter), jnp.uint8),
+                    jax.ShapeDtypeStruct((16, inter // 32, h), jnp.uint8),
+                    jax.ShapeDtypeStruct((m_tok, 8), jnp.float32),
+                    jax.ShapeDtypeStruct((m_tok, 8), jnp.int32),
+                    jax.ShapeDtypeStruct((16, h), jnp.float32),
+                )
+                .lower(lowering_platforms=("tpu",))
+                .as_text()
+            )
+            assert "tpu_custom_call" in hlo

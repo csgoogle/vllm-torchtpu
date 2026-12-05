@@ -3520,3 +3520,191 @@ def test_draft_forward_buckets_skip_non_block_aligned_verify_sizes():
     assert proposer._get_padded_len(21 * 8) == 512
     assert proposer.draft_forward_buckets() == [8, 16, 64, 72, 128, 144, 512]
 
+
+def test_stateless_uniform_open_and_gumbel_strictly_open_all_23bit_values(monkeypatch):
+    """Regression test for IEEE-754 f32 (2^24-1)+0.5 -> 1.0 overflow:
+    23-bit midpoints ((n + 0.5) * 2^-23) stay strictly inside [2^-24, 1-2^-24]
+    across every 0 <= n < 2^23 and across full 262,144-vocab rows."""
+    from vllm_torchtpu.spec_decode.dspark import _stateless_gumbel
+    mod_rs = _load_real_rejection_sampler(monkeypatch)
+
+    # Exhaustive check across all 2^23 = 8,388,608 quantized states.
+    n = torch.arange(1 << 23, dtype=torch.int32)
+    u_all = (n.to(torch.float32) + 0.5) * (1.0 / 8388608.0)
+    assert bool((u_all > 0.0).all()) and bool((u_all < 1.0).all())
+    assert u_all[0].item() == pytest.approx(2.0 ** -24, rel=0.0, abs=0.0)
+    assert u_all[-1].item() == 1.0 - (2.0 ** -24)
+    assert bool((u_all[1:] > u_all[:-1]).all())
+    assert bool(torch.isfinite(-torch.log(u_all)).all())
+    assert bool(torch.isfinite(-torch.log(-torch.log(u_all))).all())
+
+    # Realistic 262,144-vocab sweep (~4.2M draws) that triggered u==1.0 on Ergo.
+    seeds = torch.rand((16, 1), dtype=torch.float32)
+    u_vocab = mod_rs._stateless_uniform_open(seeds, 262144)
+    assert bool((u_vocab > 0.0).all()) and bool((u_vocab < 1.0).all())
+    tok_ids = torch.arange(262144, dtype=torch.int32).unsqueeze(0)
+    g_vocab = _stateless_gumbel(seeds, tok_ids, step_idx=3)
+    assert bool(torch.isfinite(g_vocab).all())
+
+
+def test_sharded_prob_rank_invariant_buffers_and_block_verify_parity(monkeypatch):
+    """SHARDED_PROB=1 uses rank-invariant device buffers (_markov_vocab_start_t,
+    _markov_tp_rank_t, _markov_rank_mask, _markov_rank_mask_f32) and preserves
+    exact block_verify=True acceptance identity Σ min(p, q) & marginal target dist."""
+    import threading
+    from vllm_torchtpu.spec_decode import dspark as dspark_mod
+    from vllm_torchtpu.spec_decode.dspark import DSparkProposer
+
+    # 1) Verify _init_sharded_markov_argmax populates device tensors even under default collective.
+    monkeypatch.setenv("TPU_DSPARK_SHARDED_PROB", "1")
+    monkeypatch.delenv("TPU_DSPARK_MARKOV_COLLECTIVE", raising=False)
+    tp_size, v_local, hidden_dim, r_dim, k_steps = 4, 32, 6, 4, 4
+    vocab = tp_size * v_local
+    p_init = _make_ergo_dspark_proposer(num_speculative_tokens=k_steps, draft_tp=tp_size, target_tp=tp_size)
+    p_init._draft_replicated = False
+    p_init.probabilistic_drafting = True
+    p_init._dp_lockstep_sharded = lambda: False
+    w2 = torch.randn(vocab, r_dim)
+    si = SimpleNamespace(org_vocab_start_index=v_local, org_vocab_end_index=2 * v_local, num_added_elements=0)
+    p_init.draft_model = SimpleNamespace(
+        compute_draft_logits_local=lambda h: h,
+        lm_head=SimpleNamespace(tp_size=tp_size, tp_rank=1, shard_indices=si),
+        logits_processor=SimpleNamespace(soft_cap=None, scale=1.0, logits_as_input=False, org_vocab_size=vocab, head_dtype=None),
+        model=SimpleNamespace(markov_head=SimpleNamespace(markov_w2=SimpleNamespace(tp_size=1, bias=None, quant_method=None, weight=w2))),
+        draft_id_to_target_id=None,
+    )
+    p_init._init_sharded_markov_argmax()
+    assert p_init._use_sharded_markov_prob is True
+    assert p_init._markov_vocab_start_t.item() == v_local
+    assert p_init._markov_tp_rank_t.item() == 1
+    assert p_init._markov_rank_mask.shape == (1, tp_size, 1)
+    assert p_init._markov_rank_mask[0, 1, 0].item() is True
+    assert p_init._markov_rank_mask_f32.tolist() == [[0.0, 1.0, 0.0, 0.0]]
+
+    # 2) Run TP=4 lockstep _forward_and_sample_prob_impl (CDF, bf16 probs) + block_verify=True.
+    from vllm_torchtpu.layers.adapter.sample.rejection_sampler import _random_rejection_sample_with_segment
+
+    g = torch.Generator(device="cpu").manual_seed(98765)
+    n_draws = 12000
+    w_mk = torch.zeros((vocab, r_dim), dtype=torch.float32)  # zero markov -> closed-form target match per step
+    w_w2 = torch.zeros((vocab, r_dim), dtype=torch.float32)
+    draft_logits = torch.randn((k_steps, vocab), generator=g) * 0.4 - 5.0
+    for kk in range(k_steps):
+        draft_logits[kk, 5 + kk] = 4.2
+        draft_logits[kk, 35 + kk] = 2.4
+        draft_logits[kk, 70 + kk] = 1.4
+        draft_logits[kk, 105 + kk] = 0.6
+    target_logits = draft_logits + torch.randn((k_steps, vocab), generator=g) * 0.4
+
+    p_raw = torch.softmax(target_logits, dim=-1)
+    sp, sidx = torch.sort(p_raw, dim=-1, descending=True)
+    keep = (torch.cumsum(sp, dim=-1) - sp) < 0.99
+    p_topp = torch.zeros_like(p_raw)
+    for kk in range(k_steps):
+        vals = sp[kk][keep[kk]]
+        p_topp[kk, sidx[kk][keep[kk]]] = vals / vals.sum()
+    q_raw = torch.softmax(draft_logits, dim=-1)
+    theo_pos0 = torch.minimum(p_topp[0], q_raw[0]).sum().item()
+
+    barrier = threading.Barrier(tp_size)
+    ag_buf: list[torch.Tensor | None] = [None] * tp_size
+    ar_buf: list[torch.Tensor | None] = [None] * tp_size
+    tls = threading.local()
+
+    def _fake_ag(tensor, dim=-1):
+        rr = tls.rank
+        ag_buf[rr] = tensor.clone()
+        barrier.wait()
+        res = torch.cat([ag_buf[i] for i in range(tp_size)], dim=dim)
+        barrier.wait()
+        return res
+
+    def _fake_ar(tensor):
+        rr = tls.rank
+        ar_buf[rr] = tensor.clone()
+        barrier.wait()
+        res = sum(ar_buf[i] for i in range(tp_size))
+        barrier.wait()
+        return res
+
+    monkeypatch.setattr(dspark_mod, "tensor_model_parallel_all_gather", _fake_ag)
+    monkeypatch.setattr(dspark_mod, "tensor_model_parallel_all_reduce", _fake_ar)
+
+    input_ids = torch.zeros((n_draws * k_steps,), dtype=torch.int32)
+    positions = torch.arange(k_steps, dtype=torch.int32).repeat(n_draws)
+    temps = torch.ones((n_draws, 1), dtype=torch.float32)
+    uniform_u = torch.rand((n_draws, k_steps), generator=g, dtype=torch.float32) * 0.9998 + 1e-4
+
+    results: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * tp_size
+    errors: list[BaseException] = []
+
+    def _run_rank(rank: int):
+        try:
+            tls.rank = rank
+            s, e = rank * v_local, (rank + 1) * v_local
+            pr = _make_ergo_dspark_proposer(num_speculative_tokens=k_steps, draft_tp=tp_size, target_tp=tp_size)
+            pr.draft_model = SimpleNamespace(
+                model=lambda input_ids, positions: torch.zeros((input_ids.shape[0], hidden_dim), dtype=torch.float32),
+                compute_draft_logits_local=lambda _h, s=s, e=e: draft_logits[:, s:e].repeat(n_draws, 1),
+                markov_embed=lambda prev: w_mk[prev.long()],
+                map_draft_to_target=lambda ids: ids,
+            )
+            pr.probabilistic_drafting = True
+            pr._draft_probs_dtype = torch.bfloat16
+            pr._use_sharded_markov_prob = True
+            pr._use_sharded_markov_prob_gumbel = False
+            pr._markov_vocab_start = s
+            pr._markov_vocab_valid_len = v_local
+            pr._markov_tp_size = tp_size
+            pr._markov_tp_rank = rank
+            pr._markov_logit_scale = 1.0
+            pr._markov_head_dtype = None
+            pr._local_markov_w2_weight_t = w_w2[s:e].T.contiguous()
+            pr.use_confidence_head = False
+            toks, _, probs = DSparkProposer._forward_and_sample_prob_impl(
+                pr, input_ids, positions, k_steps, temps, uniform_u
+            )
+            results[rank] = (toks, probs)
+        except BaseException as exc:
+            errors.append(exc)
+            barrier.abort()
+
+    threads = [threading.Thread(target=_run_rank, args=(r,)) for r in range(tp_size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+    assert not errors, errors
+    tok0, prob0 = results[0]
+    for r in range(1, tp_size):
+        assert torch.equal(results[r][0], tok0)
+        torch.testing.assert_close(results[r][1], prob0, atol=0.0, rtol=0.0)
+    assert (prob0.float()[0] - q_raw).abs().max().item() < 2e-3
+
+    # Verify lossless RejectionSampler block_verify=True acceptance & target marginal dist.
+    fn = _random_rejection_sample_with_segment.__wrapped__
+    total = n_draws * k_steps
+    out = fn(
+        tok0.reshape(total),
+        target_logits.unsqueeze(0).expand(n_draws, k_steps, vocab).reshape(total, vocab),
+        torch.full((n_draws,), k_steps, dtype=torch.int32),
+        torch.zeros((n_draws,), dtype=torch.int32),
+        torch.arange(n_draws, dtype=torch.int32).repeat_interleave(k_steps),
+        torch.arange(k_steps, dtype=torch.int32).repeat(n_draws),
+        k_steps,
+        torch.ones((total, 1), dtype=torch.float32),
+        torch.full((total, 1), -1, dtype=torch.int32),
+        torch.full((total, 1), 0.99, dtype=torch.float32),
+        torch.rand((total,), dtype=torch.float32, generator=g),
+        torch.rand((total, 1), dtype=torch.float32, generator=g),
+        None, False, 0, True, prob0.reshape(total, vocab), False, True, True,
+    )
+    acc_cnt = (out != -1).sum(dim=1) - 1
+    pos0 = (acc_cnt >= 1).float().mean().item()
+    emp_p0 = torch.bincount(out[:, 0].long(), minlength=vocab).float() / n_draws
+    tv0 = 0.5 * (emp_p0 - p_topp[0]).abs().sum().item()
+    assert abs(pos0 - theo_pos0) < 0.02, f"pos0={pos0} theo={theo_pos0}"
+    assert tv0 < 0.03, f"TV0={tv0}"
+
+
+
