@@ -64,6 +64,45 @@ def _configured_max_rows() -> int:
         return 128
 
 
+def allow_32_cores() -> bool:
+    """Opt-in (default OFF) arming on 32 cores (tpu7x 2x2x4, 16 chips)."""
+    return os.environ.get("TPU_SMALL_ALL_REDUCE_ALLOW_32", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def _configured_form_32() -> str:
+    raw = os.environ.get("TPU_SMALL_ALL_REDUCE_FORM_32", "").strip().lower()
+    if not raw:
+        return all_reduce.FORM_32
+    if raw not in all_reduce.FORMS_32:
+        raise ValueError(
+            f"TPU_SMALL_ALL_REDUCE_FORM_32={raw!r} must be one of "
+            f"{all_reduce.FORMS_32}"
+        )
+    return raw
+
+
+def _log_chip_pairs(mesh) -> None:
+    """Best-effort check that mesh indices (2k, 2k+1) share a chip, which the
+    hierarchical forms assume for speed (never for correctness)."""
+    try:
+        devs = list(mesh.devices.flat)
+        coords = [tuple(getattr(d, "coords")) for d in devs]
+    except Exception:  # abstract devices may not expose coords
+        logger.info("Small all-reduce: mesh devices expose no coords; skipped.")
+        return
+    split = [k for k in range(0, len(coords) - 1, 2) if coords[k] != coords[k + 1]]
+    if split:
+        logger.warning(
+            "Small all-reduce: mesh index pairs %s are not on one chip; the "
+            "intra-chip stages will cross ICI (still correct, slower).",
+            split,
+        )
+
+
 @contextlib.contextmanager
 def force_small_all_reduce(enabled: bool = True):
     global _FORCE_SMALL_AR
@@ -117,8 +156,10 @@ def prebuild() -> bool:
     """Build the Pallas small all-reduce op outside traced regions.
 
     No-op unless ``TPU_SMALL_ALL_REDUCE=1``. Only arms when the EP mesh equals
-    the TP group and has ``num_cores == 8`` (single-host 4-chip TPU v7x), so
-    multi-host or DP>1 topologies safely keep XLA all-reduce.
+    the TP group and has ``num_cores in (8, 16)`` (tpu7x 4c/8c), or 32 cores
+    (tpu7x 2x2x4) with ``TPU_SMALL_ALL_REDUCE_ALLOW_32=1`` (form chosen by
+    ``TPU_SMALL_ALL_REDUCE_FORM_32``, default hier_2stage), so other
+    topologies safely keep XLA all-reduce.
     """
     global _AR_OP, _RANK, _CORES, _MESH_RANKS, MAX_ROWS
     if not is_enabled():
@@ -142,10 +183,13 @@ def prebuild() -> bool:
             len(ep_ranks),
         )
         return False
-    if cores not in (8, 16):
+    if cores == 32 and allow_32_cores():
+        all_reduce.FORM_32 = _configured_form_32()
+        _log_chip_pairs(mesh)
+    elif cores not in (8, 16):
         logger.info(
             "TPU_SMALL_ALL_REDUCE=1 skipped: optimized for 8c/16c TPU v7x "
-            "(got %d cores).",
+            "(got %d cores; 32 needs TPU_SMALL_ALL_REDUCE_ALLOW_32=1).",
             cores,
         )
         return False
@@ -155,10 +199,12 @@ def prebuild() -> bool:
     _RANK = torch.tensor([ep_mesh_index()], dtype=torch.int32, device="tpu")
     _AR_OP = _build_all_reduce(mesh)
     logger.info(
-        "Small collectives armed | cores=%d | max_rows=%d | one_shot_max_bytes=%d",
+        "Small collectives armed | cores=%d | max_rows=%d | one_shot_max_bytes=%d"
+        " | form_32=%s",
         _CORES,
         MAX_ROWS,
         all_reduce.ONE_SHOT_MAX_BYTES,
+        all_reduce.FORM_32 if cores == 32 else "-",
     )
     return True
 

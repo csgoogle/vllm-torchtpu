@@ -123,3 +123,140 @@ def test_dispatch_form_for_ergo_hidden():
     assert ar.dispatch_form_for(18, HIDDEN, 2, 16) == "hier_2stage"
     assert ar.dispatch_form_for(72, HIDDEN, 2, 16) == "hier_2stage"
     assert ar.dispatch_form_for(144, HIDDEN, 2, 16) == "hier_2stage"
+
+
+def test_dispatch_form_for_32_cores(monkeypatch):
+    # 32-core tpu7x 2x2x4: one-shot <= 32 KB, else FORM_32 (default hier_2stage).
+    assert ar.dispatch_form_for(1, HIDDEN, 2, 32) == "oneshot"
+    assert ar.dispatch_form_for(2, HIDDEN, 2, 32) == "oneshot"
+    for rows in (9, 18, 36, 72, 144):
+        assert ar.dispatch_form_for(rows, HIDDEN, 2, 32) == "hier_2stage"
+    monkeypatch.setattr(ar, "FORM_32", "hier_3stage")
+    assert ar.dispatch_form_for(9, HIDDEN, 2, 32) == "hier_3stage"
+    assert ar.dispatch_form_for(18, HIDDEN, 2, 32) == "hier_3stage"
+    # Widths that do not split into 32 x 128 lanes keep the generic form.
+    assert ar.dispatch_form_for(9, 2048, 2, 32) == "twoshot"
+    # 8/16-core selections are untouched by FORM_32.
+    assert ar.dispatch_form_for(9, HIDDEN, 2, 16) == "hier_2stage"
+    assert ar.dispatch_form_for(9, HIDDEN, 2, 8) == "twoshot"
+
+
+def _arm_prebuild(monkeypatch, cores):
+    mesh = Mock()
+    mesh.shape = {op.EP_AXIS_NAME: cores}
+    mesh.devices.flat = [Mock(coords=(k // 2 % 2, k // 4 % 2, k // 8)) for k in range(cores)]
+    ranks = list(range(cores))
+    monkeypatch.setenv("TPU_SMALL_ALL_REDUCE", "1")
+    monkeypatch.setattr(op, "_AR_OP", None)
+    monkeypatch.setattr(op, "build_ep_mesh", lambda: mesh)
+    monkeypatch.setattr(op, "get_ep_group", lambda: Mock(ranks=ranks))
+    monkeypatch.setattr(op, "ep_mesh_index", lambda: 3)
+    built = Mock(name="built_op")
+    monkeypatch.setattr(op, "_build_all_reduce", lambda m: built)
+    import vllm.distributed.parallel_state as ps
+
+    monkeypatch.setattr(ps, "get_tp_group", lambda: Mock(ranks=ranks))
+    real_tensor = torch.tensor
+    monkeypatch.setattr(
+        torch, "tensor", lambda *a, device=None, **k: real_tensor(*a, **k)
+    )
+    monkeypatch.setattr(ar, "FORM_32", "hier_2stage")
+    return built
+
+
+def test_prebuild_32_cores_is_opt_in(monkeypatch):
+    monkeypatch.delenv("TPU_SMALL_ALL_REDUCE_ALLOW_32", raising=False)
+    monkeypatch.delenv("TPU_SMALL_ALL_REDUCE_FORM_32", raising=False)
+    _arm_prebuild(monkeypatch, 32)
+    assert op.prebuild() is False
+    assert op._AR_OP is None
+
+
+@pytest.mark.parametrize("form", ["", "hier_2stage", "hier_3stage"])
+def test_prebuild_32_cores_arms_with_allow(monkeypatch, form):
+    monkeypatch.setenv("TPU_SMALL_ALL_REDUCE_ALLOW_32", "1")
+    monkeypatch.setenv("TPU_SMALL_ALL_REDUCE_FORM_32", form)
+    built = _arm_prebuild(monkeypatch, 32)
+    try:
+        assert op.prebuild() is True
+        assert op._AR_OP is built and op._CORES == 32
+        assert ar.FORM_32 == (form or "hier_2stage")
+    finally:
+        op.reset()
+
+
+def test_prebuild_32_cores_rejects_unknown_form(monkeypatch):
+    monkeypatch.setenv("TPU_SMALL_ALL_REDUCE_ALLOW_32", "1")
+    monkeypatch.setenv("TPU_SMALL_ALL_REDUCE_FORM_32", "ring")
+    _arm_prebuild(monkeypatch, 32)
+    with pytest.raises(ValueError, match="TPU_SMALL_ALL_REDUCE_FORM_32"):
+        op.prebuild()
+    op.reset()
+
+
+def test_prebuild_allow_32_does_not_change_other_core_counts(monkeypatch):
+    monkeypatch.setenv("TPU_SMALL_ALL_REDUCE_ALLOW_32", "1")
+    monkeypatch.setenv("TPU_SMALL_ALL_REDUCE_FORM_32", "hier_3stage")
+    _arm_prebuild(monkeypatch, 64)
+    assert op.prebuild() is False
+    _arm_prebuild(monkeypatch, 16)
+    try:
+        assert op.prebuild() is True
+        assert ar.FORM_32 == "hier_2stage"  # untouched off 32 cores
+    finally:
+        op.reset()
+
+
+def test_hier_3stage_rejects_bad_geometry():
+    import jax.numpy as jnp
+
+    x = jnp.zeros((9, HIDDEN), jnp.bfloat16)
+    with pytest.raises(ValueError):
+        ar._hier_3stage_rs_ag(x, 24, "d", None, 5)  # 12 chips: P=3
+    with pytest.raises(ValueError):
+        ar._hier_3stage_rs_ag(x, 8, "d", None, 5)  # 4 chips: P=1
+
+
+@pytest.mark.parametrize(
+    "cores,forms,rows",
+    [
+        (32, "hier_2stage,hier_3stage", "9,18"),
+        (32, "oneshot", "1"),
+        (16, "hier_2stage", "9"),
+    ],
+)
+def test_small_all_reduce_forms_interpret(cores, forms, rows):
+    """Runs the real Pallas kernels in TPU interpret mode over host CPU
+    devices (fresh process: the device count is fixed at JAX start)."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    script = Path(__file__).with_name("small_ar_interpret_check.py")
+    env = dict(os.environ, JAX_PLATFORMS="cpu", TORCH_DEVICE_BACKEND_AUTOLOAD="0")
+    env.pop("XLA_FLAGS", None)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--cores",
+            str(cores),
+            "--forms",
+            forms,
+            "--rows",
+            rows,
+            "--rank-operand",
+            "1",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert proc.returncode == 0, (proc.stdout[-3000:], proc.stderr[-3000:])
+    import json
+
+    lines = [json.loads(s) for s in proc.stdout.splitlines() if s.startswith("{")]
+    assert len(lines) == len(forms.split(",")) * len(rows.split(","))
+    assert all(r["ok"] and r["det"] and r["same_all_cores"] for r in lines)
