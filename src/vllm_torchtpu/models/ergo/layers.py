@@ -914,6 +914,226 @@ class ErgoSPHierReduceScatter:
         return self._op(x_c)
 
 
+_SP_HIERAG_OP_CACHE: dict[tuple[Any, ...], dict[torch.dtype, Any]] = {}
+
+
+class ErgoSPHierAllGather:
+    """Opt-in 0-ULP bit-exact 16-core 3D VMEM streaming All-Gather for SP prefill.
+
+    Gated strictly behind ``ERGO_SP_HIERAG_TC_16=1`` (default OFF). Replaces
+    XLA ``all_gather`` on 16-device ``2x2x2`` TPU v7x meshes for both BF16 MoE
+    SP gathers (``[T/16, 8192] -> [T, 8192]``) and U8/FP8 attention/dense-MLP
+    SP gathers, using ``kernel_ag_stream_16`` with exact physical ``m2p`` 1-hop
+    ICI routing and zero external padding. Falls back to XLA ``all_gather`` for
+    ineligible shapes (e.g. ``[T/16, 1]`` FP8 row scales or ``T < 512``).
+    """
+
+    def __init__(self) -> None:
+        self.armed = False
+        self._ops: dict[torch.dtype, Any] = {}
+        self._num_devices = 16
+
+    @staticmethod
+    def is_eligible(x: torch.Tensor) -> bool:
+        """Whether ``x`` can use 16-core ``kernel_ag_stream_16``."""
+        if x.ndim != 2 or x.dtype not in (
+            torch.bfloat16,
+            torch.uint8,
+            torch.float8_e4m3fn,
+        ):
+            return False
+        hidden = int(x.shape[1])
+        if not _sp_hierrs_16_hidden_fits(hidden):
+            return False
+        if (
+            torch.compiler.is_compiling()
+            and not shape_variants.can_branch_on_token_count()
+        ):
+            return False
+        chunk_rows = x.shape[0]
+        return bool(chunk_rows >= 32 and chunk_rows % 8 == 0)
+
+    @staticmethod
+    def make_local_fn(
+        order: tuple[int, ...],
+        axis_name: str,
+        mesh_to_phys_chip: tuple[int, ...] | None = None,
+    ):
+        """Build the ``shard_map`` local body for 16-core 3D streaming AG."""
+        import jax.numpy as jnp
+
+        from vllm_torchtpu.kernels.collectives.hierrs_tc.kernel_ag_stream_16 import (
+            all_gather_stream_16_local,
+            supports_ag_stream_16,
+        )
+
+        order_t = tuple(int(r) for r in order)
+        num_devices = len(order_t)
+        assert num_devices == 16, f"Expected 16 devices, got {num_devices}"
+        order_id = tuple(range(16))
+
+        def _local_16(part: jax.Array) -> jax.Array:
+            chunk_rows, hidden = part.shape
+            itemsize = part.dtype.itemsize
+            if supports_ag_stream_16(chunk_rows, hidden, itemsize):
+                return all_gather_stream_16_local(
+                    part,
+                    axis_name=axis_name,
+                    order=order_t,
+                    mesh_to_phys_chip=mesh_to_phys_chip,
+                )
+            out = jax.lax.all_gather(part, axis_name, axis=0, tiled=True)
+            if order_t != order_id:
+                inv = [0] * 16
+                for src_m, dst_b in enumerate(order_t):
+                    inv[dst_b] = src_m
+                out = out.reshape(16, chunk_rows, hidden)[
+                    jnp.asarray(inv)
+                ].reshape(16 * chunk_rows, hidden)
+            return out
+
+        return _local_16
+
+    def arm(self, device: torch.device) -> bool:
+        """Build/reuse ``pallas::ergo_sp_hierag_tc_16_*`` ops. Collective over TP."""
+        if self.armed or device.type != "tpu":
+            return self.armed
+        if not torch.distributed.is_initialized():
+            return False
+
+        from vllm.distributed import parallel_state
+
+        from vllm_torchtpu.distributed.chip_topology import get_chip_topology
+        from vllm_torchtpu.distributed.ep_mesh import (
+            EP_AXIS_NAME,
+            build_ep_mesh,
+            ep_rank_order,
+            get_ep_group,
+        )
+        from vllm_torchtpu.kernels.collectives.hierrs_tc.wrapper import (
+            mesh_to_phys_chip_from_device_ids,
+        )
+        from vllm_torchtpu.logger import init_logger
+
+        logger = init_logger(__name__)
+        tp = parallel_state.get_tp_group()
+        dp = parallel_state.get_dp_group()
+        ep = get_ep_group()
+        reason: str | None = None
+        if int(dp.world_size) != 1:
+            reason = f"DP world_size={dp.world_size} != 1"
+        elif ep is None:
+            reason = "expert parallelism is off"
+        elif int(tp.world_size) != 16:
+            reason = f"TP world_size={tp.world_size} != 16"
+        elif tuple(int(r) for r in tp.ranks) != tuple(int(r) for r in ep.ranks):
+            reason = "TP ranks differ from EP ranks"
+        elif int(tp.world_size) != int(torch.distributed.get_world_size()):
+            reason = "TP/EP group does not span world"
+        else:
+            topo = get_chip_topology()
+            if topo is None:
+                reason = "chip topology unknown"
+            elif not (topo.num_chips == 8 and topo.cores_per_chip == 2):
+                reason = (
+                    f"topology {topo.num_chips}x{topo.cores_per_chip} != 8x2"
+                )
+            else:
+                from jax.experimental.pallas import tpu as pltpu
+
+                chip = pltpu.get_tpu_info().chip_version
+                if chip != pltpu.ChipVersion.TPU_7X:
+                    reason = f"chip version {chip} != TPU_7X"
+
+        seen_reasons: list[str | None] = [None] * int(tp.world_size)
+        torch.distributed.all_gather_object(seen_reasons, reason, group=tp.cpu_group)
+        if any(r is not None for r in seen_reasons):
+            logger.info("ERGO_SP_HIERAG_TC_16 skipped: %s", seen_reasons)
+            return False
+
+        mesh = build_ep_mesh(axis_name=EP_AXIS_NAME)
+        order = ep_rank_order()
+        assert mesh is not None and order is not None
+        ids = tuple(int(d.id) for d in mesh.devices.flat)
+        if len(ids) != 16:
+            logger.warning("ERGO_SP_HIERAG_TC_16 skipped: mesh len %d != 16", len(ids))
+            return False
+        try:
+            m2p = mesh_to_phys_chip_from_device_ids(ids)
+        except ValueError as exc:
+            logger.warning(
+                "ERGO_SP_HIERAG_TC_16=1 skipped: invalid chip-paired mesh ids %s (%s)",
+                ids,
+                exc,
+            )
+            return False
+
+        tp_ranks = tuple(int(r) for r in tp.ranks)
+        order_t = tuple(int(r) for r in order)
+        cache_key = (tp_ranks, order_t, ids)
+        ops = _SP_HIERAG_OP_CACHE.get(cache_key)
+        if ops is None:
+            from jax.sharding import PartitionSpec as P
+            from torch_tpu._internal import pallas
+
+            spec = P(EP_AXIS_NAME, None)
+            local_fn = self.make_local_fn(
+                order_t, EP_AXIS_NAME, mesh_to_phys_chip=m2p
+            )
+
+            def _fn(x: jax.Array) -> jax.Array:
+                return jax.shard_map(
+                    local_fn,
+                    mesh=mesh,
+                    in_specs=spec,
+                    out_specs=spec,
+                    check_vma=False,
+                )(x)
+
+            ops = {}
+            for dt, suffix in (
+                (torch.bfloat16, "bf16"),
+                (torch.uint8, "u8"),
+                (torch.float8_e4m3fn, "fp8"),
+            ):
+                op = pallas.jax_op(
+                    f"pallas::ergo_sp_hierag_tc_16_{suffix}",
+                    _fn,
+                    mesh=mesh,
+                    input_partition_specs=(spec,),
+                    output_partition_specs=(spec,),
+                )
+                op.register_fake(
+                    lambda x: x.new_empty((x.shape[0] * 16, x.shape[1]))
+                )
+                ops[dt] = op
+            _SP_HIERAG_OP_CACHE[cache_key] = ops
+
+        self._ops = ops
+        self.armed = True
+        logger.info_once(
+            "ERGO_SP_HIERAG_TC_16 armed: 16c TPU v7x 3D kernel_ag_stream_16 "
+            "(order=%s, m2p=%s)",
+            order_t,
+            m2p,
+        )
+        return True
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        from vllm.distributed import tensor_model_parallel_all_gather
+
+        x_c = x.contiguous()
+        op = self._ops.get(x_c.dtype)
+        if (
+            not self.armed
+            or op is None
+            or x_c.device.type != "tpu"
+            or not self.is_eligible(x_c)
+        ):
+            return tensor_model_parallel_all_gather(x_c, 0)
+        return op(x_c)
+
+
 class ErgoEPRaggedA2AMoE:
     """Optional sequence-parallel ``EP`` ``ragged_all_to_all`` MoE bridge.
 

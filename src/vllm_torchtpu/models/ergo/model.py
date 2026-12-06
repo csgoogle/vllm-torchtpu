@@ -113,6 +113,7 @@ from .layers import (
     ErgoNormScale,
     ErgoResidual,
     ErgoRMSNorm,
+    ErgoSPHierAllGather,
     ErgoSPHierReduceScatter,
     ergo_post_expert_finalize,
     ergo_residual_norm,
@@ -150,6 +151,36 @@ def _sp_reduce_scatter(
     if sp_hierrs_tc is not None and sp_hierrs_tc.armed:
         return sp_hierrs_tc(tensor)
     return tensor_model_parallel_reduce_scatter(tensor.contiguous(), 0)
+
+
+def _sp_all_gather(
+    tensor: torch.Tensor,
+    num_tokens: int | torch.SymInt,
+    sp_hierag_tc: ErgoSPHierAllGather | None,
+) -> torch.Tensor:
+    if sp_hierag_tc is not None and sp_hierag_tc.armed:
+        return sp_hierag_tc(tensor).narrow(0, 0, num_tokens)
+    return dense_sequence_parallel.all_gather_tokens(tensor.contiguous(), num_tokens)
+
+
+def _sp_quantize_all_gather_linear(
+    linear: nn.Module,
+    x_shard: torch.Tensor,
+    num_tokens: int | torch.SymInt,
+    sp_hierag_tc: ErgoSPHierAllGather | None,
+) -> torch.Tensor:
+    if sp_hierag_tc is not None and sp_hierag_tc.armed:
+        x_q_shard, x_scale_shard = fp8_linear_op.quantize_fp8_activations(x_shard)
+        x_q_full = sp_hierag_tc(x_q_shard).narrow(0, 0, num_tokens)
+        x_scale_full = dense_sequence_parallel.all_gather_tokens(
+            x_scale_shard, num_tokens
+        )
+        return dense_sequence_parallel.apply_prequantized_fp8_linear(
+            linear, x_q_full, x_scale_full
+        )
+    return dense_sequence_parallel.quantize_all_gather_linear(
+        linear, x_shard, num_tokens
+    )
 
 
 def _supports_sp_prequantized_fp8(linear: nn.Module, sp_min_tokens: int) -> bool:
@@ -202,6 +233,7 @@ class ErgoAttention(nn.Module):
         direct_tp_ar: ErgoDirectTPAllReduce | None = None,
         sp_capable: bool = False,
         sp_hierrs_tc: ErgoSPHierReduceScatter | None = None,
+        sp_hierag_tc: ErgoSPHierAllGather | None = None,
     ) -> None:
         super().__init__()
         self.head_dim = config.head_dim
@@ -212,6 +244,9 @@ class ErgoAttention(nn.Module):
         self._sp_capable = bool(sp_capable)
         self._sp_hierrs_tc = (
             sp_hierrs_tc if sp_hierrs_tc is not None and sp_hierrs_tc.armed else None
+        )
+        self._sp_hierag_tc = (
+            sp_hierag_tc if sp_hierag_tc is not None and sp_hierag_tc.armed else None
         )
         is_local = config.is_local_layer(layer_id)
         self.wqkv = QKVParallelLinear(
@@ -265,8 +300,8 @@ class ErgoAttention(nn.Module):
         num_tokens: int | torch.SymInt = 0,
     ) -> torch.Tensor:
         if sp_fp8_ag:
-            qkv = dense_sequence_parallel.quantize_all_gather_linear(
-                self.wqkv, x.contiguous(), num_tokens
+            qkv = _sp_quantize_all_gather_linear(
+                self.wqkv, x.contiguous(), num_tokens, getattr(self, "_sp_hierag_tc", None)
             )
         else:
             qkv, _ = self.wqkv(x)
@@ -307,6 +342,7 @@ class ErgoMLP(nn.Module):
         prefix: str,
         sp_capable: bool = False,
         sp_hierrs_tc: ErgoSPHierReduceScatter | None = None,
+        sp_hierag_tc: ErgoSPHierAllGather | None = None,
     ) -> None:
         super().__init__()
         assert config.first_dense_intermediate_size is not None
@@ -314,6 +350,9 @@ class ErgoMLP(nn.Module):
         self._sp_fp8_up_ag = False
         self._sp_hierrs_tc = (
             sp_hierrs_tc if sp_hierrs_tc is not None and sp_hierrs_tc.armed else None
+        )
+        self._sp_hierag_tc = (
+            sp_hierag_tc if sp_hierag_tc is not None and sp_hierag_tc.armed else None
         )
         self.up = ColumnParallelLinear(
             config.hidden_size,
@@ -340,8 +379,8 @@ class ErgoMLP(nn.Module):
         num_tokens: int | torch.SymInt = 0,
     ) -> torch.Tensor:
         if sp_fp8_ag:
-            up = dense_sequence_parallel.quantize_all_gather_linear(
-                self.up, x.contiguous(), num_tokens
+            up = _sp_quantize_all_gather_linear(
+                self.up, x.contiguous(), num_tokens, getattr(self, "_sp_hierag_tc", None)
             )
         else:
             up, _ = self.up(x)
@@ -605,6 +644,7 @@ class ErgoMoE(nn.Module):
         direct_tp_ar: ErgoDirectTPAllReduce | None = None,
         ep_ragged_a2a: ErgoEPRaggedA2AMoE | None = None,
         sp_hierrs_tc: ErgoSPHierReduceScatter | None = None,
+        sp_hierag_tc: ErgoSPHierAllGather | None = None,
     ) -> None:
         _patch_allow_non_gated_moe_on_tpu()
         super().__init__()
@@ -616,6 +656,9 @@ class ErgoMoE(nn.Module):
         )
         self._sp_hierrs_tc = (
             sp_hierrs_tc if sp_hierrs_tc is not None and sp_hierrs_tc.armed else None
+        )
+        self._sp_hierag_tc = (
+            sp_hierag_tc if sp_hierag_tc is not None and sp_hierag_tc.armed else None
         )
         self.tp_rank = get_tensor_model_parallel_rank()
         self._layer_id = int(layer_id)
@@ -1123,8 +1166,8 @@ class ErgoMoE(nn.Module):
         routed MoE compute, and shards sandwich norms across TP ranks.
         """
         if self._ep_ragged_a2a is None:
-            x_full = dense_sequence_parallel.all_gather_tokens(
-                x_sp.contiguous(), num_tokens
+            x_full = _sp_all_gather(
+                x_sp, num_tokens, getattr(self, "_sp_hierag_tc", None)
             )
             weights_full, ids_full = self.route(x_full)
             if self.skip_padded_tokens:
@@ -1196,8 +1239,8 @@ class ErgoMoE(nn.Module):
             # Match ErgoMoE.forward's FX parameter lift order (shared weights
             # before expert weights) so SP and non-SP shape_variants traces
             # share an identical FX input signature.
-            x_full = dense_sequence_parallel.all_gather_tokens(
-                x_sp.contiguous(), num_tokens
+            x_full = _sp_all_gather(
+                x_sp, num_tokens, getattr(self, "_sp_hierag_tc", None)
             )
             shared_partial = self._shared_expert(x_full)
             routed_sp = self._ep_ragged_a2a.call_sp(
@@ -1221,8 +1264,8 @@ class ErgoMoE(nn.Module):
                 w2_scale,
                 self.expert_output_norm.scale,
             )
-            x_full = dense_sequence_parallel.all_gather_tokens(
-                x_sp.contiguous(), num_tokens
+            x_full = _sp_all_gather(
+                x_sp, num_tokens, getattr(self, "_sp_hierag_tc", None)
             )
             shared_partial = self._shared_expert(x_full)
         if self._pack_tp_ar:
@@ -1247,12 +1290,16 @@ class ErgoDecoderLayer(nn.Module):
         ep_ragged_a2a: ErgoEPRaggedA2AMoE | None = None,
         sp_capable: bool = False,
         sp_hierrs_tc: ErgoSPHierReduceScatter | None = None,
+        sp_hierag_tc: ErgoSPHierAllGather | None = None,
     ) -> None:
         super().__init__()
         config = cast("ErgoConfig", vllm_config.model_config.hf_config)
         hidden_size = config.hidden_size
         eps = config.rms_norm_eps
         linear_quant_config = non_expert_linear_quant_config(vllm_config.quant_config)
+        self._sp_hierag_tc = (
+            sp_hierag_tc if sp_hierag_tc is not None and sp_hierag_tc.armed else None
+        )
 
         self.attention_norm = ErgoRMSNorm(hidden_size, eps)
         self.attention = ErgoAttention(
@@ -1265,6 +1312,7 @@ class ErgoDecoderLayer(nn.Module):
             direct_tp_ar=direct_tp_ar,
             sp_capable=sp_capable,
             sp_hierrs_tc=sp_hierrs_tc,
+            sp_hierag_tc=sp_hierag_tc,
         )
         self.post_attention_norm = ErgoRMSNorm(hidden_size, eps)
         self.post_attention_residual = ErgoResidual(hidden_size)
@@ -1281,6 +1329,7 @@ class ErgoDecoderLayer(nn.Module):
                 direct_tp_ar=direct_tp_ar,
                 ep_ragged_a2a=ep_ragged_a2a,
                 sp_hierrs_tc=sp_hierrs_tc,
+                sp_hierag_tc=sp_hierag_tc,
             )
         else:
             self.feed_forward = ErgoMLP(
@@ -1289,6 +1338,7 @@ class ErgoDecoderLayer(nn.Module):
                 prefix=f"{prefix}.feed_forward",
                 sp_capable=sp_capable,
                 sp_hierrs_tc=sp_hierrs_tc,
+                sp_hierag_tc=sp_hierag_tc,
             )
         self.post_ffn_norm = ErgoRMSNorm(hidden_size, eps)
         self.post_ffn_residual = ErgoResidual(hidden_size)
@@ -1338,8 +1388,8 @@ class ErgoDecoderLayer(nn.Module):
                     num_tokens=num_tokens,
                 )
             else:
-                ffn_input_full = dense_sequence_parallel.all_gather_tokens(
-                    ffn_input_sp.contiguous(), num_tokens
+                ffn_input_full = _sp_all_gather(
+                    ffn_input_sp, num_tokens, getattr(self, "_sp_hierag_tc", None)
                 )
                 ffn_sp = self.feed_forward(ffn_input_full, sp_reduce_scatter=True)
             residual, next_sp = ergo_residual_norm(
@@ -1354,8 +1404,8 @@ class ErgoDecoderLayer(nn.Module):
                 shared_scale=shared_scale,
             )
             next_out = (
-                dense_sequence_parallel.all_gather_tokens(
-                    next_sp.contiguous(), num_tokens
+                _sp_all_gather(
+                    next_sp, num_tokens, getattr(self, "_sp_hierag_tc", None)
                 )
                 if gather_next
                 else next_sp
@@ -1489,6 +1539,11 @@ class ErgoModel(nn.Module, EagleModelMixin):
             hierrs_cand = ErgoSPHierReduceScatter()
             if hierrs_cand.arm(self.embed_tokens.weight.device):
                 self.sp_hierrs_tc = hierrs_cand
+        self.sp_hierag_tc: ErgoSPHierAllGather | None = None
+        if self._sp_residual_enabled and _env_bool("ERGO_SP_HIERAG_TC_16", False):
+            hierag_cand = ErgoSPHierAllGather()
+            if hierag_cand.arm(self.embed_tokens.weight.device):
+                self.sp_hierag_tc = hierag_cand
         self.register_buffer(
             "_tp_rank_buf",
             torch.tensor(
@@ -1509,6 +1564,7 @@ class ErgoModel(nn.Module, EagleModelMixin):
                     ep_ragged_a2a=self.ep_ragged_a2a,
                     sp_capable=self._sp_residual_enabled,
                     sp_hierrs_tc=self.sp_hierrs_tc,
+                    sp_hierag_tc=self.sp_hierag_tc,
                 )
                 for layer_id in range(config.num_hidden_layers)
             ]
@@ -1585,8 +1641,8 @@ class ErgoModel(nn.Module, EagleModelMixin):
             hidden_states = (
                 hidden_sp
                 if self._sp_fp8_attn_ag
-                else dense_sequence_parallel.all_gather_tokens(
-                    hidden_sp.contiguous(), num_tokens
+                else _sp_all_gather(
+                    hidden_sp, num_tokens, getattr(self, "sp_hierag_tc", None)
                 )
             )
         else:

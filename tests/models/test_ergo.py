@@ -4858,3 +4858,54 @@ def test_ergo_shared_expert_w8a16_opt_in(monkeypatch):
     # 5. Gracefully skips unquantized layers (quant_method=None).
     no_qm = types.SimpleNamespace(quant_method=None)
     assert maybe_enable_shared_expert_w8a16(no_qm, no_qm, local_intermediate_size=512) == 0
+
+
+def test_ergo_sp_hierag_tc_16_eligibility_and_tpu7x_lowering():
+    """Verify ErgoSPHierAllGather eligibility guards and 16-core TPU7x lowering
+    for both bf16 (MoE SP AG) and uint8 (FP8 Attn/MLP0 SP AG) with zero pad ops."""
+    import torch
+
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.sharding import AbstractDevice, AbstractMesh, PartitionSpec as P, use_abstract_mesh
+
+    from vllm_torchtpu.models.ergo.layers import ErgoSPHierAllGather
+
+    # 1. Eligibility guards across dtypes, chunk_rows, and hidden dims.
+    for dt in (torch.bfloat16, torch.uint8, torch.float8_e4m3fn):
+        for chunk_rows in (32, 64, 128, 256):
+            assert ErgoSPHierAllGather.is_eligible(torch.empty((chunk_rows, 8192), dtype=dt))
+        assert not ErgoSPHierAllGather.is_eligible(torch.empty((16, 8192), dtype=dt))
+        assert not ErgoSPHierAllGather.is_eligible(torch.empty((256, 1), dtype=dt))
+        assert not ErgoSPHierAllGather.is_eligible(torch.empty((256, 256), dtype=dt))
+    assert not ErgoSPHierAllGather.is_eligible(torch.empty((256, 8192), dtype=torch.float32))
+    assert not ErgoSPHierAllGather.is_eligible(torch.empty((2, 128, 8192), dtype=torch.bfloat16))
+
+    # 2. TPU7x 16-core Mosaic lowering with hanu Gray-code m2p (zero pad ops).
+    mesh16 = AbstractMesh(
+        (16,),
+        ("ep",),
+        abstract_device=AbstractDevice("TPU7x", num_cores=2, platform="tpu"),
+    )
+    order = tuple(range(16))
+    m2p = (4, 6, 7, 5, 0, 2, 3, 1)
+    local_fn = ErgoSPHierAllGather.make_local_fn(order, "ep", mesh_to_phys_chip=m2p)
+    spec = P("ep", None)
+    fn = jax.jit(
+        jax.shard_map(
+            local_fn, mesh=mesh16, in_specs=spec, out_specs=spec, check_vma=False
+        )
+    )
+    sh16 = jax.sharding.NamedSharding(mesh16, spec)
+    with use_abstract_mesh(mesh16):
+        for dt in (jnp.bfloat16, jnp.uint8, jnp.float8_e4m3fn):
+            for total_t in (512, 1024, 2048, 4096):
+                hlo = (
+                    fn.trace(
+                        jax.ShapeDtypeStruct((total_t, 8192), dt, sharding=sh16)
+                    )
+                    .lower(lowering_platforms=("tpu",))
+                    .as_text()
+                )
+                assert "custom_call" in hlo
+                assert "stablehlo.pad" not in hlo, f"Unexpected pad in HLO for {dt} T={total_t}"
