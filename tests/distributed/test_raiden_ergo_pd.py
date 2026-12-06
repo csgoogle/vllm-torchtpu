@@ -1033,6 +1033,41 @@ def test_toy_proxy_direct_decode_alignment_gate():
     assert tr.match(key, t3, 0) == 0
 
 
+def test_toy_proxy_direct_decode_kv_residency_gate():
+    """#1871: D (4.67M KV) LRU-evicted idle sessions once >25 concurrent
+    100-150K sessions were live; direct turns to evicted sessions re-prefilled
+    100K+ on D. The proxy's LRU model of D's KV keeps those on P->D."""
+    mod = _load_toy_proxy("toy_proxy_server_resident_test")
+    tr = mod._DirectDecodeTracker(
+        8192, 0, 0.8, align_tokens=512, swa_tokens=512, d_kv_budget_tokens=300_000
+    )
+    sys_msg = {"role": "system", "content": "agent"}
+    asst = {"role": "assistant", "content": "a"}
+
+    def turns(tag):
+        t1 = {"model": "ergo", "messages": [sys_msg, {"role": "user", "content": tag}]}
+        t2 = dict(t1, messages=t1["messages"] + [asst, {"role": "tool", "content": "s"}])
+        return t1, t2
+
+    s = {k: turns(k) for k in ("A", "B", "C")}
+    for k in ("A", "B", "C"):  # each P->D turn ~100K on D0, aligned
+        tr.record(f"hdr:{k}", s[k][0], 0)
+        tr.observe_usage(f"hdr:{k}", False, 100_001, 99_000, decode_idx=0, completion_tokens=999)
+    # LRU (newest last): A, B, C at 101K each = 303K > 300K budget -> A evicted.
+    assert tr.match("hdr:C", s["C"][1], 0) == 0
+    assert tr.match("hdr:B", s["B"][1], 0) == 0
+    assert tr.match("hdr:A", s["A"][1], 0) is None and tr.evicted == 1
+    # Unknown on that replica (no usage seen) -> not resident.
+    assert not tr.resident("hdr:A", 1)
+    # A P->D turn for A refreshes it (D received A's KV again): now B is oldest.
+    tr.record("hdr:A", s["A"][0], 0)
+    tr.observe_usage("hdr:A", False, 100_001, 99_000, decode_idx=0, completion_tokens=999)
+    assert tr.match("hdr:A", s["A"][1], 0) == 0
+    assert tr.match("hdr:B", s["B"][1], 0) is None
+    # Budget 0 disables the check.
+    assert mod._DirectDecodeTracker(1, 0).resident("x", 0)
+
+
 def test_toy_proxy_direct_decode_request_flow():
     """End-to-end through _handle_completions with fake P/D clients: cold turn
     goes P->D with kv_transfer_params, a short continuation goes straight to

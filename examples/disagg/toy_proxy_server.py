@@ -285,12 +285,17 @@ class _DirectDecodeTracker:
         min_hit: float = 0.8,
         align_tokens: int = 0,
         swa_tokens: int = 512,
+        d_kv_budget_tokens: int = 0,
     ):
         self.max_delta_chars = max(0, int(max_delta_chars))
         self.max_delta_tokens = max(0, int(max_delta_tokens))
         self.min_hit = float(min_hit)
         self.align_tokens = max(0, int(align_tokens))
         self.swa_tokens = max(1, int(swa_tokens))
+        self.d_kv_budget_tokens = max(0, int(d_kv_budget_tokens))
+        # decode idx -> LRU of session -> tokens of its last turn there.
+        self._resident: dict[int, OrderedDict[str, int]] = {}
+        self.evicted = 0
         self._map: OrderedDict[str, tuple[str, int, str, int]] = OrderedDict()
         # Per session: will the decode replica's prefix cache cover the
         # previous turn? False after a misaligned P->D turn or a low-hit direct
@@ -339,10 +344,18 @@ class _DirectDecodeTracker:
         direct: bool,
         prompt_tokens: int | None,
         cached_tokens: int | None,
+        decode_idx: int | None = None,
+        completion_tokens: int | None = None,
     ) -> None:
         """Feed back a finished request's usage (from the decode stream)."""
         if not self.enabled or not session_key or not prompt_tokens:
             return
+        if decode_idx is not None:
+            lru = self._resident.setdefault(decode_idx, OrderedDict())
+            lru[session_key] = int(prompt_tokens) + int(completion_tokens or 0)
+            lru.move_to_end(session_key)
+            if len(lru) > self._MAX_SESSIONS:
+                lru.popitem(last=False)
         if not direct:
             if self.align_tokens > 0:
                 self._set_aligned(session_key, self.pd_turn_aligned(prompt_tokens))
@@ -357,6 +370,26 @@ class _DirectDecodeTracker:
         # A direct turn computed its own tail on the decode replica, so a
         # good hit chains into the next continuation.
         self._set_aligned(session_key, good)
+
+    def resident(self, session_key: str, decode_idx: int) -> bool:
+        """Whether the session's last turn is likely still in the decode
+        replica's prefix cache: an LRU model of that replica's KV, charging
+        each session its last turn's prompt + completion tokens (shared
+        prefixes make this conservative). Unknown sessions are not resident.
+        """
+        if self.d_kv_budget_tokens <= 0:
+            return True
+        lru = self._resident.get(decode_idx)
+        if not lru or session_key not in lru:
+            return False
+        used = 0
+        for key in reversed(lru):
+            used += lru[key]
+            if used > self.d_kv_budget_tokens:
+                return False
+            if key == session_key:
+                return True
+        return False
 
     def match(
         self, session_key: str | None, req_data: dict[str, Any], pinned: int | None
@@ -396,6 +429,9 @@ class _DirectDecodeTracker:
         if aligned is False or (self.align_tokens > 0 and aligned is not True):
             self.misaligned += 1
             return None
+        if not self.resident(session_key, pinned):
+            self.evicted += 1
+            return None
         return pinned
 
     def record(
@@ -417,6 +453,10 @@ class _DirectDecodeTracker:
         self._map.move_to_end(session_key)
         if len(self._map) > self._MAX_SESSIONS:
             self._map.popitem(last=False)
+        # The turn now in flight keeps its KV hot on that replica.
+        lru = self._resident.get(decode_idx)
+        if lru is not None and session_key in lru:
+            lru.move_to_end(session_key)
 
     def stats(self) -> str:
         hit = (
@@ -429,12 +469,22 @@ class _DirectDecodeTracker:
             f" direct_prefix_misses={self.prefix_misses}"
             f" direct_over_threshold={self.over_threshold}"
             f" direct_misaligned={self.misaligned}"
+            f" direct_evicted={self.evicted}"
             f" direct_low_hit={self.low_hit} direct_d_hit_rate={hit:.4f}"
         )
 
 
 _USAGE_PROMPT_RE = re.compile(rb'"prompt_tokens"\s*:\s*(\d+)')
 _USAGE_CACHED_RE = re.compile(rb'"cached_tokens"\s*:\s*(\d+)')
+_USAGE_COMPLETION_RE = re.compile(rb'"completion_tokens"\s*:\s*(\d+)')
+
+
+def _parse_completion_tokens(tail: bytes) -> int | None:
+    idx = tail.rfind(b'"usage"')
+    if idx < 0:
+        return None
+    m = _USAGE_COMPLETION_RE.search(tail[idx:])
+    return int(m.group(1)) if m else None
 
 
 def _parse_usage(tail: bytes) -> tuple[int | None, int | None]:
@@ -679,6 +729,7 @@ async def lifespan(app: FastAPI):
         global_args.direct_decode_min_hit,
         global_args.direct_decode_align_tokens,
         global_args.direct_decode_swa_tokens,
+        global_args.direct_decode_d_kv_budget_tokens,
     )
     if app.state.direct_tracker.enabled and global_args.decode_routing != (
         "sticky_session"
@@ -779,6 +830,15 @@ def parse_args():
         default=_env_int("PROXY_DIRECT_DECODE_SWA_TOKENS", 512),
         help="Smallest sliding window (tokens) among the decode replica's "
         "KV groups, for --direct-decode-align-tokens.",
+    )
+    parser.add_argument(
+        "--direct-decode-d-kv-budget-tokens",
+        type=int,
+        default=_env_int("PROXY_DIRECT_DECODE_D_KV_BUDGET_TOKENS", 0),
+        help="Per decode replica: route direct only while an LRU model of its "
+        "prefix cache (each session charged its last turn's prompt + "
+        "completion tokens) still holds the session within this many tokens. "
+        "Set to ~0.7x the decode replica's KV token capacity; 0 disables.",
     )
 
     args = parser.parse_args()
@@ -1090,7 +1150,12 @@ async def _handle_completions(api: str, request: Request):
                 if tracker.enabled:
                     prompt_tokens, cached_tokens = _parse_usage(tail)
                     tracker.observe_usage(
-                        session_key, direct_idx is not None, prompt_tokens, cached_tokens
+                        session_key,
+                        direct_idx is not None,
+                        prompt_tokens,
+                        cached_tokens,
+                        decode_idx=decode_idx,
+                        completion_tokens=_parse_completion_tokens(tail),
                     )
             finally:
                 release_decode()
