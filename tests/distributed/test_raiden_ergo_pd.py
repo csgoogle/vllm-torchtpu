@@ -992,3 +992,129 @@ def test_sol_multi_group_trim_window_pages_recycled_register_ahead_and_turn2_edg
         sol.sol_fa_skip_bytes(91 * 512, geometry=geo, dst_shards=1),
         sol.sol_fa_skip_bytes(63 * 512, geometry=geo, dst_shards=1),
     ]
+
+
+def test_sol_multi_group_register_ahead_adopts_uuid_despite_evicted_swa_prefix(
+    monkeypatch,
+):
+    """Regression for #1812: REGISTER_AHEAD=1 append-only SWA tables retain non-zero
+    evicted prefix block IDs whereas request_finished receives zeroed null IDs there.
+    Multi-group dedup must compare live (window-trimmed) pages across all groups so
+    request_finished adopts the register-ahead UUID instead of double-registering."""
+    from vllm.v1.request import RequestStatus
+
+    _setup_sol_env(monkeypatch, dst_shards=16)
+    monkeypatch.setattr(tpu_envs, "TPU_RAIDEN_SOL_MULTI_GROUP", True, raising=False)
+    monkeypatch.setattr(tpu_envs, "TPU_RAIDEN_JOB_NAME", "prefill", raising=False)
+    monkeypatch.setattr(tpu_envs, "TPU_RAIDEN_ENGINE_ID", "ergo-p", raising=False)
+    monkeypatch.setattr(tpu_envs, "TPU_RAIDEN_TRANSFER_PARALLELISM", 16, raising=False)
+    monkeypatch.setattr(
+        tpu_envs, "TPU_RAIDEN_CONTROLLER_ADDRESS", "10.0.0.1:27000", raising=False
+    )
+
+    _, runner = _ergo_kvg8_hma_runner(dcp_size=1)
+    groups = tc._stage3_transfer_groups(
+        runner.kv_cache_config.kv_cache_groups,
+        multi_group=True,
+        allow_multi_group=True,
+    )
+    cfg = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(
+            is_kv_producer=True,
+            kv_connector_extra_config={"dst_dcp_size": 2},
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=16,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            data_parallel_rank=0,
+            cp_kv_cache_interleave_size=1,
+        ),
+        cache_config=SimpleNamespace(block_size=512),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="ergo")),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=4096),
+        additional_config={},
+    )
+    sched = tc.TPURaidenConnectorScheduler(cfg)
+    sched._stage3_transfer_groups = groups
+    sched._stage3_fa_group_index = groups[0].cache_group_index
+
+    # Exact #1812 shape: num_tokens=271102 -> 530 blocks (SWA skipped=528, 2 live pages).
+    num_tokens = 271102
+    req = SimpleNamespace(
+        request_id="req-271k",
+        num_prompt_tokens=num_tokens + 1,
+        num_computed_tokens=num_tokens + 1,
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        kv_transfer_params={},
+    )
+    # 1. REGISTER_AHEAD=1: append-only tables have non-zero historical IDs in [:skipped].
+    ahead_tables = _make_hma_block_tables(num_tokens, dcp_size=1)
+    for g_idx in (0, 1, 2, 3, 4, 5, 8):
+        win = 512 if g_idx < 6 else 32768
+        sk = tc._stage3_skipped_window_pages(
+            num_tokens=num_tokens, page_tokens=512, window_tokens=win
+        )
+        ahead_tables[g_idx][:sk] = [(i % 19) + 1 for i in range(sk)]
+
+    delay1, params1 = sched._stage3_publish_send(
+        req,
+        ahead_tables[0],
+        None,
+        num_tokens,
+        computed_tokens=num_tokens + 1,
+        group_block_ids=[list(t) for t in ahead_tables],
+        ahead=True,
+    )
+    assert delay1 is True
+    uuid1 = params1["uuid"]
+    sched._stage3_early_sends[req.request_id] = uuid1
+    sched.reqs_to_send.clear()
+
+    # 2. request_finished(): kv_cache_manager zeroed dead SWA/DSpark prefix IDs to 0,
+    # while ALL live window blocks across all 9 groups are identical.
+    finish_tables = [list(t) for t in ahead_tables]
+    for g_idx in (0, 1, 2, 3, 4, 5, 8):
+        win = 512 if g_idx < 6 else 32768
+        sk = tc._stage3_skipped_window_pages(
+            num_tokens=num_tokens, page_tokens=512, window_tokens=win
+        )
+        finish_tables[g_idx][:sk] = [0] * sk
+
+    delay2, params2 = sched.request_finished(
+        req, finish_tables[0], None, group_block_ids=finish_tables
+    )
+    assert delay2 is True
+    assert params2["uuid"] == uuid1  # Adopted! Zero duplicate registration!
+    assert req.request_id not in sched.reqs_to_send
+    assert req.request_id not in sched.reqs_to_release
+
+    # 3. Safety check: if a live Full-NoPE page actually changed, MUST mint a fresh UUID
+    # and release the stale register-ahead UUID!
+    req2 = SimpleNamespace(
+        request_id="req-271k-changed",
+        num_prompt_tokens=num_tokens + 1,
+        num_computed_tokens=num_tokens + 1,
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        kv_transfer_params={},
+    )
+    _, p_early = sched._stage3_publish_send(
+        req2,
+        ahead_tables[0],
+        None,
+        num_tokens,
+        computed_tokens=num_tokens + 1,
+        group_block_ids=[list(t) for t in ahead_tables],
+        ahead=True,
+    )
+    sched._stage3_early_sends[req2.request_id] = p_early["uuid"]
+    sched.reqs_to_send.clear()
+    mutated_tables = [list(t) for t in finish_tables]
+    mutated_tables[6][-1] = 999999  # live Full-NoPE page changed
+    _, p_fin = sched.request_finished(
+        req2, mutated_tables[0], None, group_block_ids=mutated_tables
+    )
+    assert p_fin["uuid"] != p_early["uuid"]
+    assert sched.reqs_to_release[req2.request_id] == p_early["uuid"]

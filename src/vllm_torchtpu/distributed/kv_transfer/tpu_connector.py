@@ -1035,7 +1035,13 @@ class TPURaidenConnectorScheduler:
         # callback cannot mint a conflicting UUID or enqueue a second D5
         # registration.
         self._stage3_finished_sends: OrderedDict[
-            str, tuple[int, tuple[int, ...], int, dict[str, Any]]
+            str,
+            tuple[
+                int,
+                tuple[int, ...] | tuple[tuple[int, ...], ...],
+                int,
+                dict[str, Any],
+            ],
         ] = OrderedDict()
         self._stage3_fa_group_index = 0
         self._stage3_transfer_groups: tuple[_Stage3TransferGroup, ...] = ()
@@ -1928,6 +1934,33 @@ class TPURaidenConnectorScheduler:
                 "Stage-3 producer metadata requires TPU_RAIDEN_CONTROLLER_ADDRESS"
             )
         normalized_ids = normalized_block_ids
+        # Multi-group dedup signature compares the live (window-trimmed) pages
+        # across every transfer group rather than raw group-0 IDs: under
+        # REGISTER_AHEAD=1, the append-only `_stage3_block_tables` keeps old
+        # non-zero IDs in evicted sliding-window prefixes `[:skipped]`, while
+        # `request_finished()` receives zeroed null IDs there. Comparing the
+        # live tails adopts the register-ahead UUID instead of releasing and
+        # re-registering every SWA request a second time.
+        if normalized_group_block_ids is not None:
+            dedup_ids: tuple[int, ...] | tuple[tuple[int, ...], ...] = tuple(
+                tuple(
+                    ids[
+                        min(
+                            _stage3_skipped_window_pages(
+                                num_tokens=num_tokens,
+                                page_tokens=group.page_tokens,
+                                window_tokens=group.window_tokens,
+                            ),
+                            len(ids),
+                        ) :
+                    ]
+                )
+                for group, ids in zip(
+                    self._stage3_transfer_groups, normalized_group_block_ids
+                )
+            )
+        else:
+            dedup_ids = normalized_ids
         src_job_name = str(tpu_envs.TPU_RAIDEN_JOB_NAME).strip() or "prefill"
         src_engine_id = self._raiden_engine_id()
         src_parallelism = int(tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM)
@@ -1970,7 +2003,7 @@ class TPURaidenConnectorScheduler:
         if (
             existing is not None
             and existing[0] == self._stage3_early_sends.get(request.request_id)
-            and (existing[1] != normalized_ids or existing[2] != num_tokens)
+            and (existing[1] != dedup_ids or existing[2] != num_tokens)
         ):
             # The finish covers less than the send published ahead of it:
             # mint a fresh transfer below; request_finished releases the
@@ -1979,7 +2012,7 @@ class TPURaidenConnectorScheduler:
             existing = None
         if existing is not None:
             uuid, old_ids, old_num_tokens, params = existing
-            if old_ids != normalized_ids or old_num_tokens != num_tokens:
+            if old_ids != dedup_ids or old_num_tokens != num_tokens:
                 logger.error(
                     "Conflicting duplicate Stage-3 request finish for "
                     "req_id=%s; keeping the first registration uuid=%d",
@@ -2048,7 +2081,7 @@ class TPURaidenConnectorScheduler:
             )
         self._stage3_finished_sends[request.request_id] = (
             uuid,
-            normalized_ids,
+            dedup_ids,
             num_tokens,
             dict(params),
         )

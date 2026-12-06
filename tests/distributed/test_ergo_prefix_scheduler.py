@@ -294,3 +294,112 @@ def test_cold_chunk_cap_never_starves_block_512_when_decoders_active():
     sched2._step_prefill_tokens_by_req[id(r0)] = 512
     r1 = _FakeReq("r1", 60000, num_computed=0, arrival_time=1000.5)
     assert sched2._cap_prefill_tokens(r1, 0, 2048) == 0
+
+
+def test_hold_long_prefill_default_off_and_paw_warm_cut_ahead(monkeypatch):
+    # Pin time so arrival_time wait calculations are deterministic.
+    now = 1000.0
+    monkeypatch.setattr(eps.time, "time", lambda: now)
+
+    # Default OFF: never holds a running cold prefill.
+    sched = _make_sched()
+    sched.cache_config = types.SimpleNamespace(block_size=512)
+    sched.max_num_active_reqs = 64
+    sched.max_num_running_reqs = 64
+    sched.kv_cache_manager.block_pool = types.SimpleNamespace(
+        get_num_free_blocks=lambda: 10000
+    )
+    sched.kv_cache_manager.watermark_blocks = 16
+    cold_722k = _FakeReq("cold_722k", 722000, num_computed=4096, arrival_time=990.0)
+    warm_500 = _FakeReq("warm_500", 140000, num_computed=0, warmth=139500, arrival_time=999.9)
+    cold_300k = _FakeReq("cold_300k", 300000, num_computed=0, warmth=0, arrival_time=998.0)
+    sched.running = [cold_722k]
+    sched.waiting = _FakeQueue([cold_300k, warm_500])
+    assert sched._select_long_prefills_to_hold() == ([], [])
+
+    # Opt-in ON: after PAW puts warm_500 ahead of cold_300k, cold_722k is held
+    # cleanly without losing KV blocks, and anti-starvation un-holds after 4 steps.
+    sched._hold_long_prefill = True
+    sched._hold_max_consecutive = 4
+    sched._hold_min_remaining = 4096
+    sched._hold_target_max_tokens = 8192
+    sched._hold_min_free_blocks = 256
+    sched._hold_stalled_steps = {}
+    sched._hold_total_holds = 0
+
+    seen_running_in_super: list[list[str]] = []
+    seen_waiting_head_in_super: list[str] = []
+    seen_caps_in_super: list[tuple[int, int]] = []
+
+    def fake_super_schedule(self_arg, throttle_prefills=False):
+        seen_running_in_super.append([r.request_id for r in self_arg.running])
+        seen_waiting_head_in_super.append(next(iter(self_arg.waiting)).request_id)
+        seen_caps_in_super.append(
+            (self_arg.max_num_running_reqs, self_arg.max_num_active_reqs)
+        )
+        # Simulate warm turn finishing when running is empty, or cold advancing 4096.
+        if not self_arg.running:
+            return types.SimpleNamespace(num_scheduled_tokens={"warm_500": 500})
+        return types.SimpleNamespace(num_scheduled_tokens={"cold_722k": 4096})
+
+    monkeypatch.setattr(eps.AsyncScheduler, "schedule", fake_super_schedule)
+
+    # Steps 1..4: cold_722k held back; caps lowered to 63 during super().schedule and restored after.
+    for step in range(4):
+        sched.schedule()
+        assert seen_running_in_super[-1] == []
+        assert seen_waiting_head_in_super[-1] == "warm_500"
+        assert seen_caps_in_super[-1] == (63, 63)
+        assert sched.max_num_running_reqs == 64
+        assert sched.max_num_active_reqs == 64
+        assert [r.request_id for r in sched.running] == ["cold_722k"]
+        assert sched._hold_stalled_steps["cold_722k"] == step + 1
+
+    # Step 5: anti-starvation kicks in (>= 4 consecutive holds) -> cold_722k runs 4096 tokens!
+    sched.schedule()
+    assert seen_running_in_super[-1] == ["cold_722k"]
+    assert seen_caps_in_super[-1] == (64, 64)
+    assert "cold_722k" not in sched._hold_stalled_steps
+
+    # Aged _TIER_EXEMPT cold_300k (>4s wait) at waiting[0] MUST NOT HoL-block warm_500
+    # while cold_722k is already running; warm_500 is promoted ahead on the hold step.
+    aged_cold_300k = _FakeReq("aged_cold_300k", 300000, num_computed=0, warmth=0, arrival_time=990.0)
+    sched.waiting = _FakeQueue([aged_cold_300k, warm_500])
+    sched.schedule()
+    assert seen_running_in_super[-1] == []
+    assert seen_waiting_head_in_super[-1] == "warm_500"
+
+    # Once cold_722k finishes (no long running prefill), aged_cold_300k stays at waiting[0]
+    # and is NEVER starved!
+    sched.running = []
+    sched.waiting = _FakeQueue([warm_500, aged_cold_300k])
+    sched.schedule()
+    assert seen_waiting_head_in_super[-1] == "aged_cold_300k"
+
+    # Does NOT hold cold_722k for another cold 300K waiting request (prevents cold thrashing).
+    sched.running = [cold_722k]
+    sched._hold_stalled_steps = {}
+    sched.waiting = _FakeQueue([aged_cold_300k])
+    assert sched._select_long_prefills_to_hold() == ([], [])
+
+    # Respects KV free-block headroom guard (prevents preemption).
+    sched.waiting = _FakeQueue([warm_500])
+    sched.kv_cache_manager.block_pool = types.SimpleNamespace(
+        get_num_free_blocks=lambda: 100
+    )
+    assert sched._select_long_prefills_to_hold() == ([], [])
+
+    # Empty-hold safety: if super().schedule() schedules 0 tokens while holding,
+    # cold_722k immediately marks stalled so the very next step un-holds it.
+    sched.kv_cache_manager.block_pool = types.SimpleNamespace(
+        get_num_free_blocks=lambda: 10000
+    )
+    monkeypatch.setattr(
+        eps.AsyncScheduler,
+        "schedule",
+        lambda self_arg, throttle_prefills=False: types.SimpleNamespace(
+            num_scheduled_tokens={}
+        ),
+    )
+    sched.schedule()
+    assert sched._is_hold_stalled(cold_722k)

@@ -171,6 +171,28 @@ class ErgoPrefixScheduler(AsyncScheduler):
         )
         self._prefill_defer_count: int = 0
 
+        # Opt-in running-prefill hold-back for dedicated P engines (default OFF):
+        # prevents a single long cold prompt (e.g. 300K-722K) in `self.running`
+        # from head-of-line blocking short/warm PAW-sorted turns in `waiting`
+        # and creating convoy bursts onto decode replicas. Held chunks retain
+        # their KV blocks (0 recompute) and get anti-starvation priority every
+        # `_hold_max_consecutive` steps.
+        self._hold_long_prefill = _env_bool("TPU_SCHED_HOLD_LONG_PREFILL", False)
+        self._hold_max_consecutive = max(
+            1, _env_int("TPU_SCHED_HOLD_MAX_CONSECUTIVE", 4)
+        )
+        self._hold_min_remaining = max(
+            1, _env_int("TPU_SCHED_HOLD_MIN_REMAINING", budget)
+        )
+        self._hold_target_max_tokens = max(
+            1, _env_int("TPU_SCHED_HOLD_TARGET_MAX_TOKENS", max(budget * 2, 8192))
+        )
+        self._hold_min_free_blocks = max(
+            0, _env_int("TPU_SCHED_HOLD_MIN_FREE_BLOCKS", 256)
+        )
+        self._hold_stalled_steps: dict[str, int] = {}
+        self._hold_total_holds: int = 0
+
         self._step_wall_time: float = 0.0
         self._step_num_decoding: int = 0
         self._step_decode_tokens: int = 0
@@ -188,6 +210,7 @@ class ErgoPrefixScheduler(AsyncScheduler):
             "srpf_running=%s, cold_chunk_cap=%d, cold_threshold=%d, "
             "cold_min_decoders=%d, step_total_cap=%d, finish_steps=%d@%d, "
             "aging=%g tok/s, max_wait=%gs, prefill_defer=%gs(min_dec=%d,min_tok=%d), "
+            "hold_long_prefill=%s(max_consec=%d,min_rem=%d,tgt_max=%d,min_free=%d), "
             "kv_prefetch=%d@reserve=%d)",
             self._paw_window,
             self._paw_sort_waiting,
@@ -203,6 +226,11 @@ class ErgoPrefixScheduler(AsyncScheduler):
             self._prefill_defer_max_s,
             self._prefill_defer_min_decoders,
             self._prefill_defer_min_tokens,
+            self._hold_long_prefill,
+            self._hold_max_consecutive,
+            self._hold_min_remaining,
+            self._hold_target_max_tokens,
+            self._hold_min_free_blocks,
             self._kv_prefetch_n,
             self._kv_prefetch_reserve,
         )
@@ -463,22 +491,154 @@ class ErgoPrefixScheduler(AsyncScheduler):
                 fcfs.remove(best)
                 fcfs.prepend_request(best)
 
+    def _is_hold_stalled(self, request: Request) -> bool:
+        stalled = getattr(self, "_hold_stalled_steps", None)
+        if not stalled:
+            return False
+        return stalled.get(request.request_id, 0) >= getattr(
+            self, "_hold_max_consecutive", 4
+        )
+
+    def _waiting_uncached_tokens(self, request: Request) -> int:
+        computed = int(getattr(request, "num_computed_tokens", 0) or 0)
+        if computed > 0:
+            return max(int(request.num_tokens) - computed, 1)
+        warmth = self._prefix_warmth(request)
+        return max(int(request.num_tokens) - warmth, 1)
+
+    def _is_waiting_blocked(self, request: Request) -> bool:
+        status = getattr(request, "status", None)
+        if status is None:
+            return False
+        is_blocked = getattr(self, "_is_blocked_waiting_status", None)
+        if is_blocked is not None and is_blocked(status):
+            return True
+        return status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    def _select_long_prefills_to_hold(
+        self,
+    ) -> tuple[list[Request], list[Request]]:
+        """Select non-stalled long running prefills to hold back for one step
+        so PAW-sorted warm/short turns in waiting are not HoL-blocked.
+
+        Returns ``(held_running, short_waiting_to_promote)``. If ``waiting[0]``
+        is already a short/warm turn (``uncached <= _hold_target_max_tokens``),
+        no queue promotion is needed. If an aged cold prompt (e.g. ``_TIER_EXEMPT``
+        after ``max_wait_s``) sits at ``waiting[0]`` while a long prefill is
+        already running, any short/warm turns behind it within ``_paw_window``
+        are promoted ahead of it on this hold step so they drain immediately
+        without starting a second cold prompt concurrently; once the running
+        long prefill finishes, the aged cold prompt stays at ``waiting[0]`` and
+        is admitted without starvation.
+        """
+        if not getattr(self, "_hold_long_prefill", False):
+            return [], []
+        if self.policy != SchedulingPolicy.FCFS:
+            return [], []
+        active_cap = int(
+            getattr(self, "max_num_active_reqs", self.max_num_running_reqs)
+            or self.max_num_running_reqs
+        )
+        num_streaming = int(getattr(self, "num_waiting_for_streaming_input", 0) or 0)
+        if len(self.running) + num_streaming >= active_cap:
+            return [], []
+
+        target_max = int(getattr(self, "_hold_target_max_tokens", 8192))
+        kv_holding = getattr(self, "kv_holding_waiting", None) or ()
+        waiting = getattr(self, "waiting", None) or ()
+
+        # Check kv_holding_waiting head first (it is scheduled ahead of waiting).
+        target_uncached: int | None = None
+        if kv_holding and kv_holding is not waiting:
+            for r in kv_holding:
+                if self._is_waiting_blocked(r):
+                    continue
+                u = self._waiting_uncached_tokens(r)
+                if u <= target_max:
+                    target_uncached = u
+                break
+
+        short_to_promote: list[Request] = []
+        if target_uncached is None and waiting:
+            window = max(1, int(getattr(self, "_paw_window", 128)))
+            first_seen = False
+            first_was_long = False
+            for r in islice(waiting, window):
+                if self._is_waiting_blocked(r):
+                    continue
+                u = self._waiting_uncached_tokens(r)
+                if not first_seen:
+                    first_seen = True
+                    if u <= target_max:
+                        target_uncached = u
+                        break
+                    first_was_long = True
+                    continue
+                if first_was_long and u <= target_max:
+                    if target_uncached is None or u < target_uncached:
+                        target_uncached = u
+                    short_to_promote.append(r)
+
+        if target_uncached is None:
+            return [], []
+
+        free_blocks = self._get_num_free_blocks()
+        if free_blocks is not None:
+            watermark = int(
+                getattr(
+                    getattr(self, "kv_cache_manager", None), "watermark_blocks", 0
+                )
+                or 0
+            )
+            min_free = max(
+                int(getattr(self, "_hold_min_free_blocks", 256)),
+                math.ceil(target_uncached / self._get_block_size()),
+            )
+            if free_blocks < watermark + min_free:
+                return [], []
+
+        min_rem = max(target_uncached, int(getattr(self, "_hold_min_remaining", 4096)))
+        held = [
+            r
+            for r in self.running
+            if not _is_decoding(r)
+            and _remaining_prefill_tokens(r) > min_rem
+            and not self._is_hold_stalled(r)
+        ]
+        if not held:
+            return [], []
+        return held, short_to_promote
+
     def schedule(self, throttle_prefills: bool = False):
         now = time.time()
         self._step_wall_time = now
         self._step_prefill_tokens_by_req = {}
         self._step_finish_decode_deferred = False
 
-        # 1. Decoders first + aged SRPF among running prefills.
+        hold_enabled = bool(getattr(self, "_hold_long_prefill", False))
+        if hold_enabled:
+            stalled_map = getattr(self, "_hold_stalled_steps", None)
+            if stalled_map:
+                live_prefill_ids = {
+                    r.request_id for r in self.running if not _is_decoding(r)
+                }
+                for rid in [k for k in stalled_map if k not in live_prefill_ids]:
+                    del stalled_map[rid]
+
+        # 1. Decoders first + aged SRPF among running prefills (stalled chunks
+        # move ahead when hold-back is active so they never starve).
         decoding = [r for r in self.running if _is_decoding(r)]
         prefilling = [r for r in self.running if not _is_decoding(r)]
         if self._srpf_running and len(prefilling) > 1:
             prefilling.sort(
                 key=lambda r: (
+                    (not self._is_hold_stalled(r)) if hold_enabled else False,
                     self._aged_tokens(_remaining_prefill_tokens(r), r, now),
                     float(getattr(r, "arrival_time", 0.0) or 0.0),
                 )
             )
+        elif hold_enabled and len(prefilling) > 1:
+            prefilling.sort(key=lambda r: not self._is_hold_stalled(r))
         if prefilling and (decoding or (self._srpf_running and len(prefilling) > 1)):
             self.running[:] = decoding + prefilling
 
@@ -516,6 +676,26 @@ class ErgoPrefixScheduler(AsyncScheduler):
             if waiting and waiting is not kv_holding:
                 self._sort_or_promote_waiting(waiting, now)
 
+        # 3b. Opt-in hold-back of long running prefill chunks behind PAW-sorted
+        # short/warm waiting turns (zero KV loss; anti-starvation tracked below).
+        held: list[Request] = []
+        short_to_promote: list[Request] = []
+        if hold_enabled and not throttle_prefills and prefilling:
+            held, short_to_promote = self._select_long_prefills_to_hold()
+        has_active_cap = hasattr(self, "max_num_active_reqs")
+        if held:
+            if short_to_promote and self.waiting:
+                fcfs_waiting = cast(FCFSRequestQueue, self.waiting)
+                for r in reversed(short_to_promote):
+                    fcfs_waiting.remove(r)
+                    fcfs_waiting.prepend_request(r)
+            held_ids = {r.request_id for r in held}
+            self.running[:] = [r for r in self.running if r.request_id not in held_ids]
+            self.max_num_running_reqs -= len(held)
+            if has_active_cap:
+                self.max_num_active_reqs -= len(held)
+            self._hold_total_holds = getattr(self, "_hold_total_holds", 0) + len(held)
+
         # 4. Optional waiting-queue KV prefetch past a full running set.
         if getattr(self, "_kv_prefetch_n", 0):
             try:
@@ -533,8 +713,34 @@ class ErgoPrefixScheduler(AsyncScheduler):
         finally:
             if getattr(self, "_kv_prefetch_cap", None) is not None:
                 self._kv_prefetch_end_step()
+            if held:
+                self.max_num_running_reqs += len(held)
+                if has_active_cap:
+                    self.max_num_active_reqs += len(held)
+                self.running.extend(held)
             if getattr(self, "_kv_prefetch_n", 0):
                 self._kv_prefetch_maybe_log()
+
+        if hold_enabled and prefilling:
+            block_size = self._get_block_size()
+            scheduled_tokens = getattr(out, "num_scheduled_tokens", None) or {}
+            stalled_map = self._hold_stalled_steps
+            empty_hold_step = bool(held) and not scheduled_tokens
+            for r in prefilling:
+                if _is_decoding(r):
+                    stalled_map.pop(r.request_id, None)
+                    continue
+                if scheduled_tokens.get(r.request_id, 0) >= block_size:
+                    stalled_map.pop(r.request_id, None)
+                elif empty_hold_step:
+                    # Nothing could be scheduled while holding; un-hold on the
+                    # very next step so we never spin on empty steps.
+                    stalled_map[r.request_id] = max(
+                        stalled_map.get(r.request_id, 0) + 1,
+                        self._hold_max_consecutive,
+                    )
+                else:
+                    stalled_map[r.request_id] = stalled_map.get(r.request_id, 0) + 1
 
         if self._step_finish_decode_deferred:
             self._finish_decode_defer_streak += 1
