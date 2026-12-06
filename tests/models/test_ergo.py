@@ -4652,3 +4652,79 @@ def test_ergo_split_shared_async_ar_and_sp_shared_async_rs(monkeypatch):
     # Shared routed to async XLA reduce_scatter; routed_full kept on sp_hierrs_tc.
     assert rs_shapes == [(t_prefill, hidden)]
     assert hierrs_on == [(t_prefill, hidden)]
+
+
+def test_ergo_sparse_row_hbm_out_budget_and_bit_exact(monkeypatch):
+    """Verify ERGO_VMEM_MOE_SPARSE_ROW_HBM_OUT fits T=512..720 in 54.4 MiB VMEM
+    on TP=16 (E_local=16) and is 0-ULP bit-identical to VMEM-resident sparse-row."""
+    import types
+
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from vllm_torchtpu.layers.core import fused_moe_gmm as gmm
+
+    # 1. VMEM eligibility check on TPU v7x (64 MiB VMEM, 85% = 54.4 MiB, E_local=16).
+    fake_tpu_info = types.SimpleNamespace(vmem_capacity_bytes=64 * 1024 * 1024)
+    monkeypatch.setattr(gmm.pltpu, "get_tpu_info", lambda: fake_tpu_info)
+    monkeypatch.setattr(gmm, "_ERGO_SMALL_BATCH_VMEM_MOE", True)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_MAX_TOKENS", 720)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW", True)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_MIN_TOKENS", 17)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS", 720)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE", 0)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SUBTILE", 0)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_IB", 0)
+
+    e, h, inter = 16, 8192, 4096
+    w1_s = jax.ShapeDtypeStruct((e, h, inter), jnp.float4_e2m1fn)
+    w2_s = jax.ShapeDtypeStruct((e, inter, h), jnp.float4_e2m1fn)
+    s1_s = jax.ShapeDtypeStruct((e, h // 32, inter), jnp.uint8)
+    s2_s = jax.ShapeDtypeStruct((e, inter // 32, h), jnp.uint8)
+    ns_s = jax.ShapeDtypeStruct((e, h), jnp.float32)
+
+    def _can(t: int) -> bool:
+        x_s = jax.ShapeDtypeStruct((t, h), jnp.bfloat16)
+        return gmm.can_use_ergo_small_batch_vmem_moe(
+            x_s, w1_s, w2_s, s1_s, s2_s, None, None, ns_s,
+            activation="relu2_no_mul", rhs_quant_dtype=None, topk=8,
+        )
+
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_HBM_OUT_RAW", "0")
+    assert _can(432) is True
+    assert _can(512) is False
+    assert _can(576) is False
+    assert _can(648) is False
+
+    for mode in ("auto", "1"):
+        monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_HBM_OUT_RAW", mode)
+        for t in (432, 512, 540, 576, 640, 648, 720):
+            assert _can(t) is True, f"mode={mode} T={t} should fit VMEM"
+
+    # 2. 0-ULP bit-exact CPU interpret parity on non-m_tile-multiple T=40 (m=48, m_tile=32 -> tail 16)
+    #    and empty-routing batch (_run_empty).
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE", 32)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SUBTILE", 1024)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_IB", 1024)
+    key = jax.random.PRNGKey(20261206)
+    k1, k2, k3, k4, k5 = jax.random.split(key, 5)
+    t_small, e_small, h_small, i_small, topk_s = 40, 4, 1024, 1024, 2
+    x = jax.random.normal(k1, (t_small, h_small), dtype=jnp.bfloat16)
+    w1 = jax.random.normal(k2, (e_small, h_small, i_small)).astype(jnp.float8_e4m3fn)
+    w2 = jax.random.normal(k3, (e_small, i_small, h_small)).astype(jnp.float8_e4m3fn)
+    s1 = jnp.full((e_small, h_small // 32, i_small), 127, dtype=jnp.uint8)
+    s2 = jnp.full((e_small, i_small // 32, h_small), 127, dtype=jnp.uint8)
+    ns = (jax.random.normal(k4, (e_small, h_small)) * 0.1 + 1.0).astype(jnp.float32)
+    ids = jax.random.randint(k5, (t_small, topk_s), 0, e_small, dtype=jnp.int32)
+    w_act = jax.nn.softmax(jax.random.normal(k1, (t_small, topk_s)), axis=-1).astype(jnp.float32)
+    w_empty = jnp.zeros_like(w_act)
+
+    for w_in in (w_act, w_empty):
+        monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_HBM_OUT_RAW", "0")
+        out_res = gmm.ergo_small_batch_vmem_moe(
+            x, w1, w2, s1, s2, w_in, ids, ns, 1e-6, interpret=True
+        )
+        monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_HBM_OUT_RAW", "1")
+        out_hbm = gmm.ergo_small_batch_vmem_moe(
+            x, w1, w2, s1, s2, w_in, ids, ns, 1e-6, interpret=True
+        )
+        assert bool(jnp.array_equal(out_res, out_hbm)), "HBM-out sparse-row must be 0-ULP bit-exact!"
