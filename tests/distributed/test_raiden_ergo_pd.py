@@ -920,6 +920,46 @@ def test_toy_proxy_direct_decode_conditional_disagg():
     assert tr.match("tok:s", bad, 1) is None
 
 
+def test_toy_proxy_direct_decode_alignment_gate():
+    """#1839 silicon: after a P->D turn of prompt_tokens pt, D's 1024-aligned
+    prefix hit exists only when (pt - 1) % 1024 <= 510 (SWA-512 window page
+    transferred). Measured: pt 93,613 / 94,262 -> 99.4% / 99.8% cached;
+    93,944 / 94,126 -> 0 cached."""
+    mod = _load_toy_proxy("toy_proxy_server_align_test")
+    tr = mod._DirectDecodeTracker(16384, 0, 0.8, align_tokens=1024, swa_tokens=512)
+    assert tr.pd_turn_aligned(93613) and tr.pd_turn_aligned(94262)
+    assert not tr.pd_turn_aligned(93944) and not tr.pd_turn_aligned(94126)
+    assert tr.pd_turn_aligned(1024 * 91 + 511)  # e % 1024 == 510
+    assert not tr.pd_turn_aligned(1024 * 91 + 512)  # e % 1024 == 511
+    assert mod._DirectDecodeTracker(1, 0, align_tokens=0).pd_turn_aligned(93944)
+
+    sys_msg = {"role": "system", "content": "agent"}
+    t1 = {"model": "ergo", "messages": [sys_msg, {"role": "user", "content": "q"}]}
+    asst = {"role": "assistant", "content": "a"}
+    t2 = dict(t1, messages=t1["messages"] + [asst, {"role": "tool", "content": "s"}])
+    t3 = dict(t2, messages=t2["messages"] + [asst, {"role": "tool", "content": "s"}])
+
+    for pt, want in ((93613, 0), (93944, None)):
+        key = f"hdr:{pt}"
+        tr.record(key, t1, 0)
+        # Before any usage feedback, the alignment is unknown -> P->D.
+        assert tr.match(key, t2, 0) is None
+        tr.observe_usage(key, False, pt, pt - 1000)  # the P->D turn's usage
+        assert tr.match(key, t2, 0) == want
+    assert tr.misaligned == 3
+
+    # A good direct turn chains: D computed its own tail.
+    key = "hdr:93613"
+    tr.record(key, t2, 0)
+    tr.observe_usage(key, True, 93700, 93184)
+    assert tr.match(key, t3, 0) == 0
+    # A low-hit direct turn turns it off until an aligned P->D turn.
+    tr.observe_usage(key, True, 93800, 0)
+    assert tr.match(key, t3, 0) is None and tr.low_hit == 1
+    tr.observe_usage(key, False, 94262, 94208)
+    assert tr.match(key, t3, 0) == 0
+
+
 def test_toy_proxy_direct_decode_request_flow():
     """End-to-end through _handle_completions with fake P/D clients: cold turn
     goes P->D with kv_transfer_params, a short continuation goes straight to

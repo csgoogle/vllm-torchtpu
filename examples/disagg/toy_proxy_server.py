@@ -279,19 +279,28 @@ class _DirectDecodeTracker:
     _MAX_SESSIONS = 16384
 
     def __init__(
-        self, max_delta_chars: int, max_delta_tokens: int, min_hit: float = 0.8
+        self,
+        max_delta_chars: int,
+        max_delta_tokens: int,
+        min_hit: float = 0.8,
+        align_tokens: int = 0,
+        swa_tokens: int = 512,
     ):
         self.max_delta_chars = max(0, int(max_delta_chars))
         self.max_delta_tokens = max(0, int(max_delta_tokens))
         self.min_hit = float(min_hit)
+        self.align_tokens = max(0, int(align_tokens))
+        self.swa_tokens = max(1, int(swa_tokens))
         self._map: OrderedDict[str, tuple[str, int, str, int]] = OrderedDict()
-        # Sessions whose last direct turn hit less than min_hit of its prompt
-        # in the decode replica's prefix cache: back to P->D from then on.
-        self._blocked: OrderedDict[str, None] = OrderedDict()
+        # Per session: will the decode replica's prefix cache cover the
+        # previous turn? False after a misaligned P->D turn or a low-hit direct
+        # turn; True after an aligned P->D turn or a good direct turn.
+        self._aligned: OrderedDict[str, bool] = OrderedDict()
         self.direct_hits = 0
         self.pd_routes = 0
         self.prefix_misses = 0
         self.over_threshold = 0
+        self.misaligned = 0
         self.low_hit = 0
         self.direct_prompt_tokens = 0
         self.direct_cached_tokens = 0
@@ -300,6 +309,30 @@ class _DirectDecodeTracker:
     def enabled(self) -> bool:
         return self.max_delta_chars > 0 or self.max_delta_tokens > 0
 
+    def pd_turn_aligned(self, prompt_tokens: int) -> bool:
+        """Whether a prefill->decode turn of ``prompt_tokens`` leaves the
+        decode replica a prefix-cache hit for a continuation.
+
+        The producer transfers ``e = prompt_tokens - 1`` tokens and only the
+        sliding-window pages covering its last ``swa_tokens - 1`` tokens. The
+        decode replica's hit is ``align_tokens``-aligned (lcm of its group
+        block sizes, e.g. 1024 with DCP=2 and 512-token pages); a hit at
+        ``L = e // align * align`` needs the window page ending at L, which the
+        transfer only carried when ``e % align <= swa_tokens - 2``. Otherwise
+        no aligned hit exists below e and the decode replica would re-prefill
+        the whole prompt (measured: cached_tokens=0 at e % 1024 = 759, 941;
+        99.4-99.8% at 53, 428).
+        """
+        if self.align_tokens <= 0:
+            return True
+        return (int(prompt_tokens) - 1) % self.align_tokens <= self.swa_tokens - 2
+
+    def _set_aligned(self, session_key: str, value: bool) -> None:
+        self._aligned[session_key] = value
+        self._aligned.move_to_end(session_key)
+        if len(self._aligned) > self._MAX_SESSIONS:
+            self._aligned.popitem(last=False)
+
     def observe_usage(
         self,
         session_key: str | None,
@@ -307,17 +340,23 @@ class _DirectDecodeTracker:
         prompt_tokens: int | None,
         cached_tokens: int | None,
     ) -> None:
-        """Feed back a finished request's usage; a direct turn that missed the
-        decode replica's prefix cache blocks the session from direct routing."""
-        if not direct or not session_key or not prompt_tokens or cached_tokens is None:
+        """Feed back a finished request's usage (from the decode stream)."""
+        if not self.enabled or not session_key or not prompt_tokens:
+            return
+        if not direct:
+            if self.align_tokens > 0:
+                self._set_aligned(session_key, self.pd_turn_aligned(prompt_tokens))
+            return
+        if cached_tokens is None:
             return
         self.direct_prompt_tokens += int(prompt_tokens)
         self.direct_cached_tokens += int(cached_tokens)
-        if cached_tokens < self.min_hit * prompt_tokens:
+        good = cached_tokens >= self.min_hit * prompt_tokens
+        if not good:
             self.low_hit += 1
-            self._blocked[session_key] = None
-            if len(self._blocked) > self._MAX_SESSIONS:
-                self._blocked.popitem(last=False)
+        # A direct turn computed its own tail on the decode replica, so a
+        # good hit chains into the next continuation.
+        self._set_aligned(session_key, good)
 
     def match(
         self, session_key: str | None, req_data: dict[str, Any], pinned: int | None
@@ -325,8 +364,6 @@ class _DirectDecodeTracker:
         """The decode replica to send this request to directly, or None to go
         through prefill."""
         if not self.enabled or not session_key or pinned is None:
-            return None
-        if session_key in self._blocked:
             return None
         entry = self._map.get(session_key)
         found = _prompt_items(req_data)
@@ -354,6 +391,10 @@ class _DirectDecodeTracker:
             size, limit = len(items) - prev_len, self.max_delta_tokens
         if limit <= 0 or size > limit:
             self.over_threshold += 1
+            return None
+        aligned = self._aligned.get(session_key)
+        if aligned is False or (self.align_tokens > 0 and aligned is not True):
+            self.misaligned += 1
             return None
         return pinned
 
@@ -387,6 +428,7 @@ class _DirectDecodeTracker:
             f" direct_decode_hits={self.direct_hits} pd_routes={self.pd_routes}"
             f" direct_prefix_misses={self.prefix_misses}"
             f" direct_over_threshold={self.over_threshold}"
+            f" direct_misaligned={self.misaligned}"
             f" direct_low_hit={self.low_hit} direct_d_hit_rate={hit:.4f}"
         )
 
@@ -635,6 +677,8 @@ async def lifespan(app: FastAPI):
         global_args.direct_decode_max_delta_chars,
         global_args.direct_decode_max_delta_tokens,
         global_args.direct_decode_min_hit,
+        global_args.direct_decode_align_tokens,
+        global_args.direct_decode_swa_tokens,
     )
     if app.state.direct_tracker.enabled and global_args.decode_routing != (
         "sticky_session"
@@ -718,6 +762,23 @@ def parse_args():
         default=_env_float("PROXY_DIRECT_DECODE_MIN_HIT", 0.8),
         help="A session whose direct turn reports usage cached_tokens below "
         "this fraction of prompt_tokens goes back to prefill->decode.",
+    )
+    parser.add_argument(
+        "--direct-decode-align-tokens",
+        type=int,
+        default=_env_int("PROXY_DIRECT_DECODE_ALIGN_TOKENS", 1024),
+        help="Decode replica prefix-cache hit alignment (lcm of its KV group "
+        "block sizes: 1024 for 512-token pages with DCP=2). After a "
+        "prefill->decode turn, direct routing stays off unless "
+        "(prompt_tokens - 1) %% align <= swa_tokens - 2, i.e. the transferred "
+        "sliding-window pages cover an aligned hit. 0 disables the check.",
+    )
+    parser.add_argument(
+        "--direct-decode-swa-tokens",
+        type=int,
+        default=_env_int("PROXY_DIRECT_DECODE_SWA_TOKENS", 512),
+        help="Smallest sliding window (tokens) among the decode replica's "
+        "KV groups, for --direct-decode-align-tokens.",
     )
 
     args = parser.parse_args()
