@@ -26,9 +26,12 @@ Controlled by ``TPU_HYBRID_KV_GROUP_SIZE``:
   - ``auto``: picks the largest ``g in [1..min_count]`` whose window-weighted
     padded layer cost is within 2% of exact zero padding (e.g. ``g=2`` for
     Ergo+DSpark -> +21.2% KV @ 128K with 35 groups instead of 69).
-  - positive integer (e.g. ``4``, ``2``, ``1``): clamps to ``min_count`` and
-    splits each pure-attention bucket into groups of at most ``g`` layers
-    (e.g. ``g=4`` -> 0 target padding, +17.9% KV @ 128K, only 18 groups vs 15).
+  - positive integer (e.g. ``16``, ``8``, ``4``, ``2``, ``1``): clamps to
+    ``max(bucket_counts)`` and splits each pure-attention bucket into groups
+    of at most ``g`` layers (e.g. on Ergo+DSpark [48, 16, 5]: ``g=4`` -> 18
+    groups, 72 padded slots; ``g=8`` -> **9 groups**, **72 padded slots — 0%
+    extra HBM KV cost vs g=4, half the KV groups!**; ``g=16`` -> 5 groups, 80
+    padded slots).
 
 Skipped automatically if any bucket contains non-attention (e.g. Mamba) specs
 so ``kv_cache_manager.py``'s Mamba heuristic is never diverged from.
@@ -93,10 +96,11 @@ def choose_optimal_group_size(
     mode: int | str,
     max_waste_frac: float = _AUTO_MAX_WASTE_FRAC,
 ) -> int:
-    """Pick group size ``g in [1..min(bucket_counts)]`` for uniform-page HMA."""
+    """Pick group size ``g in [1..max(bucket_counts)]`` for uniform-page HMA."""
     min_count = min(bucket_counts)
+    max_count = max(bucket_counts)
     if isinstance(mode, int):
-        return max(1, min(mode, min_count))
+        return max(1, min(mode, max_count))
 
     exact_cost = sum(c * w for c, w in zip(bucket_counts, bucket_weights))
     if exact_cost <= 0:

@@ -2481,8 +2481,10 @@ def test_hybrid_kv_group_size_patch_eliminates_ergo_dspark_padding(monkeypatch):
     weights = [512, 131072, 32768]
     assert kgp.choose_optimal_group_size(counts, weights, "auto") == 2
     assert kgp.choose_optimal_group_size(counts, weights, 4) == 4
+    assert kgp.choose_optimal_group_size(counts, weights, 8) == 8
+    assert kgp.choose_optimal_group_size(counts, weights, 16) == 16
     assert kgp.choose_optimal_group_size(counts, weights, 1) == 1
-    assert kgp.choose_optimal_group_size(counts, weights, 99) == 5
+    assert kgp.choose_optimal_group_size(counts, weights, 99) == 48
     # Without drafter (48 SWA-512, 16 Full): already zero waste at g=16!
     assert kgp.choose_optimal_group_size([48, 16], [512, 131072], "auto") == 16
 
@@ -2543,6 +2545,24 @@ def test_hybrid_kv_group_size_patch_eliminates_ergo_dspark_padding(monkeypatch):
     assert sorted(n for g in groups4 for n in g) == sorted(ergo_spec.keys())
     full_groups4 = [g for g in groups4 if g[0].startswith("full.")]
     assert [len(g) for g in full_groups4] == [4, 4, 4, 4]
+
+    # g=8 -> 6 + 2 + 1 = 9 groups (half the KV groups, IDENTICAL 72 padded slots vs g=4!)
+    monkeypatch.setenv("TPU_HYBRID_KV_GROUP_SIZE", "8")
+    groups8 = fn(ergo_spec)
+    assert len(groups8) == 9
+    assert sorted(n for g in groups8 for n in g) == sorted(ergo_spec.keys())
+    assert [len(g) for g in groups8 if g[0].startswith("swa.")] == [8] * 6
+    assert [len(g) for g in groups8 if g[0].startswith("full.")] == [8, 8]
+    assert [len(g) for g in groups8 if g[0].startswith("draft.")] == [5]
+
+    # g=16 -> 3 + 1 + 1 = 5 groups (80 padded slots)
+    monkeypatch.setenv("TPU_HYBRID_KV_GROUP_SIZE", "16")
+    groups16 = fn(ergo_spec)
+    assert len(groups16) == 5
+    assert sorted(n for g in groups16 for n in g) == sorted(ergo_spec.keys())
+    assert [len(g) for g in groups16 if g[0].startswith("swa.")] == [16, 16, 16]
+    assert [len(g) for g in groups16 if g[0].startswith("full.")] == [16]
+    assert [len(g) for g in groups16 if g[0].startswith("draft.")] == [5]
 
     # auto (g=2) -> 24 + 8 + 3 = 35 groups, 0 target padding, +1 draft pad (+21.2% KV @ 128K)!
     monkeypatch.setenv("TPU_HYBRID_KV_GROUP_SIZE", "auto")
