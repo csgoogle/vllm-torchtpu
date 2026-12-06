@@ -805,6 +805,79 @@ def test_sol_multi_group_heterogeneous_1p16_to_2d8_and_swa_partial_prefix_hit(
     ]
 
 
+@pytest.mark.parametrize("dst_tp", [16, 32])
+def test_sol_multi_group_1p16_to_dcp1_decode_tp16_and_tp32(monkeypatch, dst_tp):
+    """P (TP16) -> D (TP16 or TP32, DCP=1): every destination shard of every
+    group is covered by the producer spans, and the DCP=1 consumer loads the
+    window-trimmed tail of each group."""
+    from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
+        LoadMeta,
+        SendMeta,
+        TPUConnectorMetadata,
+    )
+
+    num_tokens = 93943  # e % 512 = 247: SWA keeps blocks 182..183
+    p_tables = _make_hma_block_tables(num_tokens, dcp_size=1)
+    covered: dict[str, set[int]] = {f"fa.g{i}": set() for i in range(9)}
+    for tp_rank in range(16):
+        worker, _ = _admit_hma_worker(
+            monkeypatch,
+            is_producer=True,
+            tp_rank=tp_rank,
+            tp_size=16,
+            dcp_size=1,
+            dst_shards=dst_tp,
+            dst_dcp_size=1,
+        )
+        worker._raiden_work_unit = f"unit-{tp_rank}"
+        facade = MagicMock()
+        monkeypatch.setattr(worker, "_require_stage3_controller", lambda: (facade, "addr"))
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_send["req-dcp1"] = SendMeta(
+            uuid=66,
+            local_block_ids=list(p_tables[0]),
+            num_tokens=num_tokens,
+            expiration_time=9999999999.0,
+            group_block_ids=[list(t) for t in p_tables],
+        )
+        worker._register_stage3_request_blocks(meta)
+        for reg in facade.register_request_blocks.call_args.kwargs["pool_spans"]:
+            for span in reg.spans:
+                covered[reg.tag].add(span.dst_unit_ordinal)
+    for tag, shards in covered.items():
+        assert shards == set(range(dst_tp)), f"{tag} missed shards: {shards}"
+
+    d_worker, _ = _admit_hma_worker(
+        monkeypatch,
+        is_producer=False,
+        tp_rank=0,
+        tp_size=dst_tp,
+        dcp_size=1,
+        dst_shards=dst_tp,
+        dst_dcp_size=1,
+    )
+    d_tables = _make_hma_block_tables(num_tokens, dcp_size=1)
+    load_meta = LoadMeta(
+        uuid=66,
+        source_req_id="req-dcp1",
+        local_block_ids=list(d_tables[0]),
+        num_tokens=num_tokens,
+        src_controller_address="10.0.0.1:27000",
+        src_job_name="prefill",
+        src_engine_id="ergo-p",
+        src_data_replica_idx=0,
+        src_parallelism=16,
+        group_block_ids=[list(t) for t in d_tables],
+        skip_tokens=0,
+    )
+    _, dst_blocks, dst_counts, _, _, _ = d_worker._stage3_load_wire_args(
+        load_meta, list(d_tables[0]), num_tokens
+    )
+    nblk = (num_tokens + 511) // 512  # 184
+    # SWA-512: 2 live pages; Full-NoPE: all 184; DSpark-32K: 65 live pages.
+    assert dst_counts == [2] * 6 + [nblk] * 2 + [65]
+    assert dst_blocks[:2] == d_tables[0][182:184]
+
 def test_toy_proxy_sticky_session_routing():
     import importlib.util
     from pathlib import Path
