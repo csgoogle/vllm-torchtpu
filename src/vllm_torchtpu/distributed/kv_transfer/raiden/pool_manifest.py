@@ -78,6 +78,8 @@ from .tags import (
     TAG_MLA_ROPE,
     class_tag,
     dsv4_group_tag,
+    fa_group_tag,
+    is_fa_class_tag,
     layer_tag,
 )
 
@@ -793,6 +795,7 @@ def build_qwen35_pool_manifest(
     fa_layout: FaLayoutHook | None = None,
     block_major: BlockMajorPoolLayout | None = None,
     layer_index_by_name: Mapping[str, int] | None = None,
+    fa_group_index_by_layer: Mapping[str, int] | None = None,
 ) -> PoolManifest:
     """Builds the canonical pool manifest from the live materialization.
 
@@ -869,9 +872,15 @@ def build_qwen35_pool_manifest(
                     f"full-attention cache {layer_name} must alias the block-major pool"
                 )
             spec = _group_spec_for_layer(kv_cache_groups, layer_name)
+            fa_tag = (
+                fa_group_tag(fa_group_index_by_layer[layer_name])
+                if fa_group_index_by_layer is not None
+                and layer_name in fa_group_index_by_layer
+                else TAG_FA
+            )
             flat.append(
                 (
-                    TAG_FA,
+                    fa_tag,
                     layer_name,
                     _block_major_fa_view(
                         pool=cache,
@@ -882,7 +891,13 @@ def build_qwen35_pool_manifest(
                 )
             )
         else:
-            flat.append((TAG_FA, layer_name, cache))
+            fa_tag = (
+                fa_group_tag(fa_group_index_by_layer[layer_name])
+                if fa_group_index_by_layer is not None
+                and layer_name in fa_group_index_by_layer
+                else TAG_FA
+            )
+            flat.append((fa_tag, layer_name, cache))
     if per_layer_tags:
         tagged = []
         for tag, layer_name, tensor in flat:
@@ -900,7 +915,7 @@ def build_qwen35_pool_manifest(
         shape = tuple(int(dim) for dim in getattr(tensor, "shape", ()))
         itemsize = _element_size(tensor)
         dtype_tag = _dtype_tag(tensor)
-        if class_tag(tag) == TAG_FA:
+        if is_fa_class_tag(tag):
             spec = _group_spec_for_layer(kv_cache_groups, layer_name)
             block_size = int(spec.block_size)
             num_kv_heads = int(spec.num_kv_heads)

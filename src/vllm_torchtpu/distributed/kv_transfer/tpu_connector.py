@@ -187,6 +187,7 @@ class _Stage3TransferGroup:
     cache_group_index: int
     page_tokens: int
     window_tokens: int | None = None
+    dcp_sharded: bool = True
 
 
 # vLLM reserves block 0 as the null block and points every freed sliding-window
@@ -288,10 +289,29 @@ def _stage3_group_window_tokens(group_spec: Any) -> int | None:
     return int(window) if window else None
 
 
+def _stage3_group_dcp_sharded(group_spec: Any) -> bool:
+    """Whether a KV cache group's tokens are sharded across DCP ranks."""
+    specs = getattr(group_spec, "kv_cache_specs", None)
+    if specs:
+        return all(bool(getattr(s, "dcp_sharded", True)) for s in specs.values())
+    return bool(getattr(group_spec, "dcp_sharded", True))
+
+
+def _stage3_group_logical_block_tokens(
+    group: _Stage3TransferGroup, dcp_size: int
+) -> int:
+    """Global tokens covered by one scheduler block of ``group``."""
+    group_dcp = (
+        int(dcp_size) if (group.dcp_sharded and group.window_tokens is None) else 1
+    )
+    return int(group.page_tokens) * group_dcp
+
+
 def _stage3_transfer_groups(
     kv_cache_groups: Sequence[Any],
     *,
     multi_group: bool,
+    allow_multi_group: bool = False,
 ) -> tuple[_Stage3TransferGroup, ...]:
     """The KV cache groups whose pages Stage 3 transfers, in group order.
 
@@ -304,7 +324,8 @@ def _stage3_transfer_groups(
     connector-wide page size validates them all.
 
     ``multi_group`` is checked both ways. Qwen3.5 and GLM must have exactly one
-    group; DSv4 must have several. A single-group DSv4 plan would otherwise
+    group unless ``allow_multi_group`` is enabled (``TPU_RAIDEN_SOL_MULTI_GROUP``);
+    DSv4 must have several. A single-group DSv4 plan would otherwise
     fail much later, in the worker, looking for the per-group block tables the
     scheduler never sent.
     """
@@ -313,6 +334,7 @@ def _stage3_transfer_groups(
             cache_group_index=index,
             page_tokens=int(group.kv_cache_spec.block_size),
             window_tokens=_stage3_group_window_tokens(group.kv_cache_spec),
+            dcp_sharded=_stage3_group_dcp_sharded(group.kv_cache_spec),
         )
         for index, group in enumerate(kv_cache_groups)
         if not isinstance(group.kv_cache_spec, MambaSpec)
@@ -322,7 +344,7 @@ def _stage3_transfer_groups(
             "Stage-3 resharding requires at least one non-Mamba KV cache "
             f"group, got {len(tuple(kv_cache_groups))} group(s)"
         )
-    if not multi_group and len(groups) != 1:
+    if not multi_group and not allow_multi_group and len(groups) != 1:
         raise ValueError(
             "Stage-3 Qwen3.5 resharding requires exactly one "
             f"full-attention KV cache group, got "
@@ -632,6 +654,15 @@ def _use_raiden_dsv4_admission() -> bool:
     )
 
 
+def _use_raiden_sol_multi_group() -> bool:
+    return bool(
+        tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER
+        and tpu_envs.TPU_RAIDEN_QWEN35_ADMISSION
+        and tpu_envs.TPU_RAIDEN_SOL_MULTI_GROUP
+        and _raiden_seq_on_lane_layout()
+    )
+
+
 def _is_kimi(vllm_config: VllmConfig) -> bool:
     return is_kimi_architecture(vllm_config)
 
@@ -717,6 +748,7 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
             _stage3_transfer_groups(
                 kv_cache_config.kv_cache_groups,
                 multi_group=_use_raiden_dsv4_admission(),
+                allow_multi_group=_use_raiden_sol_multi_group(),
             )
         )
         self._stage3_fa_group_index = self._stage3_transfer_groups[0].cache_group_index
@@ -804,15 +836,16 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
                 )
         group_block_ids = None
         if len(self._stage3_transfer_groups) > 1:
-            if not _use_raiden_dsv4_admission():
-                # Only DSv4 admission lowers per-group spans; anything
-                # else would silently transfer the first group alone.
+            if not (_use_raiden_dsv4_admission() or _use_raiden_sol_multi_group()):
+                # Only DSv4 and opt-in SOL multi-group lower per-group spans;
+                # anything else would silently transfer the first group alone.
                 raise NotImplementedError(
                     "Stage-3 transfers a single KV cache group's pages "
                     "per request; this model has "
                     f"{len(self._stage3_transfer_groups)} "
                     f"({[g.cache_group_index for g in self._stage3_transfer_groups]}) "  # noqa: E501
-                    "and needs TPU_RAIDEN_DSV4_ADMISSION=1"
+                    "and needs TPU_RAIDEN_DSV4_ADMISSION=1 or "
+                    "TPU_RAIDEN_SOL_MULTI_GROUP=1"
                 )
             group_block_ids = [
                 list(block_ids[group.cache_group_index])
@@ -1301,11 +1334,15 @@ class TPURaidenConnectorScheduler:
                 )
         local_block_ids = list(grouped_block_ids[self._stage3_fa_group_index])
         multi_group = len(self._stage3_transfer_groups) > 1
-        primary_page_tokens = (
-            self._stage3_transfer_groups[0].page_tokens
-            if multi_group
-            else logical_block_tokens
-        )
+        sol_multi_group = multi_group and _use_raiden_sol_multi_group()
+        if sol_multi_group:
+            primary_page_tokens = _stage3_group_logical_block_tokens(
+                self._stage3_transfer_groups[0], dcp_size
+            )
+        elif multi_group:
+            primary_page_tokens = self._stage3_transfer_groups[0].page_tokens
+        else:
+            primary_page_tokens = logical_block_tokens
 
         def _incomplete_pages(ids: list[int], page_tokens: int) -> str | None:
             want = (num_tokens + page_tokens - 1) // page_tokens
@@ -1328,7 +1365,12 @@ class TPURaidenConnectorScheduler:
             group_block_ids = []
             for group in self._stage3_transfer_groups:
                 ids = list(grouped_block_ids[group.cache_group_index])
-                reason = _incomplete_pages(ids, group.page_tokens)
+                group_page_tokens = (
+                    _stage3_group_logical_block_tokens(group, dcp_size)
+                    if sol_multi_group
+                    else group.page_tokens
+                )
+                reason = _incomplete_pages(ids, group_page_tokens)
                 if reason is not None:
                     self._fail_load(request, local_block_ids, reason)
                     return
@@ -1342,36 +1384,56 @@ class TPURaidenConnectorScheduler:
                 f"external={external_tokens}, num_tokens={num_tokens}",
             )
             return
-        # TODO: turn on prefix-aware loads for DSv4. The current path assumes
-        # an `fa` pool tag, one page size, and one block table, and DSv4 has
-        # none of those.
+        # Prefix-aware delta loads are supported on single-group transfers and
+        # opt-in SOL multi-group transfers (DSv4 keeps full-payload loads).
         skip_tokens = (
             num_tokens - external_tokens
-            if (self._stage3_prefix_aware_load_enabled and not multi_group)
+            if (
+                self._stage3_prefix_aware_load_enabled
+                and (not multi_group or sol_multi_group)
+            )
             else 0
         )
         if skip_tokens:
-            # Partial local prefix hit: pull only the suffix, and only into
-            # the trailing (newly allocated) pages — the leading adopted
-            # cache pages are shared and must never be transfer targets.
-            prefix_pages = skip_tokens // logical_block_tokens
-            suffix_pages = (
-                external_tokens + logical_block_tokens - 1
-            ) // logical_block_tokens
-            if (
-                skip_tokens % logical_block_tokens != 0
-                or prefix_pages + suffix_pages != expected_pages
-            ):
-                self._fail_load(
-                    request,
-                    local_block_ids,
-                    "Prefix hits must be destination-page aligned: "
-                    f"skip_tokens={skip_tokens}, page_tokens={logical_block_tokens}, "
-                    f"prefix_pages={prefix_pages}, suffix_pages={suffix_pages}, "
-                    f"expected_pages={expected_pages}",
-                )
-                return
-            local_block_ids = local_block_ids[prefix_pages:]
+            if sol_multi_group:
+                for group in self._stage3_transfer_groups:
+                    group_page_tokens = _stage3_group_logical_block_tokens(
+                        group, dcp_size
+                    )
+                    if skip_tokens % group_page_tokens != 0:
+                        self._fail_load(
+                            request,
+                            local_block_ids,
+                            "Prefix hits must be destination-page aligned: "
+                            f"group={group.cache_group_index}, "
+                            f"skip_tokens={skip_tokens}, "
+                            f"page_tokens={group_page_tokens}",
+                        )
+                        return
+                primary_prefix_pages = skip_tokens // primary_page_tokens
+                local_block_ids = local_block_ids[primary_prefix_pages:]
+            else:
+                # Partial local prefix hit: pull only the suffix, and only into
+                # the trailing (newly allocated) pages — the leading adopted
+                # cache pages are shared and must never be transfer targets.
+                prefix_pages = skip_tokens // logical_block_tokens
+                suffix_pages = (
+                    external_tokens + logical_block_tokens - 1
+                ) // logical_block_tokens
+                if (
+                    skip_tokens % logical_block_tokens != 0
+                    or prefix_pages + suffix_pages != expected_pages
+                ):
+                    self._fail_load(
+                        request,
+                        local_block_ids,
+                        "Prefix hits must be destination-page aligned: "
+                        f"skip_tokens={skip_tokens}, page_tokens={logical_block_tokens}, "
+                        f"prefix_pages={prefix_pages}, suffix_pages={suffix_pages}, "
+                        f"expected_pages={expected_pages}",
+                    )
+                    return
+                local_block_ids = local_block_ids[prefix_pages:]
         mamba_state_block_ids: list[int] | None = None
         if self._stage3_mamba_group_indices:
             mamba_block_ids: list[list[int]] = []
@@ -1596,6 +1658,14 @@ class TPURaidenConnectorScheduler:
             if not table:
                 continue
             fa_block_ids = table[self._stage3_fa_group_index]
+            group_block_ids = (
+                [
+                    list(table[group.cache_group_index])
+                    for group in self._stage3_transfer_groups
+                ]
+                if len(self._stage3_transfer_groups) > 1
+                else None
+            )
             mamba_block_ids = [
                 table[group_index] for group_index in self._stage3_mamba_group_indices
             ] or None
@@ -1605,6 +1675,7 @@ class TPURaidenConnectorScheduler:
                 mamba_block_ids,
                 num_tokens,
                 computed_tokens=computed_tokens,
+                group_block_ids=group_block_ids,
                 ahead=True,
             )
             if delay_free_blocks:
@@ -2071,6 +2142,9 @@ class TPURaidenConnectorWorker:
         self._stage3_dsv4_plan: tuple[_Stage3Dsv4Pool, ...] = ()
         # One entry per block table the scheduler sends, in plan order.
         self._stage3_dsv4_transfer_groups: tuple[_Stage3TransferGroup, ...] = ()
+        # Opt-in SOL multi-group (TPU_RAIDEN_SOL_MULTI_GROUP=1): non-Mamba KV
+        # cache groups in plan order, each tagged `fa.g<cache_group_index>`.
+        self._stage3_sol_transfer_groups: tuple[_Stage3TransferGroup, ...] = ()
         # GDN state-class sibling transfers: derived source req_id -> base
         # destination req_id; destination -> derived ids still pending; FA
         # completions parked until every state class lands.
@@ -2345,11 +2419,29 @@ class TPURaidenConnectorWorker:
                     build_qwen35_pool_manifest_sol,
                 )
 
+                fa_group_index_by_layer: dict[str, int] | None = None
+                if _use_raiden_sol_multi_group():
+                    sol_groups = _stage3_transfer_groups(
+                        kv_cache_groups,
+                        multi_group=False,
+                        allow_multi_group=True,
+                    )
+                    if len(sol_groups) > 1:
+                        self._stage3_sol_transfer_groups = sol_groups
+                        fa_group_index_by_layer = {
+                            str(layer_name): group.cache_group_index
+                            for group in sol_groups
+                            for layer_name in kv_cache_groups[
+                                group.cache_group_index
+                            ].layer_names
+                        }
+
                 manifest = build_qwen35_pool_manifest_sol(
                     **manifest_args,
                     per_layer_tags=_use_per_layer_pool_tags(),
                     gdn_geometry=gdn_geometry,
                     layer_index_by_name=layer_index_by_name,
+                    fa_group_index_by_layer=fa_group_index_by_layer,
                 )
             else:
                 manifest = rpm.build_qwen35_pool_manifest(
@@ -2434,6 +2526,8 @@ class TPURaidenConnectorWorker:
         )
         self._raiden_admission_summary = dict(summary)
 
+        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import is_fa_class_tag
+
         logger.info(
             "Raiden pool admission complete topology=%s role=%s binding=%s "
             "pools=%d storages=%d fa=%d gdn.conv=%d gdn.ssm=%d",
@@ -2442,7 +2536,7 @@ class TPURaidenConnectorWorker:
             manifest.binding,
             len(manifest.pools),
             len(manifest.storages),
-            len(manifest.pools_of_class(rpm.TAG_FA)),
+            sum(1 for pool in manifest.pools if is_fa_class_tag(pool.tag)),
             gdn_conv_count,
             gdn_ssm_count,
         )
@@ -3588,7 +3682,95 @@ class TPURaidenConnectorWorker:
             local_ids = scheduler_ids[:owned_blocks]
             fa_pool_spans = []
             dst_shards = _raiden_dst_shards()
-            if _raiden_seq_on_lane_layout():
+            sol_groups = self._stage3_sol_transfer_groups
+            if len(sol_groups) > 1:
+                from vllm_torchtpu.distributed.kv_transfer.raiden.seq_on_lane import (  # noqa: E501
+                    lower_fa_spans_sol,
+                    sol_fa_geometry_from_manifest,
+                )
+                from vllm_torchtpu.distributed.kv_transfer.raiden.tags import (
+                    fa_group_tag,
+                )
+
+                assert self._raiden_manifest is not None
+                group_block_ids = req_meta.group_block_ids
+                if not group_block_ids or len(group_block_ids) != len(sol_groups):
+                    raise RuntimeError(
+                        "Stage-3 SOL multi-group send requires one block table "
+                        f"per transfer group: tables="
+                        f"{len(group_block_ids) if group_block_ids else 0}, "
+                        f"groups={len(sol_groups)}"
+                    )
+                sol_geometry = sol_fa_geometry_from_manifest(self._raiden_manifest)
+                total_kv_heads = self._model_config_int("num_key_value_heads", 0)
+                dst_dcp_size = _raiden_dst_dcp_size(self.vllm_config)
+                primary_local_ids: tuple[int, ...] = ()
+                for pos, (group, raw_group_ids) in enumerate(
+                    zip(sol_groups, group_block_ids)
+                ):
+                    g_page_tokens = int(group.page_tokens)
+                    g_interleave = self._raiden_interleave_tokens(
+                        g_page_tokens, lowering_parallelism
+                    )
+                    g_sched_tokens = g_page_tokens * lowering_parallelism
+                    g_expected = (num_tokens + g_sched_tokens - 1) // g_sched_tokens
+                    if len(raw_group_ids) != g_expected:
+                        raise ValueError(
+                            "Stage-3 SOL multi-group producer block count "
+                            f"mismatch: group=g{group.cache_group_index}, "
+                            f"blocks={len(raw_group_ids)}, expected={g_expected}, "
+                            f"num_tokens={num_tokens}, page_tokens={g_page_tokens}"
+                        )
+                    trimmed = _stage3_trim_window_pages(
+                        raw_group_ids,
+                        num_tokens=num_tokens,
+                        page_tokens=g_sched_tokens,
+                        window_tokens=group.window_tokens,
+                        group_label=f"g{group.cache_group_index}",
+                    )
+                    dropped = len(raw_group_ids) - len(trimmed)
+                    g_live_tokens = int(num_tokens) - dropped * g_sched_tokens
+                    g_owned_tokens = sum(
+                        end - start
+                        for start, end in owned_token_ranges(
+                            num_tokens=g_live_tokens,
+                            transfer_rank=lowering_rank,
+                            parallelism=lowering_parallelism,
+                            interleave_tokens=g_interleave,
+                        )
+                    )
+                    g_owned_blocks = (
+                        g_owned_tokens + g_page_tokens - 1
+                    ) // g_page_tokens
+                    g_local_ids = tuple(trimmed[:g_owned_blocks])
+                    if pos == 0:
+                        primary_local_ids = g_local_ids
+                    # Sliding-window groups are not DCP-sharded on TPU
+                    # (SlidingWindowSpec.dcp_sharded = (dcp == 1)); only
+                    # full-attention groups stripe across DCP lanes.
+                    g_dst_dcp = dst_dcp_size if group.window_tokens is None else 1
+                    g_reg = lower_fa_spans_sol(
+                        num_tokens=g_live_tokens,
+                        transfer_rank=lowering_rank,
+                        parallelism=lowering_parallelism,
+                        interleave_tokens=g_interleave,
+                        page_tokens=g_page_tokens,
+                        geometry=sol_geometry,
+                        dst_shards=dst_shards,
+                        block_ids=list(g_local_ids),
+                        producer_tp_size=self.tp_size,
+                        producer_tp_rank=self.tp_rank,
+                        total_kv_heads=total_kv_heads,
+                        dst_dcp_size=g_dst_dcp,
+                        tag=fa_group_tag(group.cache_group_index),
+                    )
+                    if g_reg.spans:
+                        for tag in self._stage3_sol_group_tags(
+                            group.cache_group_index
+                        ):
+                            fa_pool_spans.append(dataclasses.replace(g_reg, tag=tag))
+                local_ids = primary_local_ids if fa_pool_spans else ()
+            elif _raiden_seq_on_lane_layout():
                 from vllm_torchtpu.distributed.kv_transfer.raiden.seq_on_lane import (  # noqa: E501
                     lower_fa_spans_sol,
                     sol_fa_geometry_from_manifest,
@@ -3609,6 +3791,13 @@ class TPURaidenConnectorWorker:
                     total_kv_heads=self._model_config_int("num_key_value_heads", 0),
                     dst_dcp_size=_raiden_dst_dcp_size(self.vllm_config),
                 )
+                if fa_registration.spans:
+                    # One identical declaration per FA tag this rank holds
+                    # (one per FA layer under per-layer tags).
+                    fa_pool_spans = [
+                        dataclasses.replace(fa_registration, tag=tag)
+                        for tag in self._stage3_fa_registration_tags()
+                    ]
             else:
                 if dst_shards != 1 or self.tp_size != 1:
                     raise ValueError(
@@ -3626,13 +3815,13 @@ class TPURaidenConnectorWorker:
                     token_bytes=token_bytes,
                     block_ids=list(local_ids),
                 )
-            if fa_registration.spans:
-                # One identical declaration per FA tag this rank holds
-                # (one per FA layer under per-layer tags).
-                fa_pool_spans = [
-                    dataclasses.replace(fa_registration, tag=tag)
-                    for tag in self._stage3_fa_registration_tags()
-                ]
+                if fa_registration.spans:
+                    # One identical declaration per FA tag this rank holds
+                    # (one per FA layer under per-layer tags).
+                    fa_pool_spans = [
+                        dataclasses.replace(fa_registration, tag=tag)
+                        for tag in self._stage3_fa_registration_tags()
+                    ]
             terminal = self._stage3_terminal_sends.get(req_id)
             if terminal is not None:
                 if (
@@ -4300,6 +4489,25 @@ class TPURaidenConnectorWorker:
                 f"GDN state pools tagged {tag!r} disagree on live regions"
             )
         return tuple(matching[0].regions)
+
+    def _stage3_sol_group_tags(self, group_index: int) -> list[str]:
+        """FA pool tag(s) for one SOL multi-group KV cache group."""
+        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import fa_group_tag
+
+        group_tag = fa_group_tag(group_index)
+        if not _use_per_layer_pool_tags():
+            return [group_tag]
+        manifest = self._raiden_manifest
+        if manifest is None:
+            raise RuntimeError(
+                "Stage-3 registration requires the admitted pool manifest"
+            )
+        tags = [pool.tag for pool in manifest.pools_of_class(group_tag)]
+        if not tags:
+            raise RuntimeError(
+                f"Stage-3 admitted manifest contains no FA pools for {group_tag!r}"
+            )
+        return tags
 
     def _stage3_fa_registration_tags(self) -> list[str]:
         """FA pool tags this rank declares spans for: the class tag, or one
@@ -5038,6 +5246,10 @@ class TPURaidenConnectorWorker:
         # ONE transfer carries every replicated cache class; tag order fixes
         # the H2D order ranks executor-side (the first tag = group 0 uploads
         # first). Each tag replays over the same destination pages.
+        skip_tokens = int(req_meta.skip_tokens)
+        fa_skip_bytes = 0
+        clip_kwargs: dict[str, Any] = {}
+        sol_skip_bytes_per_tag: list[int] | None = None
         if _use_raiden_dsv4_admission():
             # Each DSv4 tag replays over its own group's pages rather than
             # one shared list. Disjoint block IDs are the only thing
@@ -5051,6 +5263,63 @@ class TPURaidenConnectorWorker:
                 transfer_tags.append(pool.tag)
                 dst_blocks.extend(pages)
                 dst_counts.append(len(pages))
+        elif len(self._stage3_sol_transfer_groups) > 1:
+            from vllm_torchtpu.distributed.kv_transfer.raiden.seq_on_lane import (  # noqa: E501
+                sol_fa_geometry_from_manifest,
+                sol_fa_skip_bytes,
+            )
+
+            sol_groups = self._stage3_sol_transfer_groups
+            group_block_ids = req_meta.group_block_ids
+            if not group_block_ids or len(group_block_ids) != len(sol_groups):
+                raise RuntimeError(
+                    "Stage-3 SOL multi-group load requires one block table per "
+                    f"transfer group: tables="
+                    f"{len(group_block_ids) if group_block_ids else 0}, "
+                    f"groups={len(sol_groups)}"
+                )
+            assert self._raiden_manifest is not None
+            sol_geometry = sol_fa_geometry_from_manifest(self._raiden_manifest)
+            dcp_size = int(
+                self.vllm_config.parallel_config.decode_context_parallel_size
+            )
+            transfer_tags = []
+            dst_blocks = []
+            dst_counts = []
+            sol_skip_bytes_per_tag = []
+            for group, raw_ids in zip(sol_groups, group_block_ids):
+                group_logical = _stage3_group_logical_block_tokens(group, dcp_size)
+                trimmed_ids = _stage3_trim_window_pages(
+                    raw_ids,
+                    num_tokens=num_tokens,
+                    page_tokens=group_logical,
+                    window_tokens=group.window_tokens,
+                    group_label=f"g{group.cache_group_index}",
+                )
+                dropped = len(raw_ids) - len(trimmed_ids)
+                group_skip_bytes = 0
+                if skip_tokens > 0:
+                    if skip_tokens % group_logical != 0:
+                        raise ValueError(
+                            "SOL multi-group prefix hit must cover whole "
+                            f"scheduler blocks: group=g{group.cache_group_index}, "
+                            f"skip_tokens={skip_tokens}, "
+                            f"logical_block_tokens={group_logical}"
+                        )
+                    prefix_pages = skip_tokens // group_logical
+                    skip_live_pages = max(0, prefix_pages - dropped)
+                    if skip_live_pages > 0:
+                        trimmed_ids = trimmed_ids[skip_live_pages:]
+                        group_skip_bytes = sol_fa_skip_bytes(
+                            skip_live_pages * int(group.page_tokens),
+                            geometry=sol_geometry,
+                            dst_shards=1,
+                        )
+                for tag in self._stage3_sol_group_tags(group.cache_group_index):
+                    transfer_tags.append(tag)
+                    dst_blocks.extend(trimmed_ids)
+                    dst_counts.append(len(trimmed_ids))
+                    sol_skip_bytes_per_tag.append(group_skip_bytes)
         else:
             if _use_raiden_glm_admission():
                 transfer_tags = list(self._stage3_row_geometry)
@@ -5078,10 +5347,13 @@ class TPURaidenConnectorWorker:
         # prefix-decomposable and always transfer whole (skip 0). Omit the
         # kwarg entirely when there is no clip so skip-free requests stay
         # byte-identical on the wire.
-        skip_tokens = int(req_meta.skip_tokens)
-        fa_skip_bytes = 0
-        clip_kwargs: dict[str, Any] = {}
-        if skip_tokens > 0:
+        if sol_skip_bytes_per_tag is not None:
+            if any(b > 0 for b in sol_skip_bytes_per_tag):
+                fa_skip_bytes = max(sol_skip_bytes_per_tag)
+                clip_kwargs["dst_skip_bytes"] = sol_skip_bytes_per_tag + [0] * (
+                    len(transfer_tags) - fa_tag_count
+                )
+        elif skip_tokens > 0:
             fa_skip_bytes = self._stage3_fa_skip_bytes(skip_tokens)
             clip_kwargs["dst_skip_bytes"] = [fa_skip_bytes] * fa_tag_count + [0] * (
                 len(transfer_tags) - fa_tag_count

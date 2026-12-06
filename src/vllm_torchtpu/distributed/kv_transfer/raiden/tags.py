@@ -49,6 +49,20 @@ def dsv4_group_tag(base_tag: str, group_index: int) -> str:
     return f"{base_tag}.g{int(group_index)}"
 
 
+def fa_group_tag(group_index: int) -> str:
+    """``fa`` + group 3 -> ``fa.g3`` (multi-group HMA seq-on-lane)."""
+    return f"{TAG_FA}.g{int(group_index)}"
+
+
+def is_fa_class_tag(tag: str) -> bool:
+    """Whether ``tag`` names an FA pool (``fa``, ``fa.g<N>``, or per-layer)."""
+    base = class_tag(tag)
+    if base == TAG_FA:
+        return True
+    prefix = f"{TAG_FA}.g"
+    return base.startswith(prefix) and base[len(prefix) :].isdigit()
+
+
 # Per-layer tags: ``<class tag>.l<layer index>``. A pipeline-parallel
 # producer stage registers only its own layers, so pools pair up by layer
 # rather than by manifest position; both transfer peers must build their

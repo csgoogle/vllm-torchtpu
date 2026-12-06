@@ -67,6 +67,7 @@ from vllm_torchtpu.distributed.kv_transfer.raiden.tags import (
     TAG_GDN_CONV,
     TAG_GDN_SSM,
     class_tag,
+    is_fa_class_tag,
     libtpu_key,
 )
 from vllm_torchtpu.kernels.gdn.head_geometry import derive_gdn_head_geometry
@@ -257,6 +258,7 @@ def build_qwen35_pool_manifest_sol(
     mamba_group_ordinal_by_layer: Mapping[str, int] | None = None,
     per_layer_tags: bool = False,
     layer_index_by_name: Mapping[str, int] | None = None,
+    fa_group_index_by_layer: Mapping[str, int] | None = None,
 ) -> PoolManifest:
     """The canonical Qwen3.5 manifest with seq-on-lane FA regions; GDN state
     pools derive exactly as in the token-major manifest (byte-level: SSM at
@@ -270,12 +272,13 @@ def build_qwen35_pool_manifest_sol(
         fa_layout=SolFaLayout(),
         per_layer_tags=per_layer_tags,
         layer_index_by_name=layer_index_by_name,
+        fa_group_index_by_layer=fa_group_index_by_layer,
     )
 
 
 def sol_fa_geometry_from_manifest(manifest: PoolManifest) -> SolFaGeometry:
     """The admitted FA geometry (validated against the FA storage shape)."""
-    fa_pools = [pool for pool in manifest.pools if class_tag(pool.tag) == TAG_FA]
+    fa_pools = [pool for pool in manifest.pools if is_fa_class_tag(pool.tag)]
     if not fa_pools:
         raise SeqOnLaneError("manifest has no FA pool")
     storage = manifest.storages[fa_pools[0].storage_index]
@@ -307,7 +310,7 @@ def sol_fa_page_tokens(manifest: PoolManifest) -> int:
     geometry = sol_fa_geometry_from_manifest(manifest)
     page_tokens: set[int] = set()
     for pool in manifest.pools:
-        if class_tag(pool.tag) != TAG_FA:
+        if not is_fa_class_tag(pool.tag):
             continue
         page_tokens.add(int(pool.regions[0].num_units) * geometry.page_tokens)
     if len(page_tokens) != 1:
@@ -362,6 +365,7 @@ def lower_fa_spans_sol(
     producer_tp_rank: int = 0,
     total_kv_heads: int | None = None,
     dst_dcp_size: int = 1,
+    tag: str = TAG_FA,
 ) -> PoolSpanRegistration:
     """Intersect source PCP/TP and destination TP/DCP ownership in HND.
 
@@ -500,7 +504,7 @@ def lower_fa_spans_sol(
             f"{local_kp} owned kernel pages"
         )
     return PoolSpanRegistration(
-        tag=TAG_FA,
+        tag=tag,
         block_ids=tuple(int(block_id) for block_id in block_ids),
         spans=tuple(spans),
         declared_bytes=sum(span.size_bytes * span.count for span in spans),
@@ -927,7 +931,8 @@ def measured_sol_layout_fingerprint(
     consumers hash identically.
     """
     geometry = sol_fa_geometry_from_manifest(manifest)
-    fa_pool = next(pool for pool in manifest.pools if class_tag(pool.tag) == TAG_FA)
+    fa_pools = [pool for pool in manifest.pools if is_fa_class_tag(pool.tag)]
+    fa_pool = fa_pools[0]
     tensor = manifest.storages[fa_pool.storage_index]
     getter = layout_getter or _default_layout_getter
     layout = getter(tensor)
@@ -974,6 +979,11 @@ def measured_sol_layout_fingerprint(
     unit_bytes = gdn_state_unit_bytes(manifest)
     if unit_bytes:
         payload["gdn_state_unit_bytes"] = unit_bytes
+    fa_group_tags = sorted(
+        {class_tag(pool.tag) for pool in fa_pools if class_tag(pool.tag) != TAG_FA}
+    )
+    if fa_group_tags:
+        payload["fa_group_tags"] = fa_group_tags
     return canonical_fingerprint(payload), payload
 
 

@@ -340,3 +340,505 @@ def test_sol_lowering_for_ergo_tp16_replicated_kv_heads():
         total_spans += len(reg.spans)
     assert dst_shards_hit == set(range(16))
     assert total_spans == 16 * 5
+
+
+# ---------------------------------------------------------------------------
+# Opt-in SOL multi-group HMA (TPU_RAIDEN_SOL_MULTI_GROUP=1) + sticky proxy
+# ---------------------------------------------------------------------------
+
+
+def _ergo_kvg8_hma_runner(*, dcp_size: int = 1, num_pages: int = 1024):
+    """Exact 9-group Ergo + DSpark HMA layout (kvg=8):
+      g0..g5: 6 groups x 8 SWA-512 layers   (48 layers, window=512)
+      g6..g7: 2 groups x 8 Full-NoPE layers (16 layers, window=None)
+      g8:     1 group  x 5 DSpark-32K layers (5 layers, window=32768)
+    On DCP>1, SlidingWindowSpec sets dcp_sharded=False while FullAttentionSpec
+    keeps dcp_sharded=True (matching kv_cache_manager.py:486-506).
+    """
+    swa_layers = [
+        f"model.layers.{i}.attention.attn" for i in range(64) if i % 4 != 3
+    ]
+    full_layers = [
+        f"model.layers.{i}.attention.attn" for i in range(64) if i % 4 == 3
+    ]
+    draft_layers = [f"model.layers.{64 + i}.self_attn.attn" for i in range(5)]
+    assert len(swa_layers) == 48 and len(full_layers) == 16 and len(draft_layers) == 5
+
+    named = {
+        name: FakeTensor((num_pages, 2, 32, 4, 128), 1, dtype="torch.float8_e4m3fn")
+        for name in (*swa_layers, *full_layers, *draft_layers)
+    }
+    groups = []
+    # 6 SWA-512 groups of 8 layers each
+    for g in range(6):
+        groups.append(
+            SimpleNamespace(
+                layer_names=tuple(swa_layers[g::6]),
+                kv_cache_spec=SimpleNamespace(
+                    block_size=512,
+                    num_kv_heads=1,
+                    head_size=128,
+                    sliding_window=512,
+                    dcp_sharded=(dcp_size == 1),
+                ),
+            )
+        )
+    # 2 Full-NoPE groups of 8 layers each
+    for g in range(2):
+        groups.append(
+            SimpleNamespace(
+                layer_names=tuple(full_layers[g::2]),
+                kv_cache_spec=SimpleNamespace(
+                    block_size=512,
+                    num_kv_heads=1,
+                    head_size=128,
+                    sliding_window=None,
+                    dcp_sharded=True,
+                ),
+            )
+        )
+    # 1 DSpark-32K group of 5 real layers (3 HBM padding slots absent from named)
+    groups.append(
+        SimpleNamespace(
+            layer_names=tuple(draft_layers),
+            kv_cache_spec=SimpleNamespace(
+                block_size=512,
+                num_kv_heads=1,
+                head_size=128,
+                sliding_window=32768,
+                dcp_sharded=(dcp_size == 1),
+            ),
+        )
+    )
+    drafter = object.__new__(DSparkProposer)
+    drafter._draft_attn_layer_names = set(draft_layers)
+    runner = SimpleNamespace(
+        kv_caches=list(named.values()),
+        kv_cache_raw_tensors=(),
+        kv_cache_config=SimpleNamespace(kv_cache_groups=tuple(groups)),
+        bm_pool_layout=None,
+        drafter=drafter,
+    )
+    return named, runner
+
+
+def _admit_hma_worker(
+    monkeypatch,
+    *,
+    is_producer: bool,
+    tp_rank: int = 0,
+    tp_size: int = 16,
+    dcp_size: int = 1,
+    dst_shards: int = 16,
+    dst_dcp_size: int = 1,
+    per_layer_tags: bool = False,
+):
+    _setup_sol_env(monkeypatch, dst_shards=dst_shards, per_layer_tags=per_layer_tags)
+    monkeypatch.setattr(tpu_envs, "TPU_RAIDEN_SOL_MULTI_GROUP", True, raising=False)
+    worker = _make_ergo_worker(
+        is_producer=is_producer,
+        tp_rank=tp_rank,
+        tp_size=tp_size,
+        dcp_size=dcp_size,
+        dst_dcp_size=dst_dcp_size,
+    )
+    named, runner = _ergo_kvg8_hma_runner(dcp_size=dcp_size)
+    worker.named_kv_caches = named
+    fake_engine = MagicMock()
+    fake_engine.register_pools.return_value = {}
+    monkeypatch.setattr(worker, "_maybe_host_reshard_store", lambda: None)
+    monkeypatch.setattr(
+        worker, "_construct_raiden_transfer_engine", lambda _s: fake_engine
+    )
+    monkeypatch.setattr(
+        worker,
+        "_register_raiden_stage3_work_unit",
+        lambda *, engine, manifest, controller_address: {"registered": True},
+    )
+    worker._admit_raiden_hybrid_kv_cache(runner)
+    return worker, runner
+
+
+def test_sol_multi_group_default_off_guard_preserves_single_group(monkeypatch):
+    _setup_sol_env(monkeypatch, dst_shards=16)
+    monkeypatch.setattr(tpu_envs, "TPU_RAIDEN_SOL_MULTI_GROUP", False, raising=False)
+    assert not tc._use_raiden_sol_multi_group()
+
+    _, runner = _ergo_kvg8_hma_runner(dcp_size=1)
+    with pytest.raises(ValueError, match="exactly one full-attention KV cache group"):
+        tc._stage3_transfer_groups(
+            runner.kv_cache_config.kv_cache_groups,
+            multi_group=False,
+            allow_multi_group=tc._use_raiden_sol_multi_group(),
+        )
+
+    # Single-group fingerprint omits fa_group_tags (byte-identical to baseline).
+    named_1g, runner_1g = _ergo_sol_runner(drafter=None, target_layers=4)
+    from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+
+    manifest_1g = sol.build_qwen35_pool_manifest_sol(
+        named_kv_caches=named_1g,
+        kv_cache_groups=runner_1g.kv_cache_config.kv_cache_groups,
+        raw_tensors=(),
+        gdn_geometry=rpm.GdnHeadGeometry(0, 0, 1, 1, 4),
+    )
+    _, payload_1g = sol.measured_sol_layout_fingerprint(
+        manifest_1g,
+        layout_getter=lambda _t: (sol.EXPECTED_SOL_MINOR_TO_MAJOR, sol.EXPECTED_SOL_TILES, 8),
+        package_version=lambda _pkg: "0.0-test",
+    )
+    assert "fa_group_tags" not in payload_1g
+
+
+def test_sol_multi_group_kvg8_manifest_and_fingerprint_parity(monkeypatch):
+    layout_getter = lambda _t: (sol.EXPECTED_SOL_MINOR_TO_MAJOR, sol.EXPECTED_SOL_TILES, 8)
+    pkg_ver = lambda _pkg: "0.0-test"
+
+    p_worker, _ = _admit_hma_worker(
+        monkeypatch, is_producer=True, tp_size=16, dcp_size=1, dst_shards=16, dst_dcp_size=2
+    )
+    d_dcp2_worker, _ = _admit_hma_worker(
+        monkeypatch, is_producer=False, tp_size=16, dcp_size=2, dst_shards=16, dst_dcp_size=2
+    )
+    d_tp8_worker, _ = _admit_hma_worker(
+        monkeypatch, is_producer=False, tp_size=8, dcp_size=1, dst_shards=8, dst_dcp_size=1
+    )
+
+    assert len(p_worker._stage3_sol_transfer_groups) == 9
+    assert len(p_worker._raiden_manifest.pools) == 69
+    expected_tags = [f"fa.g{i}" for i in range(9)]
+    assert sorted(p_worker._raiden_manifest.tag_counts()) == expected_tags
+    # 6 x 8 SWA + 2 x 8 Full + 1 x 5 DSpark (3 padding slots never transferred)
+    assert [p_worker._raiden_manifest.tag_counts()[t] for t in expected_tags] == [
+        8, 8, 8, 8, 8, 8, 8, 8, 5,
+    ]
+    assert sol.sol_fa_page_tokens(p_worker._raiden_manifest) == 512
+
+    fp_p, payload_p = sol.measured_sol_layout_fingerprint(
+        p_worker._raiden_manifest, layout_getter=layout_getter, package_version=pkg_ver
+    )
+    fp_d_dcp2, _ = sol.measured_sol_layout_fingerprint(
+        d_dcp2_worker._raiden_manifest, layout_getter=layout_getter, package_version=pkg_ver
+    )
+    fp_d_tp8, _ = sol.measured_sol_layout_fingerprint(
+        d_tp8_worker._raiden_manifest, layout_getter=layout_getter, package_version=pkg_ver
+    )
+    assert payload_p["fa_group_tags"] == expected_tags
+    assert fp_p == fp_d_dcp2 == fp_d_tp8
+
+
+def _make_hma_block_tables(num_tokens: int, *, dcp_size: int = 1) -> list[list[int]]:
+    """Build realistic per-group block tables with block 0 for freed SWA pages."""
+    tables: list[list[int]] = []
+    next_bid = 100
+    specs = [(512, 512)] * 6 + [(512 * dcp_size, None)] * 2 + [(512, 32768)]
+    for logical_bs, win in specs:
+        n_blocks = (num_tokens + logical_bs - 1) // logical_bs
+        dropped = tc._stage3_skipped_window_pages(
+            num_tokens=num_tokens, page_tokens=logical_bs, window_tokens=win
+        )
+        ids = [0] * min(dropped, n_blocks)
+        for _ in range(n_blocks - len(ids)):
+            ids.append(next_bid)
+            next_bid += 1
+        tables.append(ids)
+    return tables
+
+
+@pytest.mark.parametrize("num_tokens", [131072, 130559])
+def test_sol_multi_group_1p16_to_1d16_dcp2_producer_lowering_and_trimming(
+    monkeypatch, num_tokens
+):
+    from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
+        SendMeta,
+        TPUConnectorMetadata,
+    )
+
+    p_tables = _make_hma_block_tables(num_tokens, dcp_size=1)
+    dst_shards_by_tag: dict[str, set[int]] = {f"fa.g{i}": set() for i in range(9)}
+    bytes_by_tag: dict[str, int] = {f"fa.g{i}": 0 for i in range(9)}
+
+    for tp_rank in range(16):
+        worker, _ = _admit_hma_worker(
+            monkeypatch,
+            is_producer=True,
+            tp_rank=tp_rank,
+            tp_size=16,
+            dcp_size=1,
+            dst_shards=16,
+            dst_dcp_size=2,
+        )
+        worker._raiden_work_unit = f"unit-{tp_rank}"
+        facade = MagicMock()
+        monkeypatch.setattr(worker, "_require_stage3_controller", lambda: (facade, "addr"))
+
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_send["req-1"] = SendMeta(
+            uuid=42,
+            local_block_ids=list(p_tables[0]),
+            num_tokens=num_tokens,
+            expiration_time=9999999999.0,
+            group_block_ids=[list(t) for t in p_tables],
+        )
+        worker._register_stage3_request_blocks(meta)
+        facade.register_request_blocks.assert_called_once()
+        kwargs = facade.register_request_blocks.call_args.kwargs
+        regs = {reg.tag: reg for reg in kwargs["pool_spans"]}
+
+        if tp_rank % 2 == 0:
+            # Even ranks ship Full-NoPE (split across 2 DCP lanes) + even SWA/DSpark.
+            assert set(regs) == {f"fa.g{i}" for i in range(9)}
+        else:
+            # Odd ranks ship ONLY odd SWA/DSpark (Full-NoPE already shipped by even).
+            assert set(regs) == {f"fa.g{i}" for i in (0, 1, 2, 3, 4, 5, 8)}
+
+        for tag, reg in regs.items():
+            bytes_by_tag[tag] += reg.declared_bytes
+            for span in reg.spans:
+                dst_shards_by_tag[tag].add(span.dst_unit_ordinal)
+
+    # Every single group must cover all 16 destination shards!
+    for tag, shards in dst_shards_by_tag.items():
+        assert shards == set(range(16)), f"{tag} missed shards: {shards}"
+
+    # Verify window trimming shrunk SWA-512 & DSpark-32K drastically vs Full-NoPE:
+    # Full-NoPE has 1x copy split across DCP=2; SWA/DSpark are replicated across 2 DCP
+    # lanes (2x), yet trimmed to ~1-2 blocks (SWA) and ~64-65 blocks (DSpark).
+    assert bytes_by_tag["fa.g0"] < bytes_by_tag["fa.g6"] // 50
+    assert bytes_by_tag["fa.g8"] <= bytes_by_tag["fa.g6"]
+
+
+def test_sol_multi_group_consumer_dcp2_cold_and_prefix_aware_loads(monkeypatch):
+    from vllm_torchtpu.distributed.kv_transfer.connector_metadata import LoadMeta
+
+    num_tokens = 131072
+    d_tables = _make_hma_block_tables(num_tokens, dcp_size=2)
+    worker, runner = _admit_hma_worker(
+        monkeypatch,
+        is_producer=False,
+        tp_rank=0,
+        tp_size=16,
+        dcp_size=2,
+        dst_shards=16,
+        dst_dcp_size=2,
+    )
+    geo = sol.sol_fa_geometry_from_manifest(worker._raiden_manifest)
+
+    # 1. Cold load (skip_tokens=0): Full-NoPE=128 blks, SWA-512=1 blk, DSpark=64 blks.
+    cold_meta = LoadMeta(
+        uuid=7,
+        source_req_id="src-1",
+        local_block_ids=list(d_tables[0]),
+        num_tokens=num_tokens,
+        src_controller_address="10.0.0.1:27000",
+        src_job_name="prefill",
+        src_engine_id="ergo-p",
+        src_data_replica_idx=0,
+        src_parallelism=16,
+        group_block_ids=[list(t) for t in d_tables],
+        skip_tokens=0,
+    )
+    tags, dst_blocks, dst_counts, clip_kwargs, skip_tok, skip_b = (
+        worker._stage3_load_wire_args(cold_meta, list(d_tables[0]), num_tokens)
+    )
+    assert tags == [f"fa.g{i}" for i in range(9)]
+    assert dst_counts == [1, 1, 1, 1, 1, 1, 128, 128, 64]
+    assert len(dst_blocks) == sum(dst_counts)
+    assert clip_kwargs == {}
+    assert skip_tok == 0 and skip_b == 0
+
+    # 2. Warm prefix-aware load (skip_tokens=130048 = 127*1024 = 254*512):
+    # - SWA-512 (g0..g5): dropped=255 > prefix=254 -> 1 blk, skip=0
+    # - Full-NoPE (g6..g7): dropped=0, prefix=127 -> 1 blk [ids[127]], skip=127*512
+    # - DSpark-32K (g8): dropped=192, prefix=254 -> skip_live=62 -> 2 blks [254,255]
+    warm_meta = LoadMeta(
+        uuid=8,
+        source_req_id="src-2",
+        local_block_ids=list(d_tables[0]),
+        num_tokens=num_tokens,
+        src_controller_address="10.0.0.1:27000",
+        src_job_name="prefill",
+        src_engine_id="ergo-p",
+        src_data_replica_idx=0,
+        src_parallelism=16,
+        group_block_ids=[list(t) for t in d_tables],
+        skip_tokens=130048,
+    )
+    tags, dst_blocks, dst_counts, clip_kwargs, skip_tok, _ = (
+        worker._stage3_load_wire_args(warm_meta, list(d_tables[0]), num_tokens)
+    )
+    assert dst_counts == [1, 1, 1, 1, 1, 1, 1, 1, 2]
+    expected_nope_skip = sol.sol_fa_skip_bytes(127 * 512, geometry=geo, dst_shards=1)
+    expected_dspark_skip = sol.sol_fa_skip_bytes(62 * 512, geometry=geo, dst_shards=1)
+    assert clip_kwargs["dst_skip_bytes"] == [
+        0, 0, 0, 0, 0, 0,
+        expected_nope_skip, expected_nope_skip,
+        expected_dspark_skip,
+    ]
+    # Verify DSpark suffix pulls ONLY the trailing 2 newly-allocated blocks (no cached overwrite).
+    assert dst_blocks[-2:] == d_tables[8][254:]
+    assert dst_blocks[-4:-2] == [d_tables[6][127], d_tables[7][127]]
+
+    # 3. Scheduler-side validation under DCP=2: accepts 1024-aligned skip, fails closed on 512.
+    monkeypatch.setattr(tpu_envs, "TPU_RAIDEN_PREFIX_AWARE_LOAD", True, raising=False)
+    monkeypatch.setattr(tc, "_prefix_aware_load_supported", lambda: True)
+    sched = tc.TPURaidenConnectorScheduler(worker.vllm_config)
+    sched._stage3_transfer_groups = worker._stage3_sol_transfer_groups
+    sched._stage3_fa_group_index = 0
+
+    def _make_req(req_id: str):
+        return SimpleNamespace(
+            request_id=req_id,
+            num_computed_tokens=0,
+            kv_transfer_params={
+                "req_id": f"src-{req_id}",
+                "uuid": 99,
+                "num_tokens": num_tokens,
+                "src_controller_address": "10.0.0.1:27000",
+                "src_job_name": "prefill",
+                "src_engine_id": "ergo-p",
+                "src_data_replica_idx": 0,
+                "src_parallelism": 16,
+            },
+        )
+
+    blocks_obj = SimpleNamespace(get_block_ids=lambda: tuple(d_tables))
+    req_ok = _make_req("ok")
+    sched._update_stage3_state_after_alloc(req_ok, blocks_obj, num_external_tokens=1024)
+    assert not sched.reqs_to_load["ok"].fail_only
+    assert sched.reqs_to_load["ok"].skip_tokens == 130048
+
+    req_bad = _make_req("misaligned")
+    sched._update_stage3_state_after_alloc(req_bad, blocks_obj, num_external_tokens=512)
+    assert sched.reqs_to_load["misaligned"].fail_only
+
+
+def test_sol_multi_group_heterogeneous_1p16_to_2d8_and_swa_partial_prefix_hit(
+    monkeypatch,
+):
+    from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
+        LoadMeta,
+        SendMeta,
+        TPUConnectorMetadata,
+    )
+
+    # num_tokens=130561 (256 blocks, last block has 1 token), skip=130560 (255 blocks):
+    # SWA-512 dropped=254, prefix=255 -> skip_live_pages=1 (pulls ONLY block 255!).
+    num_tokens = 130561
+    p_tables = _make_hma_block_tables(num_tokens, dcp_size=1)
+    dst_shards_by_tag: dict[str, set[int]] = {f"fa.g{i}": set() for i in range(9)}
+
+    for tp_rank in range(16):
+        worker, _ = _admit_hma_worker(
+            monkeypatch,
+            is_producer=True,
+            tp_rank=tp_rank,
+            tp_size=16,
+            dcp_size=1,
+            dst_shards=8,
+            dst_dcp_size=1,
+        )
+        worker._raiden_work_unit = f"unit-{tp_rank}"
+        facade = MagicMock()
+        monkeypatch.setattr(worker, "_require_stage3_controller", lambda: (facade, "addr"))
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_send["req-het"] = SendMeta(
+            uuid=55,
+            local_block_ids=list(p_tables[0]),
+            num_tokens=num_tokens,
+            expiration_time=9999999999.0,
+            group_block_ids=[list(t) for t in p_tables],
+        )
+        worker._register_stage3_request_blocks(meta)
+        kwargs = facade.register_request_blocks.call_args.kwargs
+        if tp_rank % 2 == 0:
+            assert len(kwargs["pool_spans"]) == 9
+            for reg in kwargs["pool_spans"]:
+                for span in reg.spans:
+                    dst_shards_by_tag[reg.tag].add(span.dst_unit_ordinal)
+        else:
+            # Odd P ranks own 0 shards on TP=8 D and immediately self-complete.
+            assert kwargs["pool_spans"] == []
+            assert kwargs["block_ids"] == []
+            assert worker._stage3_send_outcomes["req-het"] == "done"
+
+    for tag, shards in dst_shards_by_tag.items():
+        assert shards == set(range(8)), f"{tag} missed TP=8 shards: {shards}"
+
+    # Consumer (4c TP=8, DCP=1) with 130560-token prefix hit:
+    d_worker, _ = _admit_hma_worker(
+        monkeypatch,
+        is_producer=False,
+        tp_rank=0,
+        tp_size=8,
+        dcp_size=1,
+        dst_shards=8,
+        dst_dcp_size=1,
+    )
+    d_tables = _make_hma_block_tables(num_tokens, dcp_size=1)
+    geo = sol.sol_fa_geometry_from_manifest(d_worker._raiden_manifest)
+    load_meta = LoadMeta(
+        uuid=55,
+        source_req_id="req-het",
+        local_block_ids=list(d_tables[0]),
+        num_tokens=num_tokens,
+        src_controller_address="10.0.0.1:27000",
+        src_job_name="prefill",
+        src_engine_id="ergo-p",
+        src_data_replica_idx=0,
+        src_parallelism=16,
+        group_block_ids=[list(t) for t in d_tables],
+        skip_tokens=130560,
+    )
+    _, dst_blocks, dst_counts, clip_kwargs, _, _ = d_worker._stage3_load_wire_args(
+        load_meta, list(d_tables[0]), num_tokens
+    )
+    # Every group pulls ONLY the single newly-allocated tail block (block 255).
+    assert dst_counts == [1] * 9
+    assert dst_blocks == [t[255] for t in d_tables]
+    assert clip_kwargs["dst_skip_bytes"] == [
+        sol.sol_fa_skip_bytes(1 * 512, geometry=geo, dst_shards=1),
+    ] * 6 + [
+        sol.sol_fa_skip_bytes(255 * 512, geometry=geo, dst_shards=1),
+    ] * 2 + [
+        sol.sol_fa_skip_bytes(64 * 512, geometry=geo, dst_shards=1),
+    ]
+
+
+def test_toy_proxy_sticky_session_routing():
+    import importlib.util
+    from pathlib import Path
+
+    proxy_path = (
+        Path(__file__).resolve().parents[2]
+        / "examples"
+        / "disagg"
+        / "toy_proxy_server.py"
+    )
+    spec = importlib.util.spec_from_file_location("toy_proxy_server_test", proxy_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    router = mod._DecodeRouter(num_decodes=3, policy="sticky_session", log_interval_s=0)
+    k1 = mod._extract_decode_session_key({"x-dynamo-session-id": "sess-A"}, {})
+    k2 = mod._extract_decode_session_key({"x-session-id": "sess-B"}, {})
+    # Prompt-token prefix fallback: turn 2 extends turn 1 (>1024 shared tokens).
+    base_toks = list(range(1200))
+    k3_t1 = mod._extract_decode_session_key({}, {"prompt": base_toks})
+    k3_t2 = mod._extract_decode_session_key({}, {"prompt": base_toks + [9999, 8888]})
+    assert k3_t1 == k3_t2 and k3_t1 is not None
+
+    d1 = router.acquire(k1)
+    d2 = router.acquire(k2)
+    d3 = router.acquire(k3_t1)
+    assert {d1, d2, d3} == {0, 1, 2}  # balanced across all 3 replicas
+    router.release(d1)
+    router.release(d2)
+    router.release(d3)
+
+    # Multi-turn follow-ups must stick to their original decode replicas.
+    assert router.acquire(k1) == d1
+    assert router.acquire(k2) == d2
+    assert router.acquire(k3_t2) == d3
+    assert router._session_hits == 3 and router._session_misses == 3

@@ -15,12 +15,15 @@
 import argparse
 import asyncio
 import codecs
+import hashlib
 import itertools
+import json
 import logging
 import os
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -84,26 +87,50 @@ class _DecodeRouter:
     """Picks a decode instance once a request's prefill returns.
 
     round_robin cycles through the instances. least_loaded picks the one with
-    the fewest requests in flight through this proxy, ties round robin. The
-    counts change only on the event loop, so no lock is needed.
+    the fewest requests in flight through this proxy, ties round robin.
+    sticky_session pins each session/prompt-prefix key to a decode replica
+    (picking least_loaded on first sight, bounded LRU) so multi-turn agentic
+    sessions hit decode-side prefix caches under TPU_RAIDEN_PREFIX_AWARE_LOAD.
+    The counts change only on the event loop, so no lock is needed.
     """
+
+    _MAX_SESSIONS = 16384
 
     def __init__(self, num_decodes: int, policy: str, log_interval_s: float):
         self.policy = policy
         self.inflight = [0] * num_decodes
         self.dispatched = [0] * num_decodes
         self._cycle = itertools.cycle(range(num_decodes))
+        self._session_map: OrderedDict[str, int] = OrderedDict()
+        self._session_hits = 0
+        self._session_misses = 0
         self._log_interval_s = log_interval_s
         self._next_log = time.monotonic() + log_interval_s
 
-    def acquire(self) -> int:
-        if self.policy == "least_loaded":
-            low = min(self.inflight)
-            # Some index holds the minimum, so this stops within one lap.
-            for _ in range(len(self.inflight)):
-                idx = next(self._cycle)
-                if self.inflight[idx] == low:
-                    break
+    def _pick_least_loaded(self) -> int:
+        low = min(self.inflight)
+        # Some index holds the minimum, so this stops within one lap.
+        for _ in range(len(self.inflight)):
+            idx = next(self._cycle)
+            if self.inflight[idx] == low:
+                return idx
+        return 0
+
+    def acquire(self, session_key: str | None = None) -> int:
+        if self.policy == "sticky_session":
+            if session_key and session_key in self._session_map:
+                idx = self._session_map[session_key]
+                self._session_map.move_to_end(session_key)
+                self._session_hits += 1
+            else:
+                idx = self._pick_least_loaded()
+                if session_key:
+                    self._session_map[session_key] = idx
+                    if len(self._session_map) > self._MAX_SESSIONS:
+                        self._session_map.popitem(last=False)
+                    self._session_misses += 1
+        elif self.policy == "least_loaded":
+            idx = self._pick_least_loaded()
         else:
             idx = next(self._cycle)
         self.inflight[idx] += 1
@@ -120,11 +147,56 @@ class _DecodeRouter:
         now = time.monotonic()
         if now >= self._next_log:
             self._next_log = now + self._log_interval_s
+            sticky_info = (
+                f" sticky_hits={self._session_hits} sticky_misses={self._session_misses}"
+                if self.policy == "sticky_session"
+                else ""
+            )
             print(
                 f"PERF PROXY decode_routing policy={self.policy} "
-                f"dispatched={self.dispatched} inflight={self.inflight}",
+                f"dispatched={self.dispatched} inflight={self.inflight}"
+                f"{sticky_info}",
                 flush=True,
             )
+
+
+def _extract_decode_session_key(
+    headers: Any, req_data: dict[str, Any]
+) -> str | None:
+    """Derive a stable session/prefix routing key for sticky decode routing."""
+    for header in ("x-dynamo-session-id", "x-session-id", "x-conversation-id"):
+        val = headers.get(header)
+        if val:
+            return f"hdr:{val}"
+    for field in ("session_id", "user"):
+        val = req_data.get(field)
+        if isinstance(val, str) and val:
+            return f"body:{val}"
+    prompt = req_data.get("prompt")
+    if isinstance(prompt, list) and prompt:
+        prefix = prompt[:1024]
+        digest = hashlib.blake2b(
+            json.dumps(prefix, separators=(",", ":")).encode("utf-8"),
+            digest_size=8,
+        ).hexdigest()
+        return f"tok:{digest}"
+    if isinstance(prompt, str) and prompt:
+        digest = hashlib.blake2b(
+            prompt[:2048].encode("utf-8", errors="ignore"),
+            digest_size=8,
+        ).hexdigest()
+        return f"str:{digest}"
+    messages = req_data.get("messages")
+    if isinstance(messages, list) and messages:
+        prefix_msgs = messages[:2]
+        digest = hashlib.blake2b(
+            json.dumps(prefix_msgs, sort_keys=True, separators=(",", ":")).encode(
+                "utf-8", errors="ignore"
+            ),
+            digest_size=8,
+        ).hexdigest()
+        return f"msg:{digest}"
+    return None
 
 
 def _env_int(name: str, default: int) -> int:
@@ -400,10 +472,11 @@ def parse_args():
     )
     parser.add_argument(
         "--decode-routing",
-        choices=["round_robin", "least_loaded"],
+        choices=["round_robin", "least_loaded", "sticky_session"],
         default=os.getenv("PROXY_DECODE_ROUTING", "round_robin"),
         help="How a request picks its decode instance once prefill returns: "
-        "round_robin, or least_loaded (fewest requests in flight here).",
+        "round_robin, least_loaded (fewest requests in flight here), or "
+        "sticky_session (pin session/prompt-prefix key to one decode replica).",
     )
 
     args = parser.parse_args()
@@ -616,9 +689,14 @@ async def _handle_completions(api: str, request: Request):
         if kv_transfer_params:
             req_data["kv_transfer_params"] = kv_transfer_params
 
-        # Pick the decode instance: the next in turn, or the least loaded.
+        # Pick the decode instance: round-robin, least loaded, or sticky session.
         router = request.app.state.decode_router
-        decode_idx = router.acquire()
+        session_key = (
+            _extract_decode_session_key(request.headers, req_data)
+            if router.policy == "sticky_session"
+            else None
+        )
+        decode_idx = router.acquire(session_key)
         decode_client_info = request.app.state.decode_clients[decode_idx]
         released = False
 

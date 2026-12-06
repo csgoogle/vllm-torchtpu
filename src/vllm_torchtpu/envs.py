@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_RESHARD_PORT_BASE: int = 27000
     TPU_RAIDEN_STORE_DISPATCH_PORT_BASE: int = 27100
     TPU_RAIDEN_PREFIX_AWARE_LOAD: bool = False
+    TPU_RAIDEN_SOL_MULTI_GROUP: bool = False
     USE_MOE_SPARSE_CORE: bool = True
     ONEHOT_MOE_PERMUTE_THRESHOLD: int | None = None
     TPU_MOE_SEQUENCE_PARALLEL: bool = False
@@ -742,6 +743,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # installed client lacks dst_skip_bytes support, local hits are ignored
     # and the full payload is pulled into every destination page.
     "TPU_RAIDEN_PREFIX_AWARE_LOAD": env_bool("TPU_RAIDEN_PREFIX_AWARE_LOAD", False),
+    # Opt-in multi-group hybrid attention (Full + SWA + DSpark) transfer under
+    # Raiden Stage-3 seq-on-lane (HND) + TPU_RAIDEN_QWEN35_ADMISSION=1. Tags
+    # each non-Mamba KV cache group as `fa.g<idx>`, trims dead sliding-window
+    # prefix pages on both peers, keeps windowed groups unreplicated-free
+    # (dst_dcp=1) when the decode peer uses DCP>1 on full-attention groups, and
+    # supports per-group prefix-aware delta loads.
+    "TPU_RAIDEN_SOL_MULTI_GROUP": env_bool("TPU_RAIDEN_SOL_MULTI_GROUP", False),
     # Selects the #193 SparseCore MoE token-movement path. When 0, the EP
     # ragged gather + gather-reduce fall back to the pre-#193 plain-JAX
     # path (functionally equivalent; valid-mask gating unchanged). Mirrors
