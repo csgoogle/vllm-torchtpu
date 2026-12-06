@@ -41,7 +41,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--rows", default="1,2,9,18,36,72")
     ap.add_argument("--hidden", type=int, default=8192)
-    ap.add_argument("--forms", default="hier_2stage,hier_3stage")
+    ap.add_argument("--forms", default="hier_2stage,hier_3stage,auto")
     ap.add_argument("--chain", type=int, default=63)
     ap.add_argument("--repeats", type=int, default=5)
     args = ap.parse_args()
@@ -50,21 +50,33 @@ def main() -> None:
     import torch_tpu  # noqa: F401
     from torch import distributed as dist
 
+    # One compiled chain per (form, rows) for both kernel and XLA.
+    torch._dynamo.config.cache_size_limit = max(
+        128, torch._dynamo.config.cache_size_limit
+    )
     rank = int(os.environ["RANK"])
     world = int(os.environ["WORLD_SIZE"])
     dist.init_process_group(backend="tpu_dist")
     torch.empty((1,), device="tpu").cpu()
+    from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.distributed import parallel_state as ps
 
-    ps.init_distributed_environment(
-        world_size=world,
-        rank=rank,
-        local_rank=int(os.environ["LOCAL_RANK"]),
-        distributed_init_method="env://",
-        backend="tpu_dist",
-    )
-    ps.initialize_model_parallel(tensor_model_parallel_size=world)
+    with set_current_vllm_config(VllmConfig()):
+        ps.init_distributed_environment(
+            world_size=world,
+            rank=rank,
+            local_rank=int(os.environ["LOCAL_RANK"]),
+            distributed_init_method="env://",
+            backend="tpu_dist",
+        )
+        ps.initialize_model_parallel(tensor_model_parallel_size=world)
     tp = ps.get_tp_group()
+
+    def synchronize():
+        if hasattr(torch, "accelerator") and hasattr(torch.accelerator, "synchronize"):
+            torch.accelerator.synchronize()
+        else:
+            torch.tpu.synchronize()
 
     # The kernel's mesh is the EP mesh; here EP == TP == the whole world.
     from vllm_torchtpu.distributed import ep_mesh
@@ -102,7 +114,7 @@ def main() -> None:
         fn(x).cpu()
         samples = []
         for _ in range(args.repeats):
-            torch.tpu.synchronize()
+            synchronize()
             t0 = time.perf_counter()
             fn(x).cpu()
             samples.append((time.perf_counter() - t0) * 1e6 / args.chain)

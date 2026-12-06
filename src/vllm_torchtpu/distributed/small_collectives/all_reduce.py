@@ -64,7 +64,11 @@ COLLECTIVE_ID = 5
 # when `small_all_reduce_op` arms 32 cores (TPU_SMALL_ALL_REDUCE_ALLOW_32=1);
 # set from TPU_SMALL_ALL_REDUCE_FORM_32 there.
 FORM_32 = "hier_2stage"
-FORMS_32 = ("hier_2stage", "hier_3stage", "twoshot")
+FORMS_32 = ("hier_2stage", "hier_3stage", "twoshot", "auto")
+# FORM_32="auto": hier-3stage from this many rows up, hier-2stage below. On
+# ergo-16c (2x2x4) silicon, hier-2stage won at rows 8..32 (23.1..32.1 us vs
+# XLA 30.7..37.5) and hier-3stage at rows 64 (42.8 vs 49.5 us, XLA 52.4).
+HIER_3STAGE_MIN_ROWS_32 = 48
 # Chips per z-plane for hier-3stage: one tpu7x host is a 2x2x1 block of chips
 # with consecutive device ids, so mesh index (ascending device id) gives
 # chip = me >> 1, plane = chip >> 2.
@@ -79,6 +83,12 @@ def form_for(rows, hidden, itemsize):
 def dispatch_form_for(rows, hidden, itemsize, num_cores=8):
     """Topology-aware form selector for `num_cores in (8, 16, 32)` (TPU v7x
     4c/8c/16c)."""
+    if num_cores == 32 and hidden % (32 * LANES) == 0:
+        # No one-shot on 32 cores: 31 full-block pushes measured 38 us at
+        # rows 1-2 on 2x2x4 silicon, slower than XLA (28 us).
+        if FORM_32 == "auto":
+            return "hier_3stage" if rows >= HIER_3STAGE_MIN_ROWS_32 else "hier_2stage"
+        return FORM_32
     if rows * hidden * itemsize <= ONE_SHOT_MAX_BYTES:
         return "oneshot_xor" if num_cores == 8 else "oneshot"
     if num_cores == 8:
@@ -88,8 +98,6 @@ def dispatch_form_for(rows, hidden, itemsize, num_cores=8):
             return "hier_2stage"
     if num_cores == 16 and hidden % (16 * LANES) == 0:
         return "hier_2stage"
-    if num_cores == 32 and hidden % (32 * LANES) == 0:
-        return FORM_32
     return "twoshot"
 
 

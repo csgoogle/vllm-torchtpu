@@ -45,6 +45,7 @@ _RANK = None
 _CORES = 0
 _MESH_RANKS: tuple[int, ...] = ()
 MAX_ROWS = 128
+MIN_ROWS = 0
 _FORCE_SMALL_AR = False
 
 
@@ -62,6 +63,16 @@ def _configured_max_rows() -> int:
         return max(0, int(raw))
     except ValueError:
         return 128
+
+
+def _configured_min_rows() -> int:
+    """Blocks with fewer rows keep XLA (default 0: none). E.g. 10 on 32 cores
+    keeps the 9-row attention ARs, where in-graph XLA already ties, on XLA."""
+    raw = os.environ.get("TPU_SMALL_ALL_REDUCE_MIN_ROWS", "0").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
 
 
 def allow_32_cores() -> bool:
@@ -161,12 +172,13 @@ def prebuild() -> bool:
     ``TPU_SMALL_ALL_REDUCE_FORM_32``, default hier_2stage), so other
     topologies safely keep XLA all-reduce.
     """
-    global _AR_OP, _RANK, _CORES, _MESH_RANKS, MAX_ROWS
+    global _AR_OP, _RANK, _CORES, _MESH_RANKS, MAX_ROWS, MIN_ROWS
     if not is_enabled():
         return False
     if _AR_OP is not None:
         return True
     MAX_ROWS = _configured_max_rows()
+    MIN_ROWS = _configured_min_rows()
     mesh = build_ep_mesh()
     if mesh is None:
         logger.warning("TPU_SMALL_ALL_REDUCE=1 skipped: no EP mesh available.")
@@ -199,9 +211,10 @@ def prebuild() -> bool:
     _RANK = torch.tensor([ep_mesh_index()], dtype=torch.int32, device="tpu")
     _AR_OP = _build_all_reduce(mesh)
     logger.info(
-        "Small collectives armed | cores=%d | max_rows=%d | one_shot_max_bytes=%d"
+        "Small collectives armed | cores=%d | rows=[%d, %d] | one_shot_max_bytes=%d"
         " | form_32=%s",
         _CORES,
+        MIN_ROWS,
         MAX_ROWS,
         all_reduce.ONE_SHOT_MAX_BYTES,
         all_reduce.FORM_32 if cores == 32 else "-",
@@ -239,6 +252,6 @@ def all_reduce_or(x: torch.Tensor, ranks, fallback) -> torch.Tensor:
         return fallback(x)
     if not _fits(x, _CORES * LANES, allow_forced=True):
         return fallback(x)
-    if _FORCE_SMALL_AR or x.shape[0] <= MAX_ROWS:
+    if _FORCE_SMALL_AR or MIN_ROWS <= x.shape[0] <= MAX_ROWS:
         return _AR_OP(x, _RANK)
     return retain(fallback(x))

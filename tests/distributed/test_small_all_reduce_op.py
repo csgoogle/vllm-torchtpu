@@ -36,6 +36,7 @@ def armed(monkeypatch):
     monkeypatch.setattr(op, "_CORES", CORES)
     monkeypatch.setattr(op, "_MESH_RANKS", MESH)
     monkeypatch.setattr(op, "MAX_ROWS", 128)
+    monkeypatch.setattr(op, "MIN_ROWS", 0)
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     monkeypatch.setattr(op.shape_variants, "aot_cache_tag", lambda: "trace0")
     return ar_mock
@@ -66,6 +67,19 @@ def test_ergo_small_blocks_take_kernel(armed, rows):
     assert op.all_reduce_or(x, MESH, _fallback) is armed.return_value
     (block, rank), _ = armed.call_args
     assert block is x and rank is op._RANK
+
+
+def test_min_rows_keeps_small_blocks_on_xla(armed, monkeypatch):
+    monkeypatch.setattr(op, "MIN_ROWS", 10)
+    x9 = _block(9)
+    out = op.all_reduce_or(x9, MESH, _fallback)
+    torch.testing.assert_close(out, _fallback(x9), rtol=0, atol=0)
+    armed.assert_not_called()
+    monkeypatch.setattr(op, "_RANK", torch.tensor([float("nan")]))
+    assert torch.isnan(op.all_reduce_or(_block(9), MESH, _fallback)).all()
+    monkeypatch.setattr(op, "_RANK", torch.tensor([3], dtype=torch.int32))
+    x18 = _block(18)
+    assert op.all_reduce_or(x18, MESH, _fallback) is armed.return_value
 
 
 def test_large_block_falls_back_and_retains_rank(armed, monkeypatch):
@@ -126,18 +140,25 @@ def test_dispatch_form_for_ergo_hidden():
 
 
 def test_dispatch_form_for_32_cores(monkeypatch):
-    # 32-core tpu7x 2x2x4: one-shot <= 32 KB, else FORM_32 (default hier_2stage).
-    assert ar.dispatch_form_for(1, HIDDEN, 2, 32) == "oneshot"
-    assert ar.dispatch_form_for(2, HIDDEN, 2, 32) == "oneshot"
-    for rows in (9, 18, 36, 72, 144):
+    # 32-core tpu7x 2x2x4: FORM_32 at every row count (no one-shot: it lost to
+    # XLA at rows 1-2 on silicon).
+    for rows in (1, 2, 9, 18, 36, 72, 144):
         assert ar.dispatch_form_for(rows, HIDDEN, 2, 32) == "hier_2stage"
     monkeypatch.setattr(ar, "FORM_32", "hier_3stage")
     assert ar.dispatch_form_for(9, HIDDEN, 2, 32) == "hier_3stage"
     assert ar.dispatch_form_for(18, HIDDEN, 2, 32) == "hier_3stage"
-    # Widths that do not split into 32 x 128 lanes keep the generic form.
+    monkeypatch.setattr(ar, "FORM_32", "auto")
+    assert ar.dispatch_form_for(1, HIDDEN, 2, 32) == "hier_2stage"
+    assert ar.dispatch_form_for(32, HIDDEN, 2, 32) == "hier_2stage"
+    assert ar.dispatch_form_for(47, HIDDEN, 2, 32) == "hier_2stage"
+    assert ar.dispatch_form_for(48, HIDDEN, 2, 32) == "hier_3stage"
+    assert ar.dispatch_form_for(64, HIDDEN, 2, 32) == "hier_3stage"
+    # Widths that do not split into 32 x 128 lanes keep the generic forms.
     assert ar.dispatch_form_for(9, 2048, 2, 32) == "twoshot"
+    assert ar.dispatch_form_for(1, 2048, 2, 32) == "oneshot"
     # 8/16-core selections are untouched by FORM_32.
     assert ar.dispatch_form_for(9, HIDDEN, 2, 16) == "hier_2stage"
+    assert ar.dispatch_form_for(1, HIDDEN, 2, 16) == "oneshot"
     assert ar.dispatch_form_for(9, HIDDEN, 2, 8) == "twoshot"
 
 
@@ -172,7 +193,7 @@ def test_prebuild_32_cores_is_opt_in(monkeypatch):
     assert op._AR_OP is None
 
 
-@pytest.mark.parametrize("form", ["", "hier_2stage", "hier_3stage"])
+@pytest.mark.parametrize("form", ["", "hier_2stage", "hier_3stage", "auto"])
 def test_prebuild_32_cores_arms_with_allow(monkeypatch, form):
     monkeypatch.setenv("TPU_SMALL_ALL_REDUCE_ALLOW_32", "1")
     monkeypatch.setenv("TPU_SMALL_ALL_REDUCE_FORM_32", form)
@@ -220,7 +241,7 @@ def test_hier_3stage_rejects_bad_geometry():
 @pytest.mark.parametrize(
     "cores,forms,rows",
     [
-        (32, "hier_2stage,hier_3stage", "9,18"),
+        (32, "hier_2stage,hier_3stage", "1,9,18"),
         (32, "oneshot", "1"),
         (16, "hier_2stage", "9"),
     ],
