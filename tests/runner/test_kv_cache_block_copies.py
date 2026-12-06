@@ -496,3 +496,55 @@ def test_dense_copy_fans_out_per_split_dedupes_and_pads(monkeypatch):
     torch.testing.assert_close(latent[4], before_latent[4])
     torch.testing.assert_close(indexer[10:12], before_indexer[4:6])
     torch.testing.assert_close(indexer[12], before_indexer[12])
+
+
+def test_dense_copy_uses_bundle_and_scales_precompile_for_hybrid_groups(monkeypatch):
+    """Block-major layout copies the single canonical bundle tensor (not 69
+    strided views), and precompile scales its bucket limit by the number of
+    full-attention groups so multi-group hybrid DCP never recompiles mid-run."""
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+
+    num_blocks = 8
+    bundle = torch.zeros(num_blocks, 2, 4)
+    views = [bundle[:, 0], bundle[:, 1], bundle[:, 0]]
+    runner = _dense_runner(monkeypatch, views, num_blocks=num_blocks)
+    runner._kv_cache_bundle = bundle
+    assert TPUModelRunner._dense_kv_copy_pool_sets(runner) == {1: [bundle]}
+
+    # Precompile with 4 FullAttention groups + 2 SWA groups, max_num_reqs=3:
+    # 3 * 4 = 12 -> bucket limit 32 (not 8).
+    nope = FullAttentionSpec(
+        block_size=512, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    swa = SlidingWindowSpec(
+        block_size=512,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        sliding_window=512,
+        dcp_sharded=False,
+    )
+    runner.kv_cache_config = SimpleNamespace(
+        num_blocks=num_blocks,
+        has_mamba_layers=False,
+        kv_cache_groups=[
+            SimpleNamespace(kv_cache_spec=nope) for _ in range(4)
+        ] + [SimpleNamespace(kv_cache_spec=swa) for _ in range(2)],
+    )
+    runner.max_num_reqs = 3
+    runner._bucket_len = TPUModelRunner._bucket_len
+    @contextmanager
+    def mock_timed(_name):
+        yield
+    runner._precompile_timed = mock_timed
+
+    compiled_lens = []
+    monkeypatch.setattr(
+        runner_mod,
+        "copy_pool_blocks",
+        lambda _pools, src, _dst: compiled_lens.append(len(src)),
+    )
+    monkeypatch.setattr(runner_mod, "synchronize_tensors", lambda *args: None)
+
+    TPUModelRunner._precompile_dense_kv_cache_block_copies(runner)
+    assert compiled_lens == [8, 32]

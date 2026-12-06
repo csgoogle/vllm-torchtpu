@@ -1379,22 +1379,76 @@ def _patch_vllm_offload_fine_prefix_alignment() -> None:
     )
 
 
-def _dcp_fine_prefix_match_unit(kv_cache_config, vllm_config) -> int | None:
-    """Return the fine prefix-hit unit for a single-group DCP model, or None.
+def _parse_dcp_hybrid_fine_prefix_hits() -> bool | int:
+    """Parse opt-in ``TPU_DCP_HYBRID_FINE_PREFIX_HITS`` (default off).
 
-    Opt-in: only a single full-attention (incl. MLA) group under DCP with
-    prefix caching, no PCP, no KV connector other than a CPU offloading one,
-    and an explicit ``--prefix-match-unit`` smaller than the logical block
-    (block_size * dcp). Everything else keeps upstream behavior (hash ==
-    scheduler block).
+    Returns:
+      - ``False`` when unset/0/off/false/no/none (strictly default-OFF).
+      - ``True`` when set to 1/on/true/yes/auto (use ``--prefix-match-unit`` if
+        given, else the GCD of cacheable group effective block sizes).
+      - Positive ``int`` (> 1, e.g. ``512``) as an explicit fallback match unit
+        when ``--prefix-match-unit`` is not passed on the CLI.
+    """
+    import os
+
+    raw = os.environ.get("TPU_DCP_HYBRID_FINE_PREFIX_HITS", "0").strip().lower()
+    if raw in ("", "0", "off", "false", "no", "none"):
+        return False
+    if raw in ("1", "on", "true", "yes", "auto"):
+        return True
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"TPU_DCP_HYBRID_FINE_PREFIX_HITS={raw!r}: expected 0, 1, 'auto', "
+            "or a positive integer."
+        ) from exc
+    if val < 1:
+        raise ValueError(
+            f"TPU_DCP_HYBRID_FINE_PREFIX_HITS={val}: expected 0, 1, 'auto', "
+            "or a positive integer."
+        )
+    return True if val == 1 else val
+
+
+def _resolve_dcp_group_block_size(spec, dcp: int) -> int:
+    """Return a KV cache group spec's DCP-scaled logical block size."""
+    try:
+        from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
+
+        return resolve_dcp_kv_block_size(spec, dcp)
+    except Exception:
+        return spec.block_size * dcp if getattr(spec, "dcp_sharded", True) else spec.block_size
+
+
+def _dcp_fine_prefix_match_unit(kv_cache_config, vllm_config) -> int | None:
+    """Return the fine prefix-hit unit for a DCP model, or None.
+
+    Single-group (existing behavior): opt-in via ``--prefix-match-unit U``
+    smaller than ``block_size * dcp`` on a single full-attention/MLA group with
+    prefix caching, no PCP, and no KV connector other than a CPU offloading one.
+
+    Multi-group hybrid attention (opt-in via ``TPU_DCP_HYBRID_FINE_PREFIX_HITS``
+    default-OFF): enables fine-grained sub-block hits (e.g. 512 on Ergo+DSpark
+    under DCP=2 where NoPE full-attention is 1024 and SWA/draft groups are 512)
+    when every cacheable group with ``effective_block_size > unit`` uses
+    ``FullAttentionManager`` (fine probe + CoW tail copy), every cacheable group
+    with ``effective_block_size == unit`` uses ``FullAttentionManager`` or
+    ``SlidingWindowManager``, there are no Mamba groups, and DCP interleave
+    divides ``unit``.
 
     Offloading connectors chunk at the logical block and key each chunk by its
     last fine hash, so they work with a finer hash unit; see
     ``_patch_vllm_offload_fine_prefix_alignment`` for the one load case that
     needs care.
     """
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+    import math
+
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        SlidingWindowManager,
+    )
+    from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
     from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
     cache_config = vllm_config.cache_config
@@ -1403,8 +1457,7 @@ def _dcp_fine_prefix_match_unit(kv_cache_config, vllm_config) -> int | None:
     dcp = parallel_config.decode_context_parallel_size
     groups = kv_cache_config.kv_cache_groups
     if (
-        unit is None
-        or not cache_config.enable_prefix_caching
+        not cache_config.enable_prefix_caching
         or dcp <= 1
         or parallel_config.prefill_context_parallel_size != 1
         # P/D connectors consume block hashes at block granularity.
@@ -1412,32 +1465,105 @@ def _dcp_fine_prefix_match_unit(kv_cache_config, vllm_config) -> int | None:
             vllm_config.kv_transfer_config is not None
             and not _is_offloading_connector(vllm_config.kv_transfer_config)
         )
-        or len(groups) != 1
+        or not groups
     ):
         return None
-    spec = groups[0].kv_cache_spec
-    leaves = (
-        spec.kv_cache_specs.values()
-        if isinstance(spec, UniformTypeKVCacheSpecs)
-        else (spec,)
-    )
-    # Only layers managed by FullAttentionManager (full attention and MLA,
-    # incl. the DSA indexer cache), which implements fine-grained lookup and
-    # partial-hit CoW. SWA / R-SWA / chunked-local / mamba are excluded.
-    if not all(
-        KVCacheSpecRegistry.get_manager_class(leaf) is FullAttentionManager
-        for leaf in leaves
-    ):
-        return None
-    logical_block = cache_config.block_size * dcp
-    if unit >= logical_block:
-        return None
-    if logical_block % unit != 0:
-        raise ValueError(
-            f"Invalid prefix_match_unit={unit}; the DCP logical block size "
-            f"block_size*dcp={logical_block} must be divisible by it."
+
+    if len(groups) == 1:
+        if unit is None:
+            return None
+        spec = groups[0].kv_cache_spec
+        leaves = (
+            spec.kv_cache_specs.values()
+            if isinstance(spec, UniformTypeKVCacheSpecs)
+            else (spec,)
         )
-    return unit
+        # Only layers managed by FullAttentionManager (full attention and MLA,
+        # incl. the DSA indexer cache), which implements fine-grained lookup and
+        # partial-hit CoW. SWA / R-SWA / chunked-local / mamba are excluded.
+        if not all(
+            KVCacheSpecRegistry.get_manager_class(leaf) is FullAttentionManager
+            for leaf in leaves
+        ):
+            return None
+        logical_block = cache_config.block_size * dcp
+        if unit >= logical_block:
+            return None
+        if logical_block % unit != 0:
+            raise ValueError(
+                f"Invalid prefix_match_unit={unit}; the DCP logical block size "
+                f"block_size*dcp={logical_block} must be divisible by it."
+            )
+        return unit
+
+    # Multi-group hybrid attention path: strictly opt-in via env var.
+    hybrid_opt = _parse_dcp_hybrid_fine_prefix_hits()
+    if not hybrid_opt:
+        return None
+
+    # Mamba align mode already has upstream partial_hash_hits_enabled.
+    for group in groups:
+        spec = group.kv_cache_spec
+        leaves = (
+            spec.kv_cache_specs.values()
+            if isinstance(spec, UniformTypeKVCacheSpecs)
+            else (spec,)
+        )
+        if any(isinstance(leaf, MambaSpec) for leaf in leaves):
+            return None
+
+    group_block_sizes = [
+        _resolve_dcp_group_block_size(g.kv_cache_spec, dcp) for g in groups
+    ]
+    cacheable = [
+        (g, bs)
+        for g, bs in zip(groups, group_block_sizes)
+        if getattr(g.kv_cache_spec, "prefix_cacheable", True)
+    ]
+    if not cacheable:
+        return None
+
+    if unit is None:
+        if isinstance(hybrid_opt, int) and not isinstance(hybrid_opt, bool):
+            unit = hybrid_opt
+        else:
+            unit = math.gcd(*(bs for _, bs in cacheable))
+
+    scheduler_block_size = math.lcm(*group_block_sizes)
+    if unit is None or unit <= 0 or unit >= scheduler_block_size:
+        return None
+    if any(bs % unit != 0 for _, bs in cacheable):
+        raise ValueError(
+            f"Invalid prefix_match_unit={unit}; all cacheable hybrid DCP KV "
+            f"cache group block sizes {[bs for _, bs in cacheable]} must be "
+            "divisible by it."
+        )
+
+    interleave = int(getattr(parallel_config, "cp_kv_cache_interleave_size", 1) or 1)
+    if unit % (interleave * dcp) != 0:
+        return None
+
+    has_sub_block_full = False
+    for group, bs in cacheable:
+        spec = group.kv_cache_spec
+        leaves = (
+            spec.kv_cache_specs.values()
+            if isinstance(spec, UniformTypeKVCacheSpecs)
+            else (spec,)
+        )
+        for leaf in leaves:
+            mgr_cls = KVCacheSpecRegistry.get_manager_class(leaf)
+            if bs > unit:
+                if mgr_cls is not FullAttentionManager:
+                    return None
+                has_sub_block_full = True
+            elif bs == unit:
+                if mgr_cls not in (FullAttentionManager, SlidingWindowManager):
+                    return None
+            else:
+                return None
+
+    return unit if has_sub_block_full else None
 
 
 def _patch_vllm_dcp_fine_prefix_hits() -> None:
@@ -1462,6 +1588,7 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
     """
     import functools
     import inspect
+    import math
     import sys
 
     from vllm.v1.core import kv_cache_coordinator, kv_cache_utils
@@ -1497,13 +1624,23 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
                         vllm_config.cache_config.prefix_match_unit = orig_unit
                 return previous_resolve(kv_cache_config, vllm_config)
             dcp = vllm_config.parallel_config.decode_context_parallel_size
-            scheduler_block_size = vllm_config.cache_config.block_size * dcp
+            groups = kv_cache_config.kv_cache_groups
+            if len(groups) == 1:
+                scheduler_block_size = vllm_config.cache_config.block_size * dcp
+            else:
+                scheduler_block_size = math.lcm(
+                    *(
+                        _resolve_dcp_group_block_size(g.kv_cache_spec, dcp)
+                        for g in groups
+                    )
+                )
             logger.info(
                 "DCP fine-grained prefix hits: scheduler_block_size=%d "
-                "hash_block_size=%d (dcp=%d)",
+                "hash_block_size=%d (dcp=%d, groups=%d)",
                 scheduler_block_size,
                 unit,
                 dcp,
+                len(groups),
             )
             return scheduler_block_size, unit
 
@@ -1526,91 +1663,179 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
     # patch owns) so a hash finer than the manager block is accepted only in
     # the DCP single-group case; otherwise the upstream __init__ runs as-is.
     cls = kv_cache_coordinator.UnitaryKVCacheCoordinator
-    if getattr(cls, "_tpu_dcp_fine_prefix_patch", False):
-        return
-    original_init = cls.__init__
-    original_find = cls.find_longest_cache_hit
-    base_init = kv_cache_coordinator.KVCacheCoordinator.__init__
-    # Bind by name instead of restating upstream's parameter list, so a new
-    # upstream parameter is forwarded rather than breaking this wrapper.
-    init_signature = inspect.signature(original_init)
+    patched_any = False
+    if not getattr(cls, "_tpu_dcp_fine_prefix_patch", False):
+        original_init = cls.__init__
+        original_find = cls.find_longest_cache_hit
+        base_init = kv_cache_coordinator.KVCacheCoordinator.__init__
+        # Bind by name instead of restating upstream's parameter list, so a new
+        # upstream parameter is forwarded rather than breaking this wrapper.
+        init_signature = inspect.signature(original_init)
 
-    @functools.wraps(original_init)
-    def __init__(self, *args, **kwargs):
-        bound = init_signature.bind(self, *args, **kwargs)
-        bound.apply_defaults()
-        init_args = dict(bound.arguments)
-        del init_args["self"]
-        kv_cache_config = init_args["kv_cache_config"]
-        hash_block_size = init_args["hash_block_size"]
-        num_prefill_lookahead = init_args.get("num_prefill_lookahead", 0)
-        fine = (
-            init_args["enable_caching"]
-            and init_args["dcp_world_size"] > 1
-            and init_args["pcp_world_size"] == 1
-            and len(kv_cache_config.kv_cache_groups) == 1
-            and hash_block_size < init_args["scheduler_block_size"]
-        )
-        if not fine:
-            original_init(self, *args, **kwargs)
-            return
-        # Upstream's __init__ forwards all of its arguments to the base
-        # __init__, then sets the attributes below. Mirror that minus its
-        # hash_block_size == block_size assert.
-        base_init(self, **init_args)
-        manager = self.single_type_managers[0]
-        self.kv_cache_spec = kv_cache_config.kv_cache_groups[0].kv_cache_spec
-        self.dcp_world_size = manager.dcp_world_size
-        self.pcp_world_size = init_args["pcp_world_size"]
-        self.block_size = manager.block_size
-        self.hash_block_size = hash_block_size
-        manager.use_eagle = 0 in self.drop_eagle_group_ids
-        if not type(manager).supports_fine_grained_hash_lookup:
-            raise ValueError(
-                f"{type(manager).__name__} does not support prefix hits finer "
-                "than its block; unset --prefix-match-unit."
+        @functools.wraps(original_init)
+        def __init__(self, *args, **kwargs):
+            bound = init_signature.bind(self, *args, **kwargs)
+            bound.apply_defaults()
+            init_args = dict(bound.arguments)
+            del init_args["self"]
+            kv_cache_config = init_args["kv_cache_config"]
+            hash_block_size = init_args["hash_block_size"]
+            num_prefill_lookahead = init_args.get("num_prefill_lookahead", 0)
+            fine = (
+                init_args["enable_caching"]
+                and init_args["dcp_world_size"] > 1
+                and init_args["pcp_world_size"] == 1
+                and len(kv_cache_config.kv_cache_groups) == 1
+                and hash_block_size < init_args["scheduler_block_size"]
             )
-        if self.block_size % hash_block_size != 0:
-            raise ValueError(
-                f"prefix_match_unit={hash_block_size} must divide the DCP "
-                f"manager block size {self.block_size}."
-            )
-        # EAGLE/MTP drops one hash unit (not a whole block) from each hit; it
-        # must still cover the multi-module prefill lookahead.
-        if self.drop_eagle_group_ids and hash_block_size < num_prefill_lookahead:
-            raise ValueError(
-                f"prefix_match_unit={hash_block_size} must be >= "
-                f"num_speculative_tokens={num_prefill_lookahead}."
-            )
-        self.enable_partial_hash_hits = True
-        # Lets cache_blocks' reachability mask and the partial-tail entry use
-        # hash-unit boundaries.
-        manager.cache_hit_alignment_tokens = hash_block_size
+            if not fine:
+                original_init(self, *args, **kwargs)
+                return
+            # Upstream's __init__ forwards all of its arguments to the base
+            # __init__, then sets the attributes below. Mirror that minus its
+            # hash_block_size == block_size assert.
+            base_init(self, **init_args)
+            manager = self.single_type_managers[0]
+            self.kv_cache_spec = kv_cache_config.kv_cache_groups[0].kv_cache_spec
+            self.dcp_world_size = manager.dcp_world_size
+            self.pcp_world_size = init_args["pcp_world_size"]
+            self.block_size = manager.block_size
+            self.hash_block_size = hash_block_size
+            manager.use_eagle = 0 in self.drop_eagle_group_ids
+            if not type(manager).supports_fine_grained_hash_lookup:
+                raise ValueError(
+                    f"{type(manager).__name__} does not support prefix hits finer "
+                    "than its block; unset --prefix-match-unit."
+                )
+            if self.block_size % hash_block_size != 0:
+                raise ValueError(
+                    f"prefix_match_unit={hash_block_size} must divide the DCP "
+                    f"manager block size {self.block_size}."
+                )
+            # EAGLE/MTP drops one hash unit (not a whole block) from each hit; it
+            # must still cover the multi-module prefill lookahead.
+            if self.drop_eagle_group_ids and hash_block_size < num_prefill_lookahead:
+                raise ValueError(
+                    f"prefix_match_unit={hash_block_size} must be >= "
+                    f"num_speculative_tokens={num_prefill_lookahead}."
+                )
+            self.enable_partial_hash_hits = True
+            # Lets cache_blocks' reachability mask and the partial-tail entry use
+            # hash-unit boundaries.
+            manager.cache_hit_alignment_tokens = hash_block_size
 
-    @functools.wraps(original_find)
-    def find_longest_cache_hit(self, block_hashes, max_cache_hit_length):
-        if not self.enable_partial_hash_hits:
-            return original_find(self, block_hashes, max_cache_hit_length)
-        # Same as upstream but aligned to the hash unit, which switches
-        # FullAttentionManager to its fine-grained probe; a hit ending inside
-        # a block is then CoW-copied by the manager on allocation.
-        hit_blocks, hit_length = self.single_type_managers[0].find_longest_cache_hit(
-            block_hashes=block_hashes,
-            max_length=max_cache_hit_length,
-            kv_cache_group_ids=[0],
-            block_pool=self.block_pool,
-            kv_cache_spec=self.kv_cache_spec,
-            drop_eagle_block=0 in self.drop_eagle_group_ids,
-            alignment_tokens=self.hash_block_size,
-            dcp_world_size=self.dcp_world_size,
-            pcp_world_size=self.pcp_world_size,
-        )
-        return hit_blocks, hit_length, 0
+        @functools.wraps(original_find)
+        def find_longest_cache_hit(self, block_hashes, max_cache_hit_length):
+            if not self.enable_partial_hash_hits:
+                return original_find(self, block_hashes, max_cache_hit_length)
+            # Same as upstream but aligned to the hash unit, which switches
+            # FullAttentionManager to its fine-grained probe; a hit ending inside
+            # a block is then CoW-copied by the manager on allocation.
+            hit_blocks, hit_length = self.single_type_managers[0].find_longest_cache_hit(
+                block_hashes=block_hashes,
+                max_length=max_cache_hit_length,
+                kv_cache_group_ids=[0],
+                block_pool=self.block_pool,
+                kv_cache_spec=self.kv_cache_spec,
+                drop_eagle_block=0 in self.drop_eagle_group_ids,
+                alignment_tokens=self.hash_block_size,
+                dcp_world_size=self.dcp_world_size,
+                pcp_world_size=self.pcp_world_size,
+            )
+            return hit_blocks, hit_length, 0
 
-    cls.__init__ = __init__
-    cls.find_longest_cache_hit = find_longest_cache_hit
-    cls._tpu_dcp_fine_prefix_patch = True
-    logger.info("Applied TPU patch: DCP single-group fine-grained prefix hits.")
+        cls.__init__ = __init__
+        cls.find_longest_cache_hit = find_longest_cache_hit
+        cls._tpu_dcp_fine_prefix_patch = True
+        patched_any = True
+
+    # (3) Hybrid coordinator (opt-in via TPU_DCP_HYBRID_FINE_PREFIX_HITS=1).
+    # Upstream HybridKVCacheCoordinator already implements fine-grained probes,
+    # CoW tail redirects, and alignment-aware SWA lookups whenever
+    # `self.enable_partial_hash_hits` is True, but `partial_hash_hits_enabled`
+    # only activates it when a Mamba "align" group is present. Enable it for
+    # pure-attention hybrid DCP layouts (e.g. NoPE DCP=2 block=1024 + SWA/draft
+    # DCP=1 block=512) when explicitly opted in.
+    hybrid_cls = kv_cache_coordinator.HybridKVCacheCoordinator
+    if not getattr(hybrid_cls, "_tpu_dcp_fine_prefix_patch", False):
+        orig_hybrid_init = hybrid_cls.__init__
+        hybrid_sig = inspect.signature(orig_hybrid_init)
+
+        @functools.wraps(orig_hybrid_init)
+        def _hybrid_init(self, *args, **kwargs):
+            orig_hybrid_init(self, *args, **kwargs)
+            if self.enable_partial_hash_hits or not _parse_dcp_hybrid_fine_prefix_hits():
+                return
+            bound = hybrid_sig.bind(self, *args, **kwargs)
+            bound.apply_defaults()
+            init_args = bound.arguments
+            if (
+                not init_args.get("allow_partial_hash_hits", True)
+                or not init_args.get("enable_caching", False)
+                or init_args.get("dcp_world_size", 1) <= 1
+                or init_args.get("pcp_world_size", 1) != 1
+            ):
+                return
+            hash_bs = self.hash_block_size
+            sched_bs = self.scheduler_block_size
+            if hash_bs <= 0 or hash_bs >= sched_bs or sched_bs % hash_bs != 0:
+                return
+            from vllm.v1.core.single_type_kv_cache_manager import (
+                FullAttentionManager,
+                MambaManager,
+                SlidingWindowManager,
+            )
+
+            if any(isinstance(m, MambaManager) for m in self.single_type_managers):
+                return
+            has_sub_block_full = False
+            for mgr, group in zip(
+                self.single_type_managers,
+                self.kv_cache_config.kv_cache_groups,
+            ):
+                if not getattr(group.kv_cache_spec, "prefix_cacheable", True):
+                    continue
+                if mgr.block_size > hash_bs:
+                    if not (
+                        isinstance(mgr, FullAttentionManager)
+                        and type(mgr).supports_fine_grained_hash_lookup
+                        and mgr.block_size % hash_bs == 0
+                    ):
+                        return
+                    has_sub_block_full = True
+                elif mgr.block_size == hash_bs:
+                    if not isinstance(
+                        mgr, (FullAttentionManager, SlidingWindowManager)
+                    ):
+                        return
+                else:
+                    return
+            if not has_sub_block_full:
+                return
+            num_prefill_lookahead = init_args.get("num_prefill_lookahead", 0)
+            if self.drop_eagle_group_ids and hash_bs < num_prefill_lookahead:
+                raise ValueError(
+                    f"prefix_match_unit={hash_bs} must be >= "
+                    f"num_speculative_tokens={num_prefill_lookahead}."
+                )
+            self.enable_partial_hash_hits = True
+            alignment = self._cache_hit_alignment_tokens
+            for mgr in self.single_type_managers:
+                mgr.cache_hit_alignment_tokens = alignment
+            logger.info(
+                "DCP hybrid fine-grained prefix hits enabled: "
+                "scheduler_block_size=%d alignment_tokens=%d groups=%d",
+                sched_bs,
+                alignment,
+                len(self.single_type_managers),
+            )
+
+        hybrid_cls.__init__ = _hybrid_init
+        hybrid_cls._tpu_dcp_fine_prefix_patch = True
+        patched_any = True
+
+    if patched_any:
+        logger.info("Applied TPU patch: DCP fine-grained prefix hits.")
 
 
 def _patch_vllm_merge_multimodal_embeddings() -> None:

@@ -2690,7 +2690,10 @@ class TPUModelRunner(GPUModelRunner):
     def _dense_kv_copy_pool_sets(self) -> dict[int, list[torch.Tensor]]:
         """Group the unique per-layer caches by manager-block split.
 
-        ``kv_caches`` may alias one tensor under several layers (shared KV).
+        ``kv_caches`` may alias one tensor under several layers (shared KV or
+        pure-attention HMA region sharing). When block-major layout is active,
+        ``_kv_cache_bundle`` is the single canonical contiguous backing tensor
+        so we copy it directly instead of its per-layer strided views.
         A manager block spans ``split = dim0 // num_blocks`` consecutive
         kernel blocks (under DCP, the rank-local slice of the logical block;
         every rank copies its own slice under the same block ids). The MLA
@@ -2698,6 +2701,13 @@ class TPUModelRunner(GPUModelRunner):
         """
         assert self.kv_cache_config is not None
         num_blocks = self.kv_cache_config.num_blocks
+        bundle = getattr(self, "_kv_cache_bundle", None)
+        if bundle is not None:
+            assert bundle.shape[0] % num_blocks == 0, (
+                f"KV cache bundle dim 0 ({bundle.shape[0]}) is not a multiple of "
+                f"num_blocks ({num_blocks})"
+            )
+            return {bundle.shape[0] // num_blocks: [bundle]}
         pool_sets: dict[int, list[torch.Tensor]] = {}
         seen: set[int] = set()
         for cache in self.kv_caches:
@@ -2745,11 +2755,31 @@ class TPUModelRunner(GPUModelRunner):
         if not self._dense_kv_copy_supported():
             return
         pool_sets = self._dense_kv_copy_pool_sets()
-        # At most one CoW pair per newly scheduled request per step.
+        # At most one CoW pair per newly scheduled request per full-attention
+        # KV cache group (1 for single-group MLA, N_full for hybrid HMA).
+        from vllm.v1.kv_cache_interface import (
+            FullAttentionSpec,
+            UniformTypeKVCacheSpecs,
+        )
+
+        def _is_full_attn_group(spec) -> bool:
+            if isinstance(spec, FullAttentionSpec):
+                return True
+            if isinstance(spec, UniformTypeKVCacheSpecs):
+                return any(
+                    isinstance(leaf, FullAttentionSpec)
+                    for leaf in spec.kv_cache_specs.values()
+                )
+            return False
+
+        groups = getattr(self.kv_cache_config, "kv_cache_groups", ())
+        num_copy_groups = max(
+            1, sum(1 for g in groups if _is_full_attn_group(g.kv_cache_spec))
+        )
         with self._precompile_timed("dense KV CoW copies"):
             for split, pools in pool_sets.items():
                 synchronize_tensors(pools)
-                limit = self._bucket_len(self.max_num_reqs * split)
+                limit = self._bucket_len(self.max_num_reqs * num_copy_groups * split)
                 n = 8
                 while n <= limit:
                     src = torch.zeros(n, dtype=torch.int32).to(self.device)
