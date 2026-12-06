@@ -4732,6 +4732,21 @@ def test_ergo_split_shared_async_ar_and_sp_shared_async_rs(monkeypatch):
     assert hierrs_fp32 == [(t_prefill, hidden)]
     assert torch.allclose(ssp_f32.float(), ssp_off.float(), atol=1e-2, rtol=1e-2)
 
+    # 4. Decode ERGO_SPLIT_SHARED_ASYNC_AR=fp32 promotes 3D async AR to float32 and returns bf16.
+    ar_calls: list[tuple[tuple[int, ...], torch.dtype]] = []
+    monkeypatch.setattr(
+        ergo_model,
+        "tensor_model_parallel_all_reduce",
+        lambda t: ar_calls.append((tuple(t.shape), t.dtype)) or (t * tp_size),
+    )
+    moe_ar_fp32 = _make_stub_moe(split_async_ar=True, sp_async_rs=False, hierrs_calls=[], direct_calls=[])
+    moe_ar_fp32._split_shared_async_ar_mode = "fp32"
+    x_dec = torch.randn(180, hidden, generator=gen, dtype=torch.bfloat16)
+    ar_out = moe_ar_fp32._tp_all_reduce_async(x_dec)
+    assert ar_calls == [((1, 180, hidden), torch.float32)]
+    assert ar_out.shape == x_dec.shape and ar_out.dtype == torch.bfloat16
+    assert torch.allclose(ar_out.float(), (x_dec.float() * tp_size), atol=1e-2, rtol=1e-2)
+
 
 def test_ergo_sparse_row_hbm_out_budget_and_bit_exact(monkeypatch):
     """Verify ERGO_VMEM_MOE_SPARSE_ROW_HBM_OUT fits T=512..720 in 54.4 MiB VMEM

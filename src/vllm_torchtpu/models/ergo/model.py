@@ -771,9 +771,16 @@ class ErgoMoE(nn.Module):
         self._pack_tp_ar_max_tokens = int(
             os.environ.get("ERGO_PACK_TP_AR_MAX_TOKENS", "288")
         )
-        self._split_shared_async_ar = _env_bool(
-            "ERGO_SPLIT_SHARED_ASYNC_AR", False
+        _split_ar_raw = (
+            os.environ.get("ERGO_SPLIT_SHARED_ASYNC_AR", "0").strip().lower()
         )
+        if _split_ar_raw in ("", "0", "false", "no", "off"):
+            self._split_shared_async_ar_mode = "off"
+        elif _split_ar_raw in ("fp32", "float32", "f32"):
+            self._split_shared_async_ar_mode = "fp32"
+        else:
+            self._split_shared_async_ar_mode = "bf16"
+        self._split_shared_async_ar = self._split_shared_async_ar_mode != "off"
         _sp_rs_raw = (
             os.environ.get("ERGO_SP_SHARED_ASYNC_RS", "0").strip().lower()
         )
@@ -945,12 +952,27 @@ class ErgoMoE(nn.Module):
     def _tp_all_reduce_async(self, tensor: torch.Tensor) -> torch.Tensor:
         """TP all-reduce via native async XLA collective so XLA can overlap it
         behind routed MoE compute instead of running synchronous Pallas
-        ``small_all_reduce`` / ``_direct_tp_ar``."""
+        ``small_all_reduce`` / ``_direct_tp_ar``.
+
+        When ``ERGO_SPLIT_SHARED_ASYNC_AR=fp32``, promotes the reduction to
+        FP32 (matching ``small_all_reduce``'s FP32 accumulator) before casting
+        back to ``tensor.dtype``.
+        """
         # A 3D view [1, T, H] bypasses small_all_reduce_op._fits (dim == 2)
         # with identical physical TPU tiling (minor dims T, H) and zero copy.
-        out = tensor_model_parallel_all_reduce(
-            tensor.unsqueeze(0).contiguous()
-        ).squeeze(0)
+        mode = getattr(self, "_split_shared_async_ar_mode", "bf16")
+        if mode == "fp32":
+            out = (
+                tensor_model_parallel_all_reduce(
+                    tensor.float().unsqueeze(0).contiguous()
+                )
+                .squeeze(0)
+                .to(tensor.dtype)
+            )
+        else:
+            out = tensor_model_parallel_all_reduce(
+                tensor.unsqueeze(0).contiguous()
+            ).squeeze(0)
         return small_all_reduce_op.retain(out)
 
     def _record_expert_hist(self, weights: torch.Tensor, ids: torch.Tensor) -> None:
