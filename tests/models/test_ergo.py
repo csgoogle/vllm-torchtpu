@@ -4715,8 +4715,10 @@ def test_ergo_sparse_row_hbm_out_budget_and_bit_exact(monkeypatch):
 
     for mode in ("auto", "1"):
         monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_HBM_OUT_RAW", mode)
-        for t in (432, 512, 540, 576, 640, 648, 720):
+        for t in (432, 512, 540, 576, 640, 648):
             assert _can(t) is True, f"mode={mode} T={t} should fit VMEM"
+        # T=720 hits CompileTimeScopedVmemOom on TPU v7x silicon -> must fall back.
+        assert _can(720) is False
 
     # 2. 0-ULP bit-exact CPU interpret parity on non-m_tile-multiple T=40 (m=48, m_tile=32 -> tail 16)
     #    and empty-routing batch (_run_empty).

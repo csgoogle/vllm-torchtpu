@@ -2872,7 +2872,14 @@ def can_use_ergo_small_batch_vmem_moe(
             + m_tile * m_p_pad * 2
         )
         hbm_mode = _ergo_sparse_row_hbm_out_mode()
-        row_bytes = row_bytes_resident if hbm_mode == "off" else row_bytes_hbm_out
+        # Mosaic needs ~2 MiB extra internal scratch for the HBM-streamed variant:
+        # on TPU v7x T=648 (estimate 51.0 MiB) compiles, T=720 (53.0 MiB) hits
+        # CompileTimeScopedVmemOom, so budget the HBM path with 2 MiB more headroom.
+        row_bytes = (
+            row_bytes_resident
+            if hbm_mode == "off"
+            else row_bytes_hbm_out + 2 * 1024 * 1024
+        )
     else:
         row_bytes = m_pad * (h * 12) + m_pad * 128 * 4
     e_norm_pad = max(8, -(-e // 8) * 8)
