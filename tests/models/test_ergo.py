@@ -4809,3 +4809,52 @@ def test_ergo_sparse_row_hbm_out_budget_and_bit_exact(monkeypatch):
             x, w1, w2, s1, s2, w_in, ids, ns, 1e-6, interpret=True
         )
         assert bool(jnp.array_equal(out_res, out_hbm)), "HBM-out sparse-row must be 0-ULP bit-exact!"
+
+
+def test_ergo_shared_expert_w8a16_opt_in(monkeypatch):
+    """ERGO_SHARED_EXPERT_W8A16 is strictly default-OFF, gated on N_local <= 512,
+    and raises only shared_up_proj / shared_down_proj w8a16_max_rows."""
+    import types
+
+    from vllm_torchtpu.models.ergo.layers import maybe_enable_shared_expert_w8a16
+
+    def _mk_proj(rows: int = 216):
+        return types.SimpleNamespace(
+            quant_method=types.SimpleNamespace(w8a16_max_rows=rows)
+        )
+
+    # 1. Default OFF (unset or "0") leaves w8a16_max_rows untouched.
+    monkeypatch.delenv("ERGO_SHARED_EXPERT_W8A16", raising=False)
+    up, dn = _mk_proj(216), _mk_proj(216)
+    assert maybe_enable_shared_expert_w8a16(up, dn, local_intermediate_size=512) == 0
+    assert up.quant_method.w8a16_max_rows == 216
+    assert dn.quant_method.w8a16_max_rows == 216
+
+    # 2. Enabled ("1") with N_local=512 (8c TP=16) raises both to 4096.
+    monkeypatch.setenv("ERGO_SHARED_EXPERT_W8A16", "1")
+    up, dn, other = _mk_proj(216), _mk_proj(216), _mk_proj(216)
+    assert maybe_enable_shared_expert_w8a16(up, dn, local_intermediate_size=512) == 4096
+    assert up.quant_method.w8a16_max_rows == 4096
+    assert dn.quant_method.w8a16_max_rows == 4096
+    assert other.quant_method.w8a16_max_rows == 216
+
+    # 3. Gated OFF on 4C TP=8 (N_local=1024 > 512).
+    up, dn = _mk_proj(216), _mk_proj(216)
+    assert maybe_enable_shared_expert_w8a16(up, dn, local_intermediate_size=1024) == 0
+    assert up.quant_method.w8a16_max_rows == 216
+    assert dn.quant_method.w8a16_max_rows == 216
+
+    # 4. Explicit positive integer overrides default 4096 and never lowers higher existing value.
+    up, dn = _mk_proj(8192), _mk_proj(216)
+    assert (
+        maybe_enable_shared_expert_w8a16(
+            up, dn, local_intermediate_size=256, env_val="4096"
+        )
+        == 8192
+    )
+    assert up.quant_method.w8a16_max_rows == 8192
+    assert dn.quant_method.w8a16_max_rows == 4096
+
+    # 5. Gracefully skips unquantized layers (quant_method=None).
+    no_qm = types.SimpleNamespace(quant_method=None)
+    assert maybe_enable_shared_expert_w8a16(no_qm, no_qm, local_intermediate_size=512) == 0

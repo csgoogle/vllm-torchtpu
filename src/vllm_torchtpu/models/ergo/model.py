@@ -116,6 +116,7 @@ from .layers import (
     ErgoSPHierReduceScatter,
     ergo_post_expert_finalize,
     ergo_residual_norm,
+    maybe_enable_shared_expert_w8a16,
     pack_ergo_dp_moe_inputs,
     pack_ergo_dp_moe_inputs_fp8,
     replicate_ergo_moe_weights_over_ep,
@@ -791,6 +792,11 @@ class ErgoMoE(nn.Module):
             quant_config=linear_quant_config,
             reduce_results=not (self._pack_tp_ar or self._pack_tp_rows_ar),
             prefix=f"{prefix}.shared_down_proj",
+        )
+        maybe_enable_shared_expert_w8a16(
+            self.shared_up_proj,
+            self.shared_down_proj,
+            local_intermediate_size=config.shared_intermediate_size // max(1, self.tp_size),
         )
         self.shared_expert_output_norm = ErgoNormScale(hidden_size)
 

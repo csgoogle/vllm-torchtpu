@@ -1846,3 +1846,59 @@ def replicate_ergo_moe_weights_over_ep(
         _replicate_param(moe.expert_output_norm, "scale", "norm")
 
     return (time.perf_counter() - t0) * 1000.0
+
+
+def maybe_enable_shared_expert_w8a16(
+    shared_up_proj: nn.Module,
+    shared_down_proj: nn.Module,
+    *,
+    local_intermediate_size: int,
+    env_val: str | None = None,
+) -> int:
+    """Opt-in W8A16 override for narrow TP-sharded Ergo shared-expert linears.
+
+    When ``ERGO_SHARED_EXPERT_W8A16`` is enabled (default ``0`` = OFF) and
+    ``local_intermediate_size <= 512`` (e.g. ``shared_intermediate_size=8192``
+    at ``TP >= 16``), raises ``w8a16_max_rows`` on ``shared_up_proj`` and
+    ``shared_down_proj``'s per-layer ``quant_method`` so prefill buckets use
+    higher-precision BF16 activations (avoiding the 2-pass per-token FP8
+    quantization HBM traffic on narrow ``N <= 512`` / ``K <= 512`` matmuls).
+    Accepts ``"1"``/``"true"`` (sets ``max_rows=4096``) or an explicit positive
+    integer (e.g. ``"8192"``). Returns the applied ``w8a16_max_rows`` (0 if
+    inactive).
+    """
+    raw = (
+        os.environ.get("ERGO_SHARED_EXPERT_W8A16", "0")
+        if env_val is None
+        else env_val
+    ).strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return 0
+    if raw in ("1", "true", "yes", "on"):
+        target_rows = 4096
+    else:
+        try:
+            target_rows = int(raw)
+        except ValueError:
+            return 0
+    if target_rows <= 0 or local_intermediate_size > 512:
+        return 0
+
+    applied = 0
+    for proj in (shared_up_proj, shared_down_proj):
+        qm = getattr(proj, "quant_method", None)
+        if qm is not None and hasattr(qm, "w8a16_max_rows"):
+            new_val = max(int(getattr(qm, "w8a16_max_rows", 0) or 0), target_rows)
+            qm.w8a16_max_rows = new_val
+            applied = max(applied, new_val)
+
+    if applied > 0:
+        from vllm_torchtpu.logger import init_logger
+
+        init_logger(__name__).info_once(
+            "ERGO_SHARED_EXPERT_W8A16 armed: shared_up/shared_down "
+            "w8a16_max_rows=%d (local_intermediate_size=%d)",
+            applied,
+            local_intermediate_size,
+        )
+    return applied
