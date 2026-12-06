@@ -20,6 +20,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -106,6 +107,7 @@ class _DecodeRouter:
         self._session_misses = 0
         self._log_interval_s = log_interval_s
         self._next_log = time.monotonic() + log_interval_s
+        self.extra_stats = ""
 
     def _pick_least_loaded(self) -> int:
         low = min(self.inflight)
@@ -115,6 +117,13 @@ class _DecodeRouter:
             if self.inflight[idx] == low:
                 return idx
         return 0
+
+    def peek(self, session_key: str | None) -> int | None:
+        """The decode replica a sticky session is pinned to, without
+        counting a dispatch, or None."""
+        if self.policy != "sticky_session" or not session_key:
+            return None
+        return self._session_map.get(session_key)
 
     def acquire(self, session_key: str | None = None) -> int:
         if self.policy == "sticky_session":
@@ -155,7 +164,7 @@ class _DecodeRouter:
             print(
                 f"PERF PROXY decode_routing policy={self.policy} "
                 f"dispatched={self.dispatched} inflight={self.inflight}"
-                f"{sticky_info}",
+                f"{sticky_info}{self.extra_stats}",
                 flush=True,
             )
 
@@ -197,6 +206,204 @@ def _extract_decode_session_key(
         ).hexdigest()
         return f"msg:{digest}"
     return None
+
+
+# Request fields besides the prompt that change the rendered prompt; part of
+# the prefix fingerprint so a change to any of them never counts as a
+# continuation.
+_RENDER_KEYS = (
+    "model",
+    "tools",
+    "functions",
+    "documents",
+    "chat_template",
+    "chat_template_kwargs",
+    "add_generation_prompt",
+    "continue_final_message",
+    "add_special_tokens",
+)
+
+
+def _prompt_items(req_data: dict[str, Any]) -> tuple[str, Any] | None:
+    messages = req_data.get("messages")
+    if isinstance(messages, list) and messages:
+        return "msg", messages
+    prompt = req_data.get("prompt")
+    if isinstance(prompt, list) and prompt and all(type(t) is int for t in prompt):
+        return "tok", prompt
+    if isinstance(prompt, str) and prompt:
+        return "str", prompt
+    return None
+
+
+def _prefix_digest(req_data: dict[str, Any], kind: str, items: Any, k: int) -> str:
+    h = hashlib.blake2b(digest_size=16)
+    h.update(
+        json.dumps(
+            {key: req_data.get(key) for key in _RENDER_KEYS},
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode("utf-8", errors="ignore")
+    )
+    h.update(kind.encode())
+    if kind == "str":
+        h.update(items[:k].encode("utf-8", errors="ignore"))
+    else:
+        h.update(
+            json.dumps(
+                items[:k], sort_keys=True, separators=(",", ":"), default=str
+            ).encode("utf-8", errors="ignore")
+        )
+    return h.hexdigest()
+
+
+class _DirectDecodeTracker:
+    """Conditional disaggregation: skip the prefill hop for short continuations.
+
+    For a sticky session whose previous request went to decode replica d, a
+    new request that extends that request's prompt exactly (same render
+    fields, same leading messages / prompt prefix) by at most the configured
+    delta is sent straight to d with no kv_transfer_params. d prefills the
+    delta itself on top of its local prefix cache, which already holds the
+    previous prompt and its own generated tokens; the prefill replica would
+    otherwise re-prefill those generated tokens every turn.
+
+    Routing only: a decode engine serves a request without kv_transfer_params
+    as an ordinary local prefill (the Raiden consumer hooks no-op), and its
+    prefix cache matches by token hash, so a wrong guess costs a longer local
+    prefill on d, never a wrong result. The assistant reply right after the
+    previous prompt is not counted in the delta: d generated it.
+    """
+
+    _MAX_SESSIONS = 16384
+
+    def __init__(
+        self, max_delta_chars: int, max_delta_tokens: int, min_hit: float = 0.8
+    ):
+        self.max_delta_chars = max(0, int(max_delta_chars))
+        self.max_delta_tokens = max(0, int(max_delta_tokens))
+        self.min_hit = float(min_hit)
+        self._map: OrderedDict[str, tuple[str, int, str, int]] = OrderedDict()
+        # Sessions whose last direct turn hit less than min_hit of its prompt
+        # in the decode replica's prefix cache: back to P->D from then on.
+        self._blocked: OrderedDict[str, None] = OrderedDict()
+        self.direct_hits = 0
+        self.pd_routes = 0
+        self.prefix_misses = 0
+        self.over_threshold = 0
+        self.low_hit = 0
+        self.direct_prompt_tokens = 0
+        self.direct_cached_tokens = 0
+
+    @property
+    def enabled(self) -> bool:
+        return self.max_delta_chars > 0 or self.max_delta_tokens > 0
+
+    def observe_usage(
+        self,
+        session_key: str | None,
+        direct: bool,
+        prompt_tokens: int | None,
+        cached_tokens: int | None,
+    ) -> None:
+        """Feed back a finished request's usage; a direct turn that missed the
+        decode replica's prefix cache blocks the session from direct routing."""
+        if not direct or not session_key or not prompt_tokens or cached_tokens is None:
+            return
+        self.direct_prompt_tokens += int(prompt_tokens)
+        self.direct_cached_tokens += int(cached_tokens)
+        if cached_tokens < self.min_hit * prompt_tokens:
+            self.low_hit += 1
+            self._blocked[session_key] = None
+            if len(self._blocked) > self._MAX_SESSIONS:
+                self._blocked.popitem(last=False)
+
+    def match(
+        self, session_key: str | None, req_data: dict[str, Any], pinned: int | None
+    ) -> int | None:
+        """The decode replica to send this request to directly, or None to go
+        through prefill."""
+        if not self.enabled or not session_key or pinned is None:
+            return None
+        if session_key in self._blocked:
+            return None
+        entry = self._map.get(session_key)
+        found = _prompt_items(req_data)
+        if entry is None or found is None:
+            return None
+        kind, items = found
+        prev_kind, prev_len, prev_digest, prev_decode = entry
+        if (
+            kind != prev_kind
+            or prev_decode != pinned
+            or len(items) <= prev_len
+            or _prefix_digest(req_data, kind, items, prev_len) != prev_digest
+        ):
+            self.prefix_misses += 1
+            return None
+        if kind == "msg":
+            delta = items[prev_len:]
+            if delta and isinstance(delta[0], dict) and delta[0].get("role") == "assistant":
+                delta = delta[1:]
+            size = len(json.dumps(delta, separators=(",", ":"), default=str))
+            limit = self.max_delta_chars
+        elif kind == "str":
+            size, limit = len(items) - prev_len, self.max_delta_chars
+        else:
+            size, limit = len(items) - prev_len, self.max_delta_tokens
+        if limit <= 0 or size > limit:
+            self.over_threshold += 1
+            return None
+        return pinned
+
+    def record(
+        self, session_key: str | None, req_data: dict[str, Any], decode_idx: int
+    ) -> None:
+        if not self.enabled or not session_key:
+            return
+        found = _prompt_items(req_data)
+        if found is None:
+            self._map.pop(session_key, None)
+            return
+        kind, items = found
+        self._map[session_key] = (
+            kind,
+            len(items),
+            _prefix_digest(req_data, kind, items, len(items)),
+            decode_idx,
+        )
+        self._map.move_to_end(session_key)
+        if len(self._map) > self._MAX_SESSIONS:
+            self._map.popitem(last=False)
+
+    def stats(self) -> str:
+        hit = (
+            self.direct_cached_tokens / self.direct_prompt_tokens
+            if self.direct_prompt_tokens
+            else float("nan")
+        )
+        return (
+            f" direct_decode_hits={self.direct_hits} pd_routes={self.pd_routes}"
+            f" direct_prefix_misses={self.prefix_misses}"
+            f" direct_over_threshold={self.over_threshold}"
+            f" direct_low_hit={self.low_hit} direct_d_hit_rate={hit:.4f}"
+        )
+
+
+_USAGE_PROMPT_RE = re.compile(rb'"prompt_tokens"\s*:\s*(\d+)')
+_USAGE_CACHED_RE = re.compile(rb'"cached_tokens"\s*:\s*(\d+)')
+
+
+def _parse_usage(tail: bytes) -> tuple[int | None, int | None]:
+    """(prompt_tokens, cached_tokens) from the last usage object in ``tail``."""
+    idx = tail.rfind(b'"usage"')
+    if idx < 0:
+        return None, None
+    seg = tail[idx:]
+    p = _USAGE_PROMPT_RE.search(seg)
+    c = _USAGE_CACHED_RE.search(seg)
+    return (int(p.group(1)) if p else None), (int(c.group(1)) if c else None)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -424,11 +631,22 @@ async def lifespan(app: FastAPI):
         global_args.decode_routing,
         _proxy_latency_interval(),
     )
+    app.state.direct_tracker = _DirectDecodeTracker(
+        global_args.direct_decode_max_delta_chars,
+        global_args.direct_decode_max_delta_tokens,
+        global_args.direct_decode_min_hit,
+    )
+    if app.state.direct_tracker.enabled and global_args.decode_routing != (
+        "sticky_session"
+    ):
+        raise ValueError("--direct-decode-max-delta-* needs --decode-routing sticky_session")
 
     print(
         f"Initialized {len(app.state.prefill_clients)} prefill clients "
         f"and {len(app.state.decode_clients)} decode clients "
-        f"(decode routing: {global_args.decode_routing})."
+        f"(decode routing: {global_args.decode_routing}, direct decode: "
+        f"max_delta_chars={global_args.direct_decode_max_delta_chars} "
+        f"max_delta_tokens={global_args.direct_decode_max_delta_tokens})."
     )
 
     yield
@@ -477,6 +695,29 @@ def parse_args():
         help="How a request picks its decode instance once prefill returns: "
         "round_robin, least_loaded (fewest requests in flight here), or "
         "sticky_session (pin session/prompt-prefix key to one decode replica).",
+    )
+    parser.add_argument(
+        "--direct-decode-max-delta-chars",
+        type=int,
+        default=_env_int("PROXY_DIRECT_DECODE_MAX_DELTA_CHARS", 0),
+        help="Conditional disaggregation (needs sticky_session; 0 = off): send "
+        "a request straight to its session's decode replica, skipping prefill, "
+        "when it extends that session's previous prompt exactly by at most this "
+        "many serialized characters (messages / string prompts; the assistant "
+        "reply the decode replica generated is not counted).",
+    )
+    parser.add_argument(
+        "--direct-decode-max-delta-tokens",
+        type=int,
+        default=_env_int("PROXY_DIRECT_DECODE_MAX_DELTA_TOKENS", 0),
+        help="As --direct-decode-max-delta-chars, for token-id prompts.",
+    )
+    parser.add_argument(
+        "--direct-decode-min-hit",
+        type=float,
+        default=_env_float("PROXY_DIRECT_DECODE_MIN_HIT", 0.8),
+        help="A session whose direct turn reports usage cached_tokens below "
+        "this fraction of prompt_tokens goes back to prefill->decode.",
     )
 
     args = parser.parse_args()
@@ -630,6 +871,49 @@ async def stream_from_decode(
             raise
 
 
+async def _prefill_hop(
+    prefill_client_info: dict,
+    api: str,
+    req_data: dict,
+    request_id: str,
+    forwarded: dict,
+    t_request_recv_perf: float,
+) -> str:
+    """Runs the prefill hop and adds its kv_transfer_params to ``req_data``
+    in place; returns the uuid suffix for the PERF log lines."""
+    t_prefill_send = time.time()
+    t_prefill_send_perf = time.perf_counter()
+    print(
+        f"PERF PROXY prefill_send req_id={request_id} ts={t_prefill_send:.6f}",
+        flush=True,
+    )
+    response = await send_request_to_prefill(
+        prefill_client_info, api, req_data, request_id, forwarded
+    )
+    t_prefill_recv = time.time()
+    t_prefill_recv_perf = time.perf_counter()
+    prefill_ms = (t_prefill_recv_perf - t_prefill_send_perf) * 1000.0
+    _PROXY_LATENCY.record("prefill", prefill_ms)
+    _PROXY_LATENCY.record(
+        "prefill_from_req", (t_prefill_recv_perf - t_request_recv_perf) * 1000.0
+    )
+
+    # Extract the needed fields
+    response_json = response.json()
+    kv_transfer_params = response_json.get("kv_transfer_params", {})
+    kv_uuid = kv_transfer_params.get("uuid") if kv_transfer_params else None
+    kv_uuid_log = f" kv_uuid={kv_uuid}" if kv_uuid is not None else ""
+    print(
+        f"PERF PROXY prefill_recv req_id={request_id} ts={t_prefill_recv:.6f} "
+        f"dur_ms={prefill_ms:.2f}{kv_uuid_log}",
+        flush=True,
+    )
+
+    if kv_transfer_params:
+        req_data["kv_transfer_params"] = kv_transfer_params
+    return kv_uuid_log
+
+
 async def _handle_completions(api: str, request: Request):
     try:
         t_request_recv_perf = time.perf_counter()
@@ -657,46 +941,45 @@ async def _handle_completions(api: str, request: Request):
                 req_data, render_response.json()
             )
 
-        # Send request to prefill service
-        t_prefill_send = time.time()
-        t_prefill_send_perf = time.perf_counter()
-        print(
-            f"PERF PROXY prefill_send req_id={request_id} ts={t_prefill_send:.6f}",
-            flush=True,
-        )
-        response = await send_request_to_prefill(
-            prefill_client_info, api, req_data, request_id, forwarded
-        )
-        t_prefill_recv = time.time()
-        t_prefill_recv_perf = time.perf_counter()
-        prefill_ms = (t_prefill_recv_perf - t_prefill_send_perf) * 1000.0
-        _PROXY_LATENCY.record("prefill", prefill_ms)
-        _PROXY_LATENCY.record(
-            "prefill_from_req", (t_prefill_recv_perf - t_request_recv_perf) * 1000.0
-        )
-
-        # Extract the needed fields
-        response_json = response.json()
-        kv_transfer_params = response_json.get("kv_transfer_params", {})
-        kv_uuid = kv_transfer_params.get("uuid") if kv_transfer_params else None
-        kv_uuid_log = f" kv_uuid={kv_uuid}" if kv_uuid is not None else ""
-        print(
-            f"PERF PROXY prefill_recv req_id={request_id} ts={t_prefill_recv:.6f} "
-            f"dur_ms={prefill_ms:.2f}{kv_uuid_log}",
-            flush=True,
-        )
-
-        if kv_transfer_params:
-            req_data["kv_transfer_params"] = kv_transfer_params
-
-        # Pick the decode instance: round-robin, least loaded, or sticky session.
         router = request.app.state.decode_router
         session_key = (
             _extract_decode_session_key(request.headers, req_data)
             if router.policy == "sticky_session"
             else None
         )
+        tracker = request.app.state.direct_tracker
+        direct_idx = tracker.match(session_key, req_data, router.peek(session_key))
+        if direct_idx is not None:
+            # Conditional disaggregation: the session's decode replica holds
+            # the whole previous turn; it prefills this short delta itself.
+            tracker.direct_hits += 1
+            kv_uuid_log = " direct=1"
+            print(
+                f"PERF PROXY direct_decode req_id={request_id} "
+                f"decode={direct_idx} ts={time.time():.6f}",
+                flush=True,
+            )
+        else:
+            if tracker.enabled:
+                tracker.pd_routes += 1
+            kv_uuid_log = await _prefill_hop(
+                prefill_client_info, api, req_data, request_id, forwarded,
+                t_request_recv_perf,
+            )
+
+        # Pick the decode instance: round-robin, least loaded, or sticky session.
         decode_idx = router.acquire(session_key)
+        if direct_idx is not None and decode_idx != direct_idx:
+            # No await between peek() and acquire(), so the pin cannot move;
+            # guarded anyway because a direct request carries no KV handle and
+            # must land on the replica that holds its prefix.
+            router.release(decode_idx)
+            raise RuntimeError(
+                f"direct decode replica moved: {direct_idx} -> {decode_idx}"
+            )
+        tracker.record(session_key, req_data, decode_idx)
+        if tracker.enabled:
+            router.extra_stats = tracker.stats()
         decode_client_info = request.app.state.decode_clients[decode_idx]
         released = False
 
@@ -721,9 +1004,12 @@ async def _handle_completions(api: str, request: Request):
                     flush=True,
                 )
                 first = True
+                tail = b""
                 async for chunk in stream_from_decode(
                     decode_client_info, api, req_data, request_id, forwarded
                 ):
+                    if tracker.enabled:
+                        tail = (tail + chunk)[-8192:]
                     if first:
                         t_first = time.time()
                         t_first_perf = time.perf_counter()
@@ -740,6 +1026,11 @@ async def _handle_completions(api: str, request: Request):
                         )
                         first = False
                     yield chunk
+                if tracker.enabled:
+                    prompt_tokens, cached_tokens = _parse_usage(tail)
+                    tracker.observe_usage(
+                        session_key, direct_idx is not None, prompt_tokens, cached_tokens
+                    )
             finally:
                 release_decode()
 

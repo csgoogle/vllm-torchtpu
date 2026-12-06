@@ -844,6 +844,200 @@ def test_toy_proxy_sticky_session_routing():
     assert router._session_hits == 3 and router._session_misses == 3
 
 
+def _load_toy_proxy(name: str):
+    import importlib.util
+    from pathlib import Path
+
+    proxy_path = (
+        Path(__file__).resolve().parents[2] / "examples" / "disagg" / "toy_proxy_server.py"
+    )
+    spec = importlib.util.spec_from_file_location(name, proxy_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_toy_proxy_direct_decode_conditional_disagg():
+    mod = _load_toy_proxy("toy_proxy_server_direct_test")
+    router = mod._DecodeRouter(num_decodes=3, policy="sticky_session", log_interval_s=0)
+
+    # Default OFF: never routes direct.
+    off = mod._DirectDecodeTracker(0, 0)
+    assert not off.enabled
+    sys_msg = {"role": "system", "content": "You are a coding agent." * 50}
+    user1 = {"role": "user", "content": "Fix the bug in foo.py"}
+    t1 = {"model": "ergo", "tools": [{"name": "bash"}], "messages": [sys_msg, user1]}
+    key = mod._extract_decode_session_key({"x-session-id": "s1"}, t1)
+    off.record(key, t1, 0)
+    assert off.match(key, t1, 0) is None
+
+    tr = mod._DirectDecodeTracker(max_delta_chars=4096, max_delta_tokens=1024)
+    # Turn 1 (cold): no entry -> P->D; then pinned to d and recorded.
+    assert tr.match(key, t1, router.peek(key)) is None
+    d = router.acquire(key)
+    tr.record(key, t1, d)
+
+    # Turn 2: previous messages + the assistant reply D generated + a short
+    # tool result -> straight to d (assistant reply not counted).
+    asst = {"role": "assistant", "content": "x" * 20000}
+    tool_small = {"role": "tool", "content": "ok: 3 tests passed"}
+    t2 = dict(t1, messages=[sys_msg, user1, asst, tool_small])
+    assert tr.match(key, t2, router.peek(key)) == d
+    tr.record(key, t2, router.acquire(key))
+
+    # Turn 3: huge tool output -> over threshold -> P->D (P computes the delta,
+    # D's prefix-aware load merges it on top of its local cache).
+    tool_big = {"role": "tool", "content": "y" * 10000}
+    t3 = dict(t2, messages=t2["messages"] + [asst, tool_big])
+    assert tr.match(key, t3, router.peek(key)) is None
+    assert tr.over_threshold == 1
+    tr.record(key, t3, router.acquire(key))
+
+    # Edited history (context compaction) -> prefix mismatch -> P->D.
+    compacted = dict(t3, messages=[sys_msg, {"role": "user", "content": "summary"}, tool_small])
+    assert tr.match(key, compacted, router.peek(key)) is None
+    # Changed tool schema -> prefix mismatch even with identical messages.
+    t4 = dict(t3, messages=t3["messages"] + [asst, tool_small])
+    assert tr.match(key, dict(t4, tools=[{"name": "python"}]), router.peek(key)) is None
+    assert tr.prefix_misses == 2
+    # Identical retry (no extension) is not a continuation.
+    assert tr.match(key, t3, router.peek(key)) is None
+    # Session re-pinned to another replica -> never direct.
+    assert tr.match(key, t4, (d + 1) % 3) is None
+    # Proper continuation still goes direct.
+    assert tr.match(key, t4, router.peek(key)) == d
+    # Unknown session / no sticky pin -> P->D.
+    assert tr.match("hdr:other", t4, router.peek("hdr:other")) is None
+    assert tr.match(None, t4, None) is None
+
+    # Token-id prompts use the token threshold.
+    p1 = {"model": "ergo", "prompt": list(range(5000))}
+    tr.record("tok:s", p1, 1)
+    assert tr.match("tok:s", dict(p1, prompt=list(range(5800))), 1) == 1
+    assert tr.match("tok:s", dict(p1, prompt=list(range(6100))), 1) is None
+    bad = dict(p1, prompt=[7] + list(range(1, 5800)))
+    assert tr.match("tok:s", bad, 1) is None
+
+
+def test_toy_proxy_direct_decode_request_flow():
+    """End-to-end through _handle_completions with fake P/D clients: cold turn
+    goes P->D with kv_transfer_params, a short continuation goes straight to
+    the pinned D without them, a big delta goes back through P."""
+    import asyncio
+    import copy
+
+    mod = _load_toy_proxy("toy_proxy_server_direct_flow_test")
+    calls: list[tuple[str, str, dict]] = []
+    cached_next: list[int] = []
+
+    class _Resp:
+        def __init__(self, body):
+            self._body = body
+            self.status_code = 200
+
+        def json(self):
+            return self._body
+
+        def raise_for_status(self):
+            return None
+
+        async def aread(self):
+            return b""
+
+        async def aiter_bytes(self):
+            yield b'data: {"ok": true}\n\n'
+            cached = cached_next.pop(0) if cached_next else 990
+            yield (
+                b'data: {"choices":[],"usage":{"prompt_tokens":1000,'
+                b'"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":'
+                + str(cached).encode()
+                + b"}}}\n\ndata: [DONE]\n\n"
+            )
+
+    class _Stream:
+        def __init__(self, resp):
+            self._resp = resp
+
+        async def __aenter__(self):
+            return self._resp
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class _Client:
+        def __init__(self, name):
+            self.name = name
+
+        async def post(self, endpoint, json=None, headers=None):
+            calls.append((self.name, endpoint, copy.deepcopy(json)))
+            return _Resp({"kv_transfer_params": {"uuid": 42, "req_id": "p"}})
+
+        def stream(self, method, endpoint, json=None, headers=None):
+            calls.append((self.name, endpoint, copy.deepcopy(json)))
+            return _Stream(_Resp({}))
+
+    state = SimpleNamespace(
+        prefill_clients=[{"client": _Client("P"), "host": "p", "port": 1, "id": 0}],
+        decode_clients=[
+            {"client": _Client(f"D{i}"), "host": "d", "port": 2, "id": i}
+            for i in range(3)
+        ],
+        prefill_iterator=__import__("itertools").cycle([0]),
+        decode_router=mod._DecodeRouter(3, "sticky_session", 0),
+        direct_tracker=mod._DirectDecodeTracker(4096, 0),
+    )
+    app = SimpleNamespace(state=state)
+
+    class _Req:
+        def __init__(self, body):
+            self._body = body
+            self.app = app
+            self.headers = {"x-session-id": "sess"}
+
+        async def json(self):
+            return copy.deepcopy(self._body)
+
+    async def run(body):
+        resp = await mod._handle_completions("/v1/chat/completions", _Req(body))
+        async for _ in resp.body_iterator:
+            pass
+
+    sys_msg = {"role": "system", "content": "agent"}
+    t1 = {"model": "ergo", "stream": True, "messages": [sys_msg, {"role": "user", "content": "hi"}]}
+    asst = {"role": "assistant", "content": "z" * 3000}
+    t2 = dict(t1, messages=t1["messages"] + [asst, {"role": "tool", "content": "small"}])
+    t3 = dict(t2, messages=t2["messages"] + [asst, {"role": "tool", "content": "B" * 9000}])
+
+    asyncio.run(run(t1))
+    asyncio.run(run(t2))
+    asyncio.run(run(t3))
+    names = [c[0] for c in calls]
+    d = names[1]
+    assert names == ["P", d, d, "P", d]
+    assert calls[0][2]["max_tokens"] == 1
+    assert calls[1][2]["kv_transfer_params"]["uuid"] == 42
+    assert "kv_transfer_params" not in calls[2][2]  # direct: no KV handle
+    assert calls[2][2]["messages"] == t2["messages"]
+    assert calls[4][2]["kv_transfer_params"]["uuid"] == 42
+    tr = state.direct_tracker
+    assert (tr.direct_hits, tr.pd_routes, tr.over_threshold) == (1, 2, 1)
+    assert tr.low_hit == 0 and tr.direct_cached_tokens == 990
+
+    # A direct turn that misses D's prefix cache (usage cached 10%) sends the
+    # session back through P for its next short continuation.
+    t4 = dict(t3, messages=t3["messages"] + [asst, {"role": "tool", "content": "s"}])
+    t5 = dict(t4, messages=t4["messages"] + [asst, {"role": "tool", "content": "s"}])
+    cached_next.append(100)  # t4's direct turn reports a 10% D-side hit
+    asyncio.run(run(t4))
+    asyncio.run(run(t5))
+    names = [c[0] for c in calls]
+    assert names[5:] == [d, "P", d]
+    assert tr.low_hit == 1 and tr.direct_hits == 2
+    assert state.decode_router.inflight == [0, 0, 0]
+    assert "direct_low_hit=1" in tr.stats()
+
+
 def test_sol_multi_group_trim_window_pages_recycled_register_ahead_and_turn2_edges(
     monkeypatch,
 ):
