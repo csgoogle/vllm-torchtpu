@@ -4513,3 +4513,142 @@ def test_ergo_sparse_row_auto_tile_and_subtile(monkeypatch):
     assert gmm._should_use_ergo_sparse_row(18) is False
     assert gmm._should_use_ergo_sparse_row(72) is True
     assert gmm._resolve_ergo_vmem_moe_subtile(1024, use_sparse_row=True, m_tile=32) == 512
+
+
+def test_ergo_split_shared_async_ar_and_sp_shared_async_rs(monkeypatch):
+    """Verify ERGO_SPLIT_SHARED_ASYNC_AR=1 bypasses synchronous Pallas small_all_reduce
+    for split shared AR (via 3D [1, T, H] view + retain) while keeping routed on
+    _tp_all_reduce, and ERGO_SP_SHARED_ASYNC_RS=1 routes shared_partial to async XLA
+    reduce_scatter while keeping routed_full on sp_hierrs_tc (both 0-ULP exact)."""
+    torch = pytest.importorskip("torch")
+    from vllm_torchtpu.compilation import shape_variants
+    from vllm_torchtpu.distributed import small_all_reduce_op
+    from vllm_torchtpu.layers.adapter import dense_sequence_parallel
+    from vllm_torchtpu.models.ergo import model as ergo_model
+
+    hidden = 64
+    tp_size = 4
+    t_decode = 16
+    t_prefill = 16
+    shard_t = t_prefill // tp_size
+    gen = torch.Generator().manual_seed(77)
+
+    def _make_stub_moe(*, split_async_ar: bool, sp_async_rs: bool, hierrs_calls: list, direct_calls: list):
+        moe = ergo_model.ErgoMoE.__new__(ergo_model.ErgoMoE)
+        torch.nn.Module.__init__(moe)
+        moe._ep_ragged_a2a = None
+        moe.use_ep = True
+        moe.tp_size = tp_size
+        moe.dp_size = 1
+        moe.dp_group = None
+        moe.use_pack_collectives = True
+        moe.use_bf16_combine = True
+        moe.use_fused_expert_norm = True
+        moe.skip_padded_tokens = False
+        moe._pack_tp_ar = True
+        moe._pack_tp_ar_max_tokens = 8
+        moe._split_shared_async_ar = split_async_ar
+        moe._sp_shared_async_rs = sp_async_rs
+        moe._hist_counts = None
+        moe._hist_slot_map = None
+        moe.ep_num_replicas = 1
+        moe.ep_size = tp_size
+        moe.eps = 1e-6
+        moe.experts = torch.nn.Identity()
+        moe.expert_output_norm = torch.nn.Module()
+        moe.expert_output_norm.scale = torch.nn.Parameter(torch.ones(2, hidden), requires_grad=False)
+
+        class _DirectAR:
+            def __call__(self, t: torch.Tensor) -> torch.Tensor:
+                direct_calls.append(tuple(t.shape))
+                return t * tp_size
+
+        class _HierRS:
+            armed = True
+
+            def __call__(self, t: torch.Tensor) -> torch.Tensor:
+                hierrs_calls.append(tuple(t.shape))
+                return (t * tp_size)[: t.shape[0] // tp_size]
+
+        moe._direct_tp_ar = _DirectAR()
+        moe._sp_hierrs_tc = _HierRS()
+        moe.route = lambda x: (  # type: ignore[method-assign]
+            torch.ones(x.shape[0], 2, dtype=torch.float32),
+            torch.zeros(x.shape[0], 2, dtype=torch.int32),
+        )
+        moe._shared_expert = lambda x: (x * 0.5).to(x.dtype)  # type: ignore[method-assign]
+        return moe
+
+    monkeypatch.setattr(shape_variants, "can_branch_on_token_count", lambda: True)
+    monkeypatch.setattr(
+        ergo_model,
+        "_fused_expert_output",
+        lambda experts, x, w, ids, scale, eps, **kw: (x * 0.25).to(x.dtype),
+    )
+
+    ar_shapes: list[tuple[int, ...]] = []
+    retain_calls: list[tuple[int, ...]] = []
+    rs_shapes: list[tuple[int, ...]] = []
+
+    monkeypatch.setattr(
+        ergo_model,
+        "tensor_model_parallel_all_reduce",
+        lambda t: (ar_shapes.append(tuple(t.shape)) or (t * tp_size)),
+    )
+    monkeypatch.setattr(
+        small_all_reduce_op,
+        "retain",
+        lambda t: (retain_calls.append(tuple(t.shape)) or t),
+    )
+    monkeypatch.setattr(
+        ergo_model,
+        "tensor_model_parallel_reduce_scatter",
+        lambda t, dim=0: (rs_shapes.append(tuple(t.shape)) or (t * tp_size)[: t.shape[0] // tp_size]),
+    )
+    monkeypatch.setattr(
+        dense_sequence_parallel,
+        "all_gather_tokens",
+        lambda t, nt: t.repeat(tp_size, 1)[:nt],
+    )
+
+    # 1. Decode ERGO_SPLIT_SHARED_ASYNC_AR=0 vs 1
+    x_dec = torch.randn(t_decode, hidden, generator=gen, dtype=torch.bfloat16)
+    direct_off: list = []
+    moe_off = _make_stub_moe(split_async_ar=False, sp_async_rs=False, hierrs_calls=[], direct_calls=direct_off)
+    r_off, s_off = moe_off(x_dec)
+    assert direct_off == [(t_decode, hidden), (t_decode, hidden)]
+    assert ar_shapes == []
+
+    direct_on: list = []
+    moe_on = _make_stub_moe(split_async_ar=True, sp_async_rs=False, hierrs_calls=[], direct_calls=direct_on)
+    r_on, s_on = moe_on(x_dec)
+    assert torch.equal(r_off, r_on)
+    assert torch.equal(s_off, s_on)
+    # Shared bypassed _direct_tp_ar via 3D [1, T, H] tensor_model_parallel_all_reduce + retain;
+    # routed stayed on 2D _direct_tp_ar.
+    assert ar_shapes == [(1, t_decode, hidden)]
+    assert retain_calls == [(t_decode, hidden)]
+    assert direct_on == [(t_decode, hidden)]
+    # Verify 3D view explicitly fails small_all_reduce_op._fits (dim == 2 gate).
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    monkeypatch.setattr(small_all_reduce_op, "_in_warmup", lambda: True)
+    assert small_all_reduce_op._fits(x_dec, 64) is True
+    assert small_all_reduce_op._fits(x_dec.unsqueeze(0), 64) is False
+
+    # 2. Prefill SP ERGO_SP_SHARED_ASYNC_RS=0 vs 1
+    x_sp = torch.randn(shard_t, hidden, generator=gen, dtype=torch.bfloat16)
+    tp_rank_buf = torch.tensor([0], dtype=torch.int32)
+    hierrs_off: list = []
+    moe_sp_off = _make_stub_moe(split_async_ar=False, sp_async_rs=False, hierrs_calls=hierrs_off, direct_calls=[])
+    rsp_off, ssp_off = moe_sp_off.forward_sp(x_sp, t_prefill, tp_rank_buf)
+    assert hierrs_off == [(t_prefill, hidden), (t_prefill, hidden)]
+    assert rs_shapes == []
+
+    hierrs_on: list = []
+    moe_sp_on = _make_stub_moe(split_async_ar=False, sp_async_rs=True, hierrs_calls=hierrs_on, direct_calls=[])
+    rsp_on, ssp_on = moe_sp_on.forward_sp(x_sp, t_prefill, tp_rank_buf)
+    assert torch.equal(rsp_off, rsp_on)
+    assert torch.equal(ssp_off, ssp_on)
+    # Shared routed to async XLA reduce_scatter; routed_full kept on sp_hierrs_tc.
+    assert rs_shapes == [(t_prefill, hidden)]
+    assert hierrs_on == [(t_prefill, hidden)]

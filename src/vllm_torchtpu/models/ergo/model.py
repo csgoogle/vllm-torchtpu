@@ -727,6 +727,10 @@ class ErgoMoE(nn.Module):
         self._pack_tp_ar_max_tokens = int(
             os.environ.get("ERGO_PACK_TP_AR_MAX_TOKENS", "288")
         )
+        self._split_shared_async_ar = _env_bool(
+            "ERGO_SPLIT_SHARED_ASYNC_AR", False
+        )
+        self._sp_shared_async_rs = _env_bool("ERGO_SP_SHARED_ASYNC_RS", False)
         self._hist_log_dir = os.environ.get("ERGO_LOG_EXPERT_HIST_DIR", "").strip()
         if self._hist_log_dir:
             self.register_buffer(
@@ -880,6 +884,17 @@ class ErgoMoE(nn.Module):
             return self._direct_tp_ar(tensor.contiguous())
         return tensor_model_parallel_all_reduce(tensor.contiguous())
 
+    def _tp_all_reduce_async(self, tensor: torch.Tensor) -> torch.Tensor:
+        """TP all-reduce via native async XLA collective so XLA can overlap it
+        behind routed MoE compute instead of running synchronous Pallas
+        ``small_all_reduce`` / ``_direct_tp_ar``."""
+        # A 3D view [1, T, H] bypasses small_all_reduce_op._fits (dim == 2)
+        # with identical physical TPU tiling (minor dims T, H) and zero copy.
+        out = tensor_model_parallel_all_reduce(
+            tensor.unsqueeze(0).contiguous()
+        ).squeeze(0)
+        return small_all_reduce_op.retain(out)
+
     def _record_expert_hist(self, weights: torch.Tensor, ids: torch.Tensor) -> None:
         if self._hist_counts is None:
             return
@@ -985,7 +1000,11 @@ class ErgoMoE(nn.Module):
 
             shared = self._shared_expert(x)
             if split_shared_ar:
-                shared = self._tp_all_reduce(shared)
+                shared = (
+                    self._tp_all_reduce_async(shared)
+                    if getattr(self, "_split_shared_async_ar", False)
+                    else self._tp_all_reduce(shared)
+                )
 
             if packed_fp8_gathered is not None:
                 routed_x, weights, ids = unpack_ergo_dp_moe_inputs_fp8(
@@ -1003,7 +1022,11 @@ class ErgoMoE(nn.Module):
         else:
             shared = self._shared_expert(x)
             if split_shared_ar:
-                shared = self._tp_all_reduce(shared)
+                shared = (
+                    self._tp_all_reduce_async(shared)
+                    if getattr(self, "_split_shared_async_ar", False)
+                    else self._tp_all_reduce(shared)
+                )
             weights, ids = self.route(x)
             if self.skip_padded_tokens:
                 ids, weights = token_padding.zero_routing_weights_for_padding(
@@ -1097,7 +1120,12 @@ class ErgoMoE(nn.Module):
             shared_partial = self._shared_expert(x_full)
             sp_hierrs_tc = getattr(self, "_sp_hierrs_tc", None)
             if self._pack_tp_ar:
-                shared_sp = _sp_reduce_scatter(shared_partial, sp_hierrs_tc)
+                shared_sp = _sp_reduce_scatter(
+                    shared_partial,
+                    None
+                    if getattr(self, "_sp_shared_async_rs", False)
+                    else sp_hierrs_tc,
+                )
             routed_full = _fused_expert_output(
                 self.experts,
                 x_full,
