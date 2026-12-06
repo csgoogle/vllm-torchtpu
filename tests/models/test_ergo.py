@@ -4133,6 +4133,67 @@ def test_ergo_sp_hierrs_tc_eligibility_dispatch_and_lowering(monkeypatch) -> Non
             assert hlo.count("tpu_custom_call") >= 2
 
 
+def test_ergo_sp_hierrs_tc_16_eligibility_and_lowering(monkeypatch) -> None:
+    """Verify ERGO_SP_HIERRS_TC_16 opt-in gating, eligibility, and 16c zero-pad lowering."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    import torch
+    from jax.sharding import AbstractDevice, AbstractMesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    import vllm_torchtpu.models.ergo.layers as ergo_layers
+
+    # Default OFF; opt-in via ERGO_SP_HIERRS_TC_16=1.
+    monkeypatch.delenv("ERGO_SP_HIERRS_TC_16", raising=False)
+    assert not ergo_layers._sp_hierrs_16_enabled()
+    monkeypatch.setenv("ERGO_SP_HIERRS_TC_16", "1")
+    assert ergo_layers._sp_hierrs_16_enabled()
+
+    # Eligibility for 16-core 3D kernel_stream_16: BF16, T >= 512 and % 128 == 0, H=8192.
+    for bad_t in (1, 16, 144, 256, 384, 576, 648):
+        assert not ergo_layers.ErgoSPHierReduceScatter.is_eligible(
+            torch.empty((bad_t, 8192), dtype=torch.bfloat16), num_devices=16
+        )
+    for good_t in (512, 1024, 2048, 4096):
+        assert ergo_layers.ErgoSPHierReduceScatter.is_eligible(
+            torch.empty((good_t, 8192), dtype=torch.bfloat16), num_devices=16
+        )
+    assert not ergo_layers.ErgoSPHierReduceScatter.is_eligible(
+        torch.empty((4096, 8192), dtype=torch.float32), num_devices=16
+    )
+
+    # Real TPU7x 16-core Mosaic lowering on DCP=2 Gray-code mesh with zero pad ops.
+    mesh = AbstractMesh(
+        (16,), ("d",), abstract_device=AbstractDevice("TPU7x", num_cores=2, platform="tpu")
+    )
+    order = tuple(range(16))
+    m2p = (0, 2, 3, 1, 4, 6, 7, 5)
+    local_fn = ergo_layers.ErgoSPHierReduceScatter.make_local_fn(
+        order, "d", mesh_to_phys_chip=m2p
+    )
+    spec = P("d", None)
+    sharding = NamedSharding(mesh, spec)
+    with jax.sharding.use_abstract_mesh(mesh):
+        for m_tok in (1024, 4096):
+            jaxpr = jax.make_jaxpr(
+                jax.shard_map(
+                    local_fn, mesh=mesh, in_specs=spec, out_specs=spec, check_vma=False
+                )
+            )(jax.ShapeDtypeStruct((16 * m_tok, 8192), jnp.bfloat16, sharding=sharding))
+            assert "pad[" not in str(jaxpr)
+            hlo = (
+                jax.jit(
+                    jax.shard_map(
+                        local_fn, mesh=mesh, in_specs=spec, out_specs=spec, check_vma=False
+                    )
+                )
+                .trace(jax.ShapeDtypeStruct((16 * m_tok, 8192), jnp.bfloat16, sharding=sharding))
+                .lower(lowering_platforms=("tpu",))
+                .as_text()
+            )
+            assert hlo.count("tpu_custom_call") >= 1
+
+
 def test_ergo_custom_placement_accepts_preselected_and_full_tensors() -> None:
     """ErgoRoutedExperts._select_local_experts and ErgoMoE._load_expert_output_norm_scale
     must accept both pre-selected [local_n, ...] tensors (from EP-filtered Run:AI

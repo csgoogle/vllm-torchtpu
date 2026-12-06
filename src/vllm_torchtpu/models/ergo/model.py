@@ -1476,7 +1476,10 @@ class ErgoModel(nn.Module, EagleModelMixin):
             self._sp_min_tokens_per_rank * self._tp_size,
         )
         self.sp_hierrs_tc: ErgoSPHierReduceScatter | None = None
-        if self._sp_residual_enabled and _env_bool("ERGO_SP_HIERRS_TC", False):
+        if self._sp_residual_enabled and (
+            _env_bool("ERGO_SP_HIERRS_TC", False)
+            or _env_bool("ERGO_SP_HIERRS_TC_16", False)
+        ):
             hierrs_cand = ErgoSPHierReduceScatter()
             if hierrs_cand.arm(self.embed_tokens.weight.device):
                 self.sp_hierrs_tc = hierrs_cand
