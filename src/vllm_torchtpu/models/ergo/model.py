@@ -730,7 +730,16 @@ class ErgoMoE(nn.Module):
         self._split_shared_async_ar = _env_bool(
             "ERGO_SPLIT_SHARED_ASYNC_AR", False
         )
-        self._sp_shared_async_rs = _env_bool("ERGO_SP_SHARED_ASYNC_RS", False)
+        _sp_rs_raw = (
+            os.environ.get("ERGO_SP_SHARED_ASYNC_RS", "0").strip().lower()
+        )
+        if _sp_rs_raw in ("", "0", "false", "no", "off"):
+            self._sp_shared_async_rs_mode = "off"
+        elif _sp_rs_raw in ("fp32", "float32", "f32"):
+            self._sp_shared_async_rs_mode = "fp32"
+        else:
+            self._sp_shared_async_rs_mode = "bf16"
+        self._sp_shared_async_rs = self._sp_shared_async_rs_mode != "off"
         self._hist_log_dir = os.environ.get("ERGO_LOG_EXPERT_HIST_DIR", "").strip()
         if self._hist_log_dir:
             self.register_buffer(
@@ -1120,12 +1129,21 @@ class ErgoMoE(nn.Module):
             shared_partial = self._shared_expert(x_full)
             sp_hierrs_tc = getattr(self, "_sp_hierrs_tc", None)
             if self._pack_tp_ar:
-                shared_sp = _sp_reduce_scatter(
-                    shared_partial,
-                    None
-                    if getattr(self, "_sp_shared_async_rs", False)
-                    else sp_hierrs_tc,
-                )
+                rs_mode = getattr(self, "_sp_shared_async_rs_mode", None)
+                if rs_mode is None:
+                    rs_mode = (
+                        "bf16"
+                        if getattr(self, "_sp_shared_async_rs", False)
+                        else "off"
+                    )
+                if rs_mode == "fp32":
+                    shared_sp = tensor_model_parallel_reduce_scatter(
+                        shared_partial.float().contiguous(), 0
+                    ).to(x_sp.dtype)
+                elif rs_mode == "bf16":
+                    shared_sp = _sp_reduce_scatter(shared_partial, None)
+                else:
+                    shared_sp = _sp_reduce_scatter(shared_partial, sp_hierrs_tc)
             routed_full = _fused_expert_output(
                 self.experts,
                 x_full,
@@ -1665,10 +1683,21 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         moe_ffns = [m for m in self.modules() if isinstance(m, ErgoMoE)]
         self._moe_ffns = moe_ffns
         self._hist_log_dir = os.environ.get("ERGO_LOG_EXPERT_HIST_DIR", "").strip()
+        self._hist_per_step = _env_bool("ERGO_LOG_EXPERT_HIST_PER_STEP", False)
+        self._hist_min_pairs = max(
+            0, int(os.environ.get("ERGO_LOG_EXPERT_HIST_MIN_PAIRS", "8192"))
+        )
         self._hist_flush_steps = max(
-            1, int(os.environ.get("ERGO_LOG_EXPERT_HIST_FLUSH_STEPS", "20"))
+            1,
+            int(
+                os.environ.get(
+                    "ERGO_LOG_EXPERT_HIST_FLUSH_STEPS",
+                    "1" if self._hist_per_step else "20",
+                )
+            ),
         )
         self._hist_steps = 0
+        self._hist_prev_rows: list[list[int]] | None = None
         self.moe_layers = [m.experts for m in moe_ffns]
         example = moe_ffns[0]
         self.num_moe_layers = len(moe_ffns)
@@ -1701,6 +1730,13 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
                 if moe._hist_counts is not None:
                     moe._hist_counts.zero_()
             self._hist_steps = 0
+            self._hist_prev_rows = None
+            steps_path = os.path.join(self._hist_log_dir, "hist_steps_rank0.jsonl")
+            if os.path.exists(steps_path):
+                try:
+                    os.remove(steps_path)
+                except OSError:
+                    pass
             try:
                 os.remove(reset_flag)
             except OSError:
@@ -1714,18 +1750,42 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         self._hist_steps += 1
         if self._hist_steps != 1 and (self._hist_steps % self._hist_flush_steps) != 0:
             return
-        counts_t = torch.stack(
-            [m._hist_counts for m in self._moe_ffns if m._hist_counts is not None],
-            dim=0,
-        )
+        active_moes = [m for m in self._moe_ffns if m._hist_counts is not None]
+        counts_t = torch.stack([m._hist_counts for m in active_moes], dim=0)
         rows = counts_t.detach().cpu().tolist()
-        layers_out = {
-            str(m._layer_id): row
-            for m, row in zip(
-                (m for m in self._moe_ffns if m._hist_counts is not None), rows
-            )
-        }
         os.makedirs(self._hist_log_dir, exist_ok=True)
+        if self._hist_per_step:
+            prev = self._hist_prev_rows
+            deltas = (
+                [
+                    [c - p for c, p in zip(cur_row, prev_row)]
+                    for cur_row, prev_row in zip(rows, prev)
+                ]
+                if prev is not None and len(prev) == len(rows)
+                else rows
+            )
+            self._hist_prev_rows = rows
+            step_pairs = sum(deltas[0]) if deltas else 0
+            if step_pairs >= self._hist_min_pairs:
+                steps_path = os.path.join(
+                    self._hist_log_dir, "hist_steps_rank0.jsonl"
+                )
+                with open(steps_path, "a") as sf:
+                    sf.write(
+                        json.dumps(
+                            {
+                                "step": self._hist_steps,
+                                "pairs": step_pairs,
+                                "layers": {
+                                    str(m._layer_id): d
+                                    for m, d in zip(active_moes, deltas)
+                                },
+                            },
+                            separators=(",", ":"),
+                        )
+                        + "\n"
+                    )
+        layers_out = {str(m._layer_id): row for m, row in zip(active_moes, rows)}
         out_path = os.path.join(self._hist_log_dir, "hist_rank0.json")
         tmp_path = f"{out_path}.tmp"
         with open(tmp_path, "w") as f:
