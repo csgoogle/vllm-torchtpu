@@ -842,3 +842,153 @@ def test_toy_proxy_sticky_session_routing():
     assert router.acquire(k2) == d2
     assert router.acquire(k3_t2) == d3
     assert router._session_hits == 3 and router._session_misses == 3
+
+
+def test_sol_multi_group_trim_window_pages_recycled_register_ahead_and_turn2_edges(
+    monkeypatch,
+):
+    """Regression for live 64K NIAH T1 (num_tokens=93660, REGISTER_AHEAD=1) & Turn-2 warm edges."""
+    from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
+        LoadMeta,
+        SendMeta,
+        TPUConnectorMetadata,
+    )
+
+    # 1. Exact reproduction of 64K NIAH T1: 93660 tokens -> 183 blocks, skipped=181.
+    # REGISTER_AHEAD append-only block table keeps historical/recycled IDs [1,2,...,355]
+    # in ids[:181], while live tail ids[181:] = [354, 353] are distinct non-null blocks.
+    raw_swa = [(i % 17) + 1 for i in range(181)] + [354, 353]
+    # DSv4 default (require_null_dropped=True) still fails closed.
+    with pytest.raises(ValueError, match="dropped pages that are not the null block"):
+        tc._stage3_trim_window_pages(
+            raw_swa,
+            num_tokens=93660,
+            page_tokens=512,
+            window_tokens=512,
+            group_label="g0",
+        )
+    # SOL multi-group (require_null_dropped=False) keeps exact live tail [354, 353].
+    kept = tc._stage3_trim_window_pages(
+        raw_swa,
+        num_tokens=93660,
+        page_tokens=512,
+        window_tokens=512,
+        group_label="g0",
+        require_null_dropped=False,
+    )
+    assert kept == [354, 353]
+
+    # Null block inside the live window MUST still fail closed even with require_null_dropped=False!
+    with pytest.raises(ValueError, match="contains a null block inside the live window"):
+        tc._stage3_trim_window_pages(
+            raw_swa[:-1] + [0],
+            num_tokens=93660,
+            page_tokens=512,
+            window_tokens=512,
+            group_label="g0",
+            require_null_dropped=False,
+        )
+
+    # 2. Boundary checks for window=512 and window=32768 around exact multiples of 512.
+    # Block 182 covers tokens 93184..93695:
+    # - 93694 -> (93694-512+1)//512 = 181 (2 live blocks: 181, 182)
+    # - 93695 -> (93695-512+1)//512 = 182 (1 live block: 182)
+    # - 93696 -> (93696-512+1)//512 = 182 (1 live block: 182)
+    # - 93697 -> (93697-512+1)//512 = 182 (2 live blocks: 182, 183)
+    for ntok, win, exp_skip, exp_kept in [
+        (93660, 512, 181, 2),
+        (93694, 512, 181, 2),
+        (93695, 512, 182, 1),
+        (93696, 512, 182, 1),
+        (93697, 512, 182, 2),
+        (93660, 32768, 118, 65),
+        (93695, 32768, 119, 64),
+        (93696, 32768, 119, 64),
+        (93697, 32768, 119, 65),
+    ]:
+        nblk = (ntok + 511) // 512
+        ids = [7] * exp_skip + list(range(1000, 1000 + (nblk - exp_skip)))
+        assert tc._stage3_skipped_window_pages(
+            num_tokens=ntok, page_tokens=512, window_tokens=win
+        ) == exp_skip
+        out = tc._stage3_trim_window_pages(
+            ids,
+            num_tokens=ntok,
+            page_tokens=512,
+            window_tokens=win,
+            group_label="g_edge",
+            require_null_dropped=False,
+        )
+        assert len(out) == exp_kept and out == ids[exp_skip:]
+
+    # 3. End-to-end P (REGISTER_AHEAD recycled prefix) -> D (Turn-2 warm cached edge block
+    # sitting inside ids[:skipped] prior to eviction): num_tokens=94199, skip_tokens=93184.
+    num_tokens = 94199  # 184 blocks of 512; 92 blocks of 1024 (DCP=2)
+    skip_tokens = 93184  # 182 * 512 = 91 * 1024
+    p_tables = _make_hma_block_tables(num_tokens, dcp_size=1)
+    # Simulate REGISTER_AHEAD append-only recycled non-zero prefix IDs on all windowed groups.
+    for g_idx in (0, 1, 2, 3, 4, 5, 8):
+        win = 512 if g_idx < 6 else 32768
+        sk = tc._stage3_skipped_window_pages(
+            num_tokens=num_tokens, page_tokens=512, window_tokens=win
+        )
+        p_tables[g_idx][:sk] = [(i % 13) + 1 for i in range(sk)]
+
+    p_worker, _ = _admit_hma_worker(
+        monkeypatch, is_producer=True, tp_rank=0, tp_size=16, dst_shards=16, dst_dcp_size=2
+    )
+    p_worker._raiden_work_unit = "unit-0"
+    facade = MagicMock()
+    monkeypatch.setattr(p_worker, "_require_stage3_controller", lambda: (facade, "addr"))
+    send_meta = TPUConnectorMetadata()
+    send_meta.reqs_to_send["req-t2"] = SendMeta(
+        uuid=77,
+        local_block_ids=list(p_tables[0]),
+        num_tokens=num_tokens,
+        expiration_time=9999999999.0,
+        group_block_ids=[list(t) for t in p_tables],
+    )
+    p_worker._register_stage3_request_blocks(send_meta)
+    p_regs = {r.tag: r for r in facade.register_request_blocks.call_args.kwargs["pool_spans"]}
+    # SWA skipped=182 -> 2 live blocks; DSpark skipped=119 -> 65 live blocks; Full -> 184 blocks.
+    assert len(p_regs["fa.g0"].block_ids) == 2
+    assert len(p_regs["fa.g8"].block_ids) == 65
+    assert len(p_regs["fa.g6"].block_ids) == 184
+
+    # On D (DCP=2), simulate Turn-2 warm hit where Turn-1 cached edge blocks (idx 181 for SWA,
+    # idx 118 for DSpark) are STILL non-zero inside ids[:skipped].
+    d_tables = _make_hma_block_tables(num_tokens, dcp_size=2)
+    for g_idx in range(6):
+        d_tables[g_idx][181] = 8800 + g_idx  # non-null cached edge block in dropped prefix
+    d_tables[8][118] = 8899  # non-null cached edge block in dropped prefix
+
+    d_worker, _ = _admit_hma_worker(
+        monkeypatch, is_producer=False, tp_rank=0, tp_size=16, dcp_size=2, dst_shards=16, dst_dcp_size=2
+    )
+    geo = sol.sol_fa_geometry_from_manifest(d_worker._raiden_manifest)
+    load_meta = LoadMeta(
+        uuid=77,
+        source_req_id="req-t2",
+        local_block_ids=list(d_tables[0]),
+        num_tokens=num_tokens,
+        src_controller_address="10.0.0.1:27000",
+        src_job_name="prefill",
+        src_engine_id="ergo-p",
+        src_data_replica_idx=0,
+        src_parallelism=16,
+        group_block_ids=[list(t) for t in d_tables],
+        skip_tokens=skip_tokens,
+    )
+    _, dst_blocks, dst_counts, clip_kwargs, _, _ = d_worker._stage3_load_wire_args(
+        load_meta, list(d_tables[0]), num_tokens
+    )
+    # SWA: dropped=182, prefix=182 -> 2 blocks [182,183], skip=0
+    # Full (DCP=2): dropped=0, prefix=91 -> 1 block [91], skip=91*512
+    # DSpark: dropped=119, prefix=182 -> skip_live=63 -> 2 blocks [182,183], skip=63*512
+    assert dst_counts == [2, 2, 2, 2, 2, 2, 1, 1, 2]
+    assert dst_blocks[-2:] == d_tables[8][182:]
+    assert clip_kwargs["dst_skip_bytes"] == [0] * 6 + [
+        sol.sol_fa_skip_bytes(91 * 512, geometry=geo, dst_shards=1),
+        sol.sol_fa_skip_bytes(91 * 512, geometry=geo, dst_shards=1),
+        sol.sol_fa_skip_bytes(63 * 512, geometry=geo, dst_shards=1),
+    ]

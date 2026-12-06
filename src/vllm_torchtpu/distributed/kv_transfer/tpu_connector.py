@@ -215,12 +215,19 @@ def _stage3_trim_window_pages(
     page_tokens: int,
     window_tokens: int | None,
     group_label: str,
+    require_null_dropped: bool = True,
 ) -> list[int]:
     """`block_ids` without the dead prefix a sliding window leaves.
 
-    The table still has one entry per page of the whole request, but the
-    allocator freed the pages that fell behind the window and pointed them at
-    the null block. Those entries get dropped here.
+    The table still has one entry per page of the whole request. Pages that
+    fell behind the sliding window are never attended and get dropped here.
+    When ``require_null_dropped`` is True (DSv4 default), every dropped entry
+    must already be the null block (0). Under SOL multi-group chunked prefill
+    with ``REGISTER_AHEAD=1`` (append-only ``_stage3_block_tables``) or
+    prefix-cached decode allocation, dead prefix entries may still hold
+    historical or cached block IDs prior to ``remove_skipped_blocks``; pass
+    ``require_null_dropped=False`` while still enforcing that every kept
+    in-window block is live (non-null) and distinct.
     """
     ids = [int(block_id) for block_id in block_ids]
     skipped = min(
@@ -230,15 +237,25 @@ def _stage3_trim_window_pages(
         len(ids),
     )
     if not skipped:
-        return ids
-    dropped, kept = ids[:skipped], ids[skipped:]
-    if any(block_id != _STAGE3_NULL_BLOCK_ID for block_id in dropped):
+        kept = ids
+    else:
+        dropped, kept = ids[:skipped], ids[skipped:]
+        if require_null_dropped and any(
+            block_id != _STAGE3_NULL_BLOCK_ID for block_id in dropped
+        ):
+            raise ValueError(
+                "Stage-3 sliding-window trim dropped pages that are not the null "
+                f"block: group={group_label}, dropped={dropped}, ids={ids}, "
+                f"skipped={skipped}, "
+                f"num_tokens={num_tokens}, page_tokens={page_tokens}, "
+                f"window={window_tokens}"
+            )
+    if any(block_id == _STAGE3_NULL_BLOCK_ID for block_id in kept):
         raise ValueError(
-            "Stage-3 sliding-window trim dropped pages that are not the null "
-            f"block: group={group_label}, dropped={dropped}, ids={ids}, "
-            f"skipped={skipped}, "
-            f"num_tokens={num_tokens}, page_tokens={page_tokens}, "
-            f"window={window_tokens}"
+            "Stage-3 sliding-window block table contains a null block inside "
+            f"the live window: group={group_label}, kept={kept}, "
+            f"skipped={skipped}, num_tokens={num_tokens}, "
+            f"page_tokens={page_tokens}, window={window_tokens}"
         )
     if len(set(kept)) != len(kept):
         raise ValueError(
@@ -3727,6 +3744,7 @@ class TPURaidenConnectorWorker:
                         page_tokens=g_sched_tokens,
                         window_tokens=group.window_tokens,
                         group_label=f"g{group.cache_group_index}",
+                        require_null_dropped=False,
                     )
                     dropped = len(raw_group_ids) - len(trimmed)
                     g_live_tokens = int(num_tokens) - dropped * g_sched_tokens
@@ -5295,6 +5313,7 @@ class TPURaidenConnectorWorker:
                     page_tokens=group_logical,
                     window_tokens=group.window_tokens,
                     group_label=f"g{group.cache_group_index}",
+                    require_null_dropped=False,
                 )
                 dropped = len(raw_ids) - len(trimmed_ids)
                 group_skip_bytes = 0
