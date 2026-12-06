@@ -930,12 +930,16 @@ class ErgoSPHierAllGather:
 
     def __init__(self) -> None:
         self.armed = False
-        self._ops: dict[torch.dtype, Any] = {}
+        self._op_bf16: Any = None
+        self._op_u8: Any = None
+        self._op_fp8: Any = None
         self._num_devices = 16
 
     @staticmethod
     def is_eligible(x: torch.Tensor) -> bool:
         """Whether ``x`` can use 16-core ``kernel_ag_stream_16``."""
+        from vllm_torchtpu.compilation import shape_variants
+
         if x.ndim != 2 or x.dtype not in (
             torch.bfloat16,
             torch.uint8,
@@ -1109,7 +1113,9 @@ class ErgoSPHierAllGather:
                 ops[dt] = op
             _SP_HIERAG_OP_CACHE[cache_key] = ops
 
-        self._ops = ops
+        self._op_bf16 = ops[torch.bfloat16]
+        self._op_u8 = ops[torch.uint8]
+        self._op_fp8 = ops[torch.float8_e4m3fn]
         self.armed = True
         logger.info_once(
             "ERGO_SP_HIERAG_TC_16 armed: 16c TPU v7x 3D kernel_ag_stream_16 "
@@ -1123,7 +1129,14 @@ class ErgoSPHierAllGather:
         from vllm.distributed import tensor_model_parallel_all_gather
 
         x_c = x.contiguous()
-        op = self._ops.get(x_c.dtype)
+        if x_c.dtype == torch.bfloat16:
+            op = self._op_bf16
+        elif x_c.dtype == torch.uint8:
+            op = self._op_u8
+        elif x_c.dtype == torch.float8_e4m3fn:
+            op = self._op_fp8
+        else:
+            op = None
         if (
             not self.armed
             or op is None

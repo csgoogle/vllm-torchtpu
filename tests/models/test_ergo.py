@@ -4875,7 +4875,7 @@ def test_ergo_shared_expert_w8a16_opt_in(monkeypatch):
     assert maybe_enable_shared_expert_w8a16(no_qm, no_qm, local_intermediate_size=512) == 0
 
 
-def test_ergo_sp_hierag_tc_16_eligibility_and_tpu7x_lowering():
+def test_ergo_sp_hierag_tc_16_eligibility_and_tpu7x_lowering(monkeypatch):
     """Verify ErgoSPHierAllGather eligibility guards and 16-core TPU7x lowering
     for both bf16 (MoE SP AG) and uint8 (FP8 Attn/MLP0 SP AG) with zero pad ops."""
     import torch
@@ -4886,7 +4886,7 @@ def test_ergo_sp_hierag_tc_16_eligibility_and_tpu7x_lowering():
 
     from vllm_torchtpu.models.ergo.layers import ErgoSPHierAllGather
 
-    # 1. Eligibility guards across dtypes, chunk_rows, and hidden dims.
+    # 1. Eligibility guards across dtypes, chunk_rows, hidden dims, and compiling branch.
     for dt in (torch.bfloat16, torch.uint8, torch.float8_e4m3fn):
         for chunk_rows in (32, 64, 128, 256):
             assert ErgoSPHierAllGather.is_eligible(torch.empty((chunk_rows, 8192), dtype=dt))
@@ -4895,6 +4895,8 @@ def test_ergo_sp_hierag_tc_16_eligibility_and_tpu7x_lowering():
         assert not ErgoSPHierAllGather.is_eligible(torch.empty((256, 256), dtype=dt))
     assert not ErgoSPHierAllGather.is_eligible(torch.empty((256, 8192), dtype=torch.float32))
     assert not ErgoSPHierAllGather.is_eligible(torch.empty((2, 128, 8192), dtype=torch.bfloat16))
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert not ErgoSPHierAllGather.is_eligible(torch.empty((256, 8192), dtype=torch.bfloat16))
 
     # 2. TPU7x 16-core Mosaic lowering with hanu Gray-code m2p (zero pad ops).
     mesh16 = AbstractMesh(
