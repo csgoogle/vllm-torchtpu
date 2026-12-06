@@ -57,8 +57,10 @@ def hier_rs_kernel(
     *args,
     config: Config,
     axis_name: str = "x",
-    # Mesh index i gets the sum of input row block order[i]; None is identity.
+    # Physical device index i gets the sum of input row block order[i]; None is identity.
     order: tuple[int, ...] | None = None,
+    # Mesh chip k sits at physical chip mesh_to_phys_chip[k]; None is identity.
+    mesh_to_phys_chip: tuple[int, ...] | None = None,
     # Test-only (chip, num_copies): see _hold_chip_at_entry. None emits nothing.
     debug_entry_delay: tuple[int, int] | None = None,
     fp8_comm: bool = False,
@@ -113,7 +115,7 @@ def hier_rs_kernel(
         ) = args
         fp8_dma_refs = {}
 
-    topo = Topology(axis_name)
+    topo = Topology(axis_name, mesh_to_phys_chip=mesh_to_phys_chip)
     locator = ChunkLocator(config, topo, order)
     dma = DmaManager(
         config,
@@ -131,13 +133,6 @@ def hier_rs_kernel(
     )
     num_mb = config.num_micro_batches
     last_step = config.num_hcube_dims - 1
-    if last_step > 1:
-        # ChunkLocator.last_step_landing_row only proves a free landing row
-        # for two hypercube steps; more would need it re-derived per step.
-        raise NotImplementedError(
-            "hierrs_tc micro-batched kernel: more than two hypercube steps "
-            f"({config.num_hcube_dims}) are not supported"
-        )
     phase1_ops = []
     phase2_ops = []
 
@@ -192,14 +187,14 @@ def hier_rs_kernel(
             src2=running_sum_ref,
             dst=output_ref if is_last_step else running_sum_ref,
             in_index_fn=locator.make_phase2_index_fn(step, mb),
-            in1_index_fn=locator.make_phase2_last_step_index_fn(mb)
-            if is_last_step
+            in1_index_fn=locator.make_phase2_landing_index_fn(step, mb)
+            if step > 0
             else None,
             out_index_fn=locator.make_phase2_out_index_fn(step, mb)
             if is_last_step
             else locator.make_phase2_index_fn(step, mb),
-            hbm_index_fn=locator.make_phase2_last_step_in_index_fn_with_recv_sem(mb)
-            if is_last_step
+            hbm_index_fn=locator.make_phase2_landing_in_index_fn_with_recv_sem(step, mb)
+            if step > 0
             else locator.make_phase2_in_index_fn_with_recv_sem(step, mb),
             block_size=config.hc_chunk_size,
             mb_idx=mb,
@@ -228,12 +223,16 @@ def hier_rs_kernel(
             start_phase2(m + 1, step=0)
         accumulate_phase2(m, step=0)
 
-    # Step 1 starts only after every step-0 accumulate has written running_sum.
-    start_phase2(0, step=1)
-    for m in range(num_mb):
-        if m < num_mb - 1:
-            start_phase2(m + 1, step=1)
-        accumulate_phase2(m, step=1)
+    # Each subsequent hypercube step starts only after every accumulate of the
+    # previous step has written running_sum. Step s > 0 lands in step-disjoint
+    # rows (`ChunkLocator.phase2_landing_row`), so a fast peer cannot overwrite
+    # an earlier step's in-flight landing data.
+    for step in range(1, config.num_hcube_dims):
+        start_phase2(0, step=step)
+        for m in range(num_mb):
+            if m < num_mb - 1:
+                start_phase2(m + 1, step=step)
+            accumulate_phase2(m, step=step)
 
     for op in phase1_ops:
         op.wait_send()

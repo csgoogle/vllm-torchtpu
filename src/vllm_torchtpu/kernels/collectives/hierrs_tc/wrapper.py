@@ -25,6 +25,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.collectives.hierrs_tc.config import (
+    _LANES,
     _MIN_SAFE_MICRO_BATCHES,
     SCALE_LANE,
     Config,
@@ -36,44 +37,96 @@ from vllm_torchtpu.kernels.collectives.hierrs_tc.kernel_microbatch import (
     hier_rs_kernel,
     make_unified_scratch_shapes,
 )
+from vllm_torchtpu.kernels.collectives.hierrs_tc.topology import (
+    normalize_mesh_to_phys_chip,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
 _SUPPORTED_NUM_DEVICES = 8
+_SUPPORTED_NUM_DEVICES_EXTENDED = (8, 16)
 _MIN_OUTPUT_ROWS = 8
 # Every dtype's sublane tile on tpu7x divides 32, so per-device chunks padded
 # to it are legal DMA slice and block sizes.
 _SEQ_TILE_ROWS = 32
 
 
-def supports_num_devices(num_devices: int) -> bool:
+def supports_num_devices(num_devices: int, *, allow_16: bool = False) -> bool:
+    if allow_16:
+        return num_devices in _SUPPORTED_NUM_DEVICES_EXTENDED
     return num_devices == _SUPPORTED_NUM_DEVICES
 
 
-# tpu7x 2x2x1: four chips of two TensorCores. Config asserts the core count
-# when JAX traces the kernel, so callers check this before arming it.
+# tpu7x 2x2x1 (4 chips) and 2x2x2 (8 chips), two TensorCores per chip.
+# Config asserts the core count when JAX traces the kernel, so callers check
+# this before arming it.
 _SUPPORTED_NUM_CHIPS = 4
+_SUPPORTED_NUM_CHIPS_EXTENDED = (4, 8)
 _SUPPORTED_CORES_PER_CHIP = 2
 
 
-def supports_chip_topology(num_chips: int, cores_per_chip: int) -> bool:
+def supports_chip_topology(
+    num_chips: int, cores_per_chip: int, *, allow_16: bool = False
+) -> bool:
+    allowed_chips = _SUPPORTED_NUM_CHIPS_EXTENDED if allow_16 else (_SUPPORTED_NUM_CHIPS,)
     return (
-        num_chips == _SUPPORTED_NUM_CHIPS
+        num_chips in allowed_chips
         and cores_per_chip == _SUPPORTED_CORES_PER_CHIP
     )
 
 
-def supports_hidden(num_devices: int, hidden: int) -> bool:
+def padded_hidden_dim(hidden: int, num_devices: int, num_micro_batches: int | None = None) -> int:
+    """Smallest hidden width >= `hidden` that splits evenly across `num_micro_batches`
+    x `num_hcube_dims` x 128 lanes (no-op when already divisible)."""
+    num_hcube_dims = int(math.log2(num_devices // 2))
+    mb = _MIN_SAFE_MICRO_BATCHES if num_micro_batches is None else num_micro_batches
+    return next_multiple_of(hidden, mb * num_hcube_dims * _LANES)
+
+
+def mesh_to_phys_chip_from_device_ids(
+    mesh_device_ids: tuple[int, ...] | list[int],
+) -> tuple[int, ...] | None:
+    """Derive `mesh_to_phys_chip` from a mesh's physical TPU device IDs.
+
+    Requires every adjacent pair `(2k, 2k+1)` in the mesh to be the two cores
+    `(2c, 2c+1)` of physical chip `c`, spanning `0..num_chips-1`. Returns
+    `None` when the mesh is already in ascending physical chip order.
+    """
+    n = len(mesh_device_ids)
+    if n % 2 != 0 or n < 4:
+        raise ValueError(f"Expected even mesh size >= 4, got {n}")
+    num_chips = n // 2
+    chips: list[int] = []
+    for k in range(num_chips):
+        d0, d1 = int(mesh_device_ids[2 * k]), int(mesh_device_ids[2 * k + 1])
+        if d0 // 2 != d1 // 2 or d0 % 2 != 0 or d1 % 2 != 1:
+            raise ValueError(
+                f"Mesh pair {k} devices ({d0}, {d1}) are not (2c, 2c+1) of one chip"
+            )
+        chips.append(d0 // 2)
+    return normalize_mesh_to_phys_chip(tuple(chips), num_chips)
+
+
+def supports_hidden(num_devices: int, hidden: int, *, pad_hidden: bool = False) -> bool:
+    if pad_hidden:
+        return hidden > 0
     return splits_hidden_evenly(hidden, _MIN_SAFE_MICRO_BATCHES, num_devices)
 
 
-def is_supported_by_hierrs_tc(num_devices: int, rows: int, hidden: int) -> bool:
+def is_supported_by_hierrs_tc(
+    num_devices: int,
+    rows: int,
+    hidden: int,
+    *,
+    allow_16: bool = False,
+    pad_hidden: bool = False,
+) -> bool:
     return (
-        supports_num_devices(num_devices)
+        supports_num_devices(num_devices, allow_16=allow_16)
         and rows % num_devices == 0
         and rows // num_devices >= _MIN_OUTPUT_ROWS
-        and supports_hidden(num_devices, hidden)
+        and supports_hidden(num_devices, hidden, pad_hidden=pad_hidden)
     )
 
 
@@ -167,17 +220,53 @@ def hierarchical_reduce_scatter_local(
     num_micro_batches: int | None = None,
     axis_name: str | tuple[str, ...] = "x",
     order: tuple[int, ...] | None = None,
+    mesh_to_phys_chip: tuple[int, ...] | None = None,
+    pad_hidden: bool = False,
     fp8_comm: bool = False,
     fp8_static_scale: float | None = None,
     _debug_entry_delay: tuple[int, int] | None = None,
 ) -> jax.Array:
     """Mesh index i receives the sum of input row block `order[i]`.
 
-    `fp8_static_scale` None scales each chunk dynamically.
+    `mesh_to_phys_chip` maps each mesh chip `k` (devices `2k, 2k+1`) to its
+    physical 2x2x1 / 2x2x2 chip coordinate so every phase-2 exchange stays
+    1-hop over ICI even when the JAX mesh is in rank order (e.g. DCP=2).
+    `pad_hidden=True` pads `hidden` to a multiple of `mb * num_hcube_dims * 128`
+    (e.g. 8192 -> 8448 for 3D hypercubes) and slices the output back to the
+    original width. `fp8_static_scale` None scales each chunk dynamically.
     """
     num_chips = num_devices // 2
     num_hcube_dims = int(math.log2(num_chips))
-    local_seq_len, hidden_dim_size = local_x.shape
+    local_seq_len, hidden_dim_orig = local_x.shape
+    hidden_dim_size = hidden_dim_orig
+
+    norm_mesh_to_phys = normalize_mesh_to_phys_chip(mesh_to_phys_chip, num_chips)
+    if norm_mesh_to_phys is not None:
+        base_order = (
+            tuple(range(num_devices)) if order is None else tuple(int(r) for r in order)
+        )
+        phys_to_mesh = [0] * num_chips
+        for mc, pc in enumerate(norm_mesh_to_phys):
+            phys_to_mesh[pc] = mc
+        # Physical device `p` lives at mesh index `m = phys_to_mesh[p//2]*2 + p%2`,
+        # which must receive input row block `base_order[m]`.
+        kernel_order: tuple[int, ...] | None = tuple(
+            base_order[phys_to_mesh[p // 2] * 2 + (p % 2)] for p in range(num_devices)
+        )
+    else:
+        kernel_order = None if order is None else tuple(int(r) for r in order)
+
+    needs_hidden_padding = False
+    if pad_hidden:
+        hidden_dim_padded = padded_hidden_dim(
+            hidden_dim_orig, num_devices, num_micro_batches
+        )
+        if hidden_dim_padded != hidden_dim_orig:
+            needs_hidden_padding = True
+            local_x = jnp.pad(
+                local_x, ((0, 0), (0, hidden_dim_padded - hidden_dim_orig))
+            )
+            hidden_dim_size = hidden_dim_padded
 
     seq_chunk_size_orig = local_seq_len // num_devices
     seq_chunk_size_padded = next_multiple_of(
@@ -293,7 +382,8 @@ def hierarchical_reduce_scatter_local(
             hier_rs_kernel,
             config=config,
             axis_name=axis_name,
-            order=None if order is None else tuple(order),
+            order=kernel_order,
+            mesh_to_phys_chip=norm_mesh_to_phys,
             debug_entry_delay=_debug_entry_delay,
             fp8_comm=fp8_comm,
             fp8_static_scale=fp8_static_scale,
@@ -309,4 +399,6 @@ def hierarchical_reduce_scatter_local(
     out = hier_rs(local_x)[0]
     if needs_padding:
         out = out[:seq_chunk_size_orig, :]
+    if needs_hidden_padding:
+        out = out[:, :hidden_dim_orig]
     return out

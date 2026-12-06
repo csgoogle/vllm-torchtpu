@@ -661,5 +661,109 @@ class HierarchicalReduceScatterPlanningTest(jtu.JaxTestCase):
                     self.assertLess(frac, 1.0)
 
 
+    def test_16_device_3d_hypercube_planning_and_disjoint_landing_rows(self):
+        from vllm_torchtpu.kernels.collectives.hierrs_tc import topology
+
+        # Default guards keep 8-device behavior unchanged; opt-in allow_16 enables 16.
+        self.assertFalse(hrs.supports_num_devices(16))
+        self.assertTrue(hrs.supports_num_devices(16, allow_16=True))
+        self.assertFalse(hrs.supports_chip_topology(8, 2))
+        self.assertTrue(hrs.supports_chip_topology(8, 2, allow_16=True))
+        self.assertEqual(hrs.padded_hidden_dim(8192, 16), 8448)
+        self.assertTrue(
+            hrs.is_supported_by_hierrs_tc(16, 4096, 8192, allow_16=True, pad_hidden=True)
+        )
+        self.assertFalse(
+            hrs.is_supported_by_hierrs_tc(16, 4096, 8192, allow_16=True, pad_hidden=False)
+        )
+
+        # DCP=2 2x2x2 rank-ordered mesh -> physical chip mapping (from [N6.76]).
+        dcp2_ids = (8, 9, 12, 13, 14, 15, 10, 11, 0, 1, 4, 5, 6, 7, 2, 3)
+        m2p = hrs.mesh_to_phys_chip_from_device_ids(dcp2_ids)
+        self.assertEqual(m2p, (4, 6, 7, 5, 0, 2, 3, 1))
+        self.assertIsNone(hrs.mesh_to_phys_chip_from_device_ids(tuple(range(16))))
+
+        # Verify pairwise-disjoint landing rows across all 3 hypercube steps for
+        # all 8 chips and all 3 column slices (zero extra buffer memory).
+        fake_chip = mock.Mock(num_physical_tensor_cores_per_chip=2)
+        fake_info = mock.Mock(chip_version=fake_chip)
+        with mock.patch.object(hrs_config.pltpu, "get_tpu_info", return_value=fake_info):
+            cfg = hrs_config.Config(
+                num_devices=16,
+                hidden_dim_size=8448,
+                local_seq_len=4096,
+                dtype=jnp.bfloat16,
+            )
+            self.assertEqual(cfg.num_hcube_dims, 3)
+            self.assertEqual(cfg.num_micro_batches, 2)
+            self.assertEqual(cfg.hc_chunk_size, 1408)
+            locator = topology.ChunkLocator(cfg, mock.Mock(), None)
+            for h in range(3):
+                for chip in range(8):
+                    dev = chip * 2
+                    step_rows = []
+                    for step in range(3):
+                        n_ops = 1 << (2 - step)
+                        rows = {
+                            locator.phase2_landing_row(
+                                locator.pack(
+                                    locator.get_phase2_chunk_idx(dev, step, op, h)
+                                ),
+                                step,
+                                h,
+                            )
+                            for op in range(n_ops)
+                        }
+                        self.assertEqual(len(rows), n_ops)
+                        step_rows.append(rows)
+                    self.assertTrue(step_rows[0].isdisjoint(step_rows[1]))
+                    self.assertTrue(step_rows[0].isdisjoint(step_rows[2]))
+                    self.assertTrue(step_rows[1].isdisjoint(step_rows[2]))
+                    self.assertTrue(
+                        (step_rows[0] | step_rows[1] | step_rows[2]).issubset(range(8))
+                    )
+
+    @parameterized.parameters(False, True)
+    def test_16_device_jaxpr_traces_cleanly_on_cpu(self, fp8_comm):
+        """Trace the 16-device 3D-hypercube Pallas call (with H=8192->8448 pad
+        and DCP=2 rank-ordered mesh_to_phys_chip) against abstract TPU7x."""
+        dcp2_ids = (8, 9, 12, 13, 14, 15, 10, 11, 0, 1, 4, 5, 6, 7, 2, 3)
+        m2p = hrs.mesh_to_phys_chip_from_device_ids(dcp2_ids)
+        abs_dev = jax.sharding.AbstractDevice("TPU7x", 2, "tpu")
+        abs_mesh = jax.sharding.AbstractMesh((16,), ("x",), abstract_device=abs_dev)
+        spec = P("x", None)
+        sharding = jax.sharding.NamedSharding(abs_mesh, spec)
+        with (
+            jax.sharding.use_abstract_mesh(abs_mesh),
+            mock.patch.object(hrs, "_log_work_set_in_hbm"),
+        ):
+            for seq_len in (512, 1024, 2048, 4096):
+                x_spec = jax.ShapeDtypeStruct(
+                    (seq_len * 16, 8192), jnp.bfloat16, sharding=sharding
+                )
+
+                def _fn(x):
+                    return jax.shard_map(
+                        lambda lx: hrs.hierarchical_reduce_scatter_local(
+                            lx,
+                            num_devices=16,
+                            axis_name="x",
+                            mesh_to_phys_chip=m2p,
+                            pad_hidden=True,
+                            fp8_comm=fp8_comm,
+                            fp8_static_scale=16.0 if fp8_comm else None,
+                        ),
+                        mesh=abs_mesh,
+                        in_specs=spec,
+                        out_specs=spec,
+                        check_vma=False,
+                    )(x)
+
+                jaxpr = jax.make_jaxpr(_fn)(x_spec)
+                self.assertEqual(len(jaxpr.out_avals), 1)
+                self.assertEqual(jaxpr.out_avals[0].shape, (seq_len, 8192))
+                self.assertEqual(jaxpr.out_avals[0].dtype, jnp.bfloat16)
+
+
 if __name__ == "__main__":
     absltest.main()

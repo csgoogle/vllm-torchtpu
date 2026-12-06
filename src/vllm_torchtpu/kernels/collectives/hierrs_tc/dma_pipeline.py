@@ -178,7 +178,7 @@ class DmaManager:
                 dst_ref=dst.at[dst_slice],
                 send_sem=self.phase1_send_sems.at[chip_idx, mb_idx],
                 recv_sem=self.phase1_recv_sems.at[chip_idx, mb_idx],
-                device_id=self.topo.partner_id,
+                device_id=self.topo.partner_mesh_id,
                 device_id_type=pl.DeviceIdType.LOGICAL,
             )
             op.start()
@@ -213,18 +213,23 @@ class DmaManager:
                 k_size = self.config.hc_chunk_size
 
                 neigh_device_id = self.topo.get_neighbor_device_id(dim)
+                neigh_mesh_device_id = self.topo.get_neighbor_mesh_device_id(dim)
                 neighbor_chunk_idx = self.locator.get_phase2_chunk_idx(
                     neigh_device_id, step_idx, op_idx, hcube_dim_idx
                 )
 
-                # Sender and receiver share chunk parity: one packed slice
-                # addresses both ends, except on the last step.
+                # Sender and receiver share chunk parity: step 0 lands at its
+                # packed row, and step s > 0 lands at the step-disjoint XOR row
+                # (`phase2_landing_row`) so fast neighbours can never overwrite
+                # an earlier step's in-flight landing data.
                 src_slice = self.locator.get_packed_slice(
                     neighbor_chunk_idx, chunk_start, k_size
                 )
-                if last_step:
-                    row = self.locator.last_step_landing_row(
-                        self.topo.get_neighbor_chip_id(dim), hcube_dim_idx
+                if step_idx > 0:
+                    row = self.locator.phase2_landing_row(
+                        self.locator.pack(neighbor_chunk_idx),
+                        step_idx,
+                        hcube_dim_idx,
                     )
                     dst_slice = self.locator.get_slice(row, chunk_start, k_size)
                 else:
@@ -234,14 +239,14 @@ class DmaManager:
                     dst_ref=dst.at[dst_slice],
                     send_sem=send_sems.at[step_idx, mb_idx, hcube_dim_idx, op_idx],
                     recv_sem=recv_sems.at[step_idx, mb_idx, hcube_dim_idx, op_idx],
-                    device_id=neigh_device_id,
+                    device_id=neigh_mesh_device_id,
                     device_id_type=pl.DeviceIdType.LOGICAL,
                 )
                 data_op.start()
                 scale_op = None
                 if send_scale:
                     scale_op = self._start_scale_copy(
-                        neigh_device_id,
+                        neigh_mesh_device_id,
                         neighbor_chunk_idx,
                         step_idx,
                         mb_idx,
@@ -516,10 +521,10 @@ class DmaManager:
             d_ref[...] = dequantize_to_bf16(fp8_ref[...], scale) + run_ref[...]
 
         data_index_fn = self.locator.make_phase2_index_fn(step_idx, mb_idx)
-        # The last step lands in rows step 0 never uses (last_step_landing_row).
+        # Step s > 0 lands in step-disjoint rows (`phase2_landing_row`).
         fp8_index_fn = (
-            self.locator.make_phase2_last_step_index_fn(mb_idx)
-            if is_last_step
+            self.locator.make_phase2_landing_index_fn(step_idx, mb_idx)
+            if step_idx > 0
             else data_index_fn
         )
         out_index_fn = (
@@ -543,16 +548,17 @@ class DmaManager:
             op_idx, hcube_dim_idx = grid_indices
             mb_start = mb_idx * self.config.mb_size
             mb_start_idx = mb_start + hcube_dim_idx * self.config.hc_chunk_size
-            if is_last_step:
-                row = self.locator.last_step_landing_row(
-                    self.topo.cur_chip_id, hcube_dim_idx
+            chunk = my_chunk_idx(op_idx, hcube_dim_idx)
+            if step_idx > 0:
+                row = self.locator.phase2_landing_row(
+                    self.locator.pack(chunk), step_idx, hcube_dim_idx
                 )
                 chunk_slice = self.locator.get_slice(
                     row, mb_start_idx, self.config.hc_chunk_size
                 )
             else:
                 chunk_slice = self.locator.get_packed_slice(
-                    my_chunk_idx(op_idx, hcube_dim_idx),
+                    chunk,
                     mb_start_idx,
                     self.config.hc_chunk_size,
                 )

@@ -20,23 +20,79 @@ from jax.experimental import pallas as pl
 from vllm_torchtpu.kernels.collectives.hierrs_tc.config import Config
 
 
-class Topology:
-    def __init__(self, axis_name: str):
-        self.cur_id = jax.lax.axis_index(axis_name)
-        self.cur_chip_id = self.cur_id // 2
-        self.cur_chiplet_bit = self.cur_id % 2
-        self.partner_id = jax.lax.select(
-            self.cur_chiplet_bit == 0, self.cur_id + 1, self.cur_id - 1
+def _lookup_int(table: tuple[int, ...], idx: jax.Array | int) -> jax.Array | int:
+    if isinstance(idx, int):
+        return table[idx]
+    val = jnp.int32(table[0])
+    for i, entry in enumerate(table[1:], start=1):
+        val = jnp.where(idx == i, jnp.int32(entry), val)
+    return val
+
+
+def normalize_mesh_to_phys_chip(
+    mesh_to_phys_chip: tuple[int, ...] | None, num_chips: int
+) -> tuple[int, ...] | None:
+    """Validate optional mesh-chip -> physical-chip permutation (None = identity)."""
+    if mesh_to_phys_chip is None:
+        return None
+    perm = tuple(int(c) for c in mesh_to_phys_chip)
+    if len(perm) != num_chips or sorted(perm) != list(range(num_chips)):
+        raise ValueError(
+            f"mesh_to_phys_chip must be a permutation of 0..{num_chips - 1}; got {perm}"
         )
+    if perm == tuple(range(num_chips)):
+        return None
+    return perm
+
+
+class Topology:
+    def __init__(
+        self,
+        axis_name: str,
+        mesh_to_phys_chip: tuple[int, ...] | None = None,
+    ):
+        self.mesh_id = jax.lax.axis_index(axis_name)
+        self.cur_chiplet_bit = self.mesh_id % 2
+        self.partner_mesh_id = jax.lax.select(
+            self.cur_chiplet_bit == 0, self.mesh_id + 1, self.mesh_id - 1
+        )
+        if mesh_to_phys_chip is None:
+            self._mesh_to_phys_chip: tuple[int, ...] | None = None
+            self._phys_to_mesh_chip: tuple[int, ...] | None = None
+            self.cur_chip_id = self.mesh_id // 2
+            self.cur_id = self.mesh_id
+            self.partner_id = self.partner_mesh_id
+        else:
+            perm = tuple(int(c) for c in mesh_to_phys_chip)
+            inv = [0] * len(perm)
+            for mesh_chip, phys_chip in enumerate(perm):
+                inv[phys_chip] = mesh_chip
+            self._mesh_to_phys_chip = perm
+            self._phys_to_mesh_chip = tuple(inv)
+            self.cur_chip_id = _lookup_int(self._mesh_to_phys_chip, self.mesh_id // 2)
+            self.cur_id = self.cur_chip_id * 2 + self.cur_chiplet_bit
+            self.partner_id = self.cur_chip_id * 2 + (1 - self.cur_chiplet_bit)
 
     def get_device_id(self, chip_id, chiplet_bit):
+        """Physical-chip coordinate `(chip_id, chiplet_bit)` -> logical chunk device id."""
         return chip_id * 2 + chiplet_bit
+
+    def get_mesh_device_id(self, chip_id, chiplet_bit):
+        """Physical-chip coordinate `(chip_id, chiplet_bit)` -> JAX mesh index."""
+        if self._phys_to_mesh_chip is None:
+            return chip_id * 2 + chiplet_bit
+        return _lookup_int(self._phys_to_mesh_chip, chip_id) * 2 + chiplet_bit
 
     def get_neighbor_chip_id(self, dim):
         return self.cur_chip_id ^ (1 << dim)
 
     def get_neighbor_device_id(self, dim):
         return self.get_device_id(self.get_neighbor_chip_id(dim), self.cur_chiplet_bit)
+
+    def get_neighbor_mesh_device_id(self, dim):
+        return self.get_mesh_device_id(
+            self.get_neighbor_chip_id(dim), self.cur_chiplet_bit
+        )
 
 
 class ChunkLocator:
@@ -177,31 +233,70 @@ class ChunkLocator:
 
         return phase2_index_fn
 
-    def last_step_landing_row(self, chip_id, hcube_dim_idx):
-        """Packed row chunk that column half `hcube_dim_idx` of the last
-        hypercube step lands in, on chip `chip_id`.
+    def landing_row_flip_mask(self, step_idx: int, hcube_dim_idx):
+        """XOR mask applied to packed row indices on phase-2 `step_idx` so
+        every step's landing rows are pairwise disjoint across all steps
+        `0..num_hcube_dims-1` with zero extra buffer memory.
 
-        The last step's chunk would otherwise land on one of the slots step 0
-        uses, and nothing stops a sender whose own step 0 is done from writing
-        it while step-0 data from a late chip is still due there. Step 0 only
-        fills rows whose bit along dim `hcube_dim_idx` equals the chip's own,
-        so flipping that bit names a row step 0 never touches: the fix costs
-        no extra memory. Two hypercube steps only (see hier_rs_kernel).
+        Step 0 uses mask 0 (rows with bit `hcube_dim_idx` == chip bit, 2^(D-1)
+        rows). Step `s > 0` flips the `s` already-reduced dims
+        `(hcube_dim_idx + j) % D` for `j < s`, landing in `2^(D-1-s)` rows
+        unused by any earlier or later step (`sum_{s=0}^{D-1} 2^(D-1-s) = 2^D - 1`).
+        For D=2 and s=1, this reduces to `1 << hcube_dim_idx`.
         """
-        return chip_id ^ (1 << hcube_dim_idx)
+        if step_idx == 0:
+            return 0
+        d = self.config.num_hcube_dims
+        if isinstance(hcube_dim_idx, int):
+            mask = 0
+            for j in range(step_idx):
+                mask |= 1 << ((hcube_dim_idx + j) % d)
+            return mask
+        # Traced `hcube_dim_idx` inside emit_pipeline index_map: compute via
+        # JAX bitwise arithmetic without Python control flow on tracers.
+        mask = jnp.int32(0)
+        for j in range(step_idx):
+            dim = (hcube_dim_idx + j) % d
+            mask = mask | (jnp.int32(1) << dim)
+        return mask
 
-    def make_phase2_last_step_index_fn(self, mb_idx):
-        def phase2_last_step_index_fn(chunk_group_idx, hcube_dim_idx):
-            row = self.last_step_landing_row(self.topo.cur_chip_id, hcube_dim_idx)
+    def phase2_landing_row(self, packed_row, step_idx: int, hcube_dim_idx):
+        if step_idx == 0:
+            return packed_row
+        mask = self.landing_row_flip_mask(step_idx, hcube_dim_idx)
+        return packed_row ^ mask
+
+    def last_step_landing_row(self, chip_id, hcube_dim_idx):
+        """Packed row chunk that column slice `hcube_dim_idx` of the last
+        hypercube step lands in, on chip `chip_id`."""
+        return self.phase2_landing_row(
+            chip_id, self.config.num_hcube_dims - 1, hcube_dim_idx
+        )
+
+    def make_phase2_landing_index_fn(self, step_idx: int, mb_idx: int):
+        def phase2_landing_index_fn(chunk_group_idx, hcube_dim_idx):
+            my_chunk_idx = self.get_phase2_chunk_idx(
+                self.topo.cur_id, step_idx, chunk_group_idx, hcube_dim_idx
+            )
+            row = self.phase2_landing_row(
+                self.pack(my_chunk_idx), step_idx, hcube_dim_idx
+            )
             mb_start_idx = mb_idx * self.config.num_hcube_dims + hcube_dim_idx
             return (row, mb_start_idx)
 
-        return phase2_last_step_index_fn
+        return phase2_landing_index_fn
 
-    def make_phase2_last_step_in_index_fn_with_recv_sem(self, mb_idx):
-        def phase2_last_step_in_index_fn_with_recv_sem(grid_indices, ref):
-            _, hcube_dim_idx = grid_indices
-            row = self.last_step_landing_row(self.topo.cur_chip_id, hcube_dim_idx)
+    def make_phase2_landing_in_index_fn_with_recv_sem(
+        self, step_idx: int, mb_idx: int
+    ):
+        def phase2_landing_in_index_fn_with_recv_sem(grid_indices, ref):
+            chunk_group_idx, hcube_dim_idx = grid_indices
+            my_chunk_idx = self.get_phase2_chunk_idx(
+                self.topo.cur_id, step_idx, chunk_group_idx, hcube_dim_idx
+            )
+            row = self.phase2_landing_row(
+                self.pack(my_chunk_idx), step_idx, hcube_dim_idx
+            )
             chunk_slice = self.get_slice(
                 row,
                 mb_idx * self.config.mb_size
@@ -210,7 +305,17 @@ class ChunkLocator:
             )
             return chunk_slice, self.config.hc_chunk_size
 
-        return phase2_last_step_in_index_fn_with_recv_sem
+        return phase2_landing_in_index_fn_with_recv_sem
+
+    def make_phase2_last_step_index_fn(self, mb_idx):
+        return self.make_phase2_landing_index_fn(
+            self.config.num_hcube_dims - 1, mb_idx
+        )
+
+    def make_phase2_last_step_in_index_fn_with_recv_sem(self, mb_idx):
+        return self.make_phase2_landing_in_index_fn_with_recv_sem(
+            self.config.num_hcube_dims - 1, mb_idx
+        )
 
     def make_phase2_out_index_fn(self, step_idx, mb_idx):
         def phase2_out_index_fn(chunk_group_idx, hcube_dim_idx):

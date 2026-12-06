@@ -48,6 +48,8 @@ def make_reduce_scatter_fn(
     order: tuple[int, ...],
     *,
     axis_name: str,
+    mesh_to_phys_chip: tuple[int, ...] | None = None,
+    pad_hidden: bool = False,
     fp8_comm: bool = False,
     fp8_static_scale: float | None = None,
 ):
@@ -70,7 +72,11 @@ def make_reduce_scatter_fn(
     def local(part: jax.Array) -> jax.Array:
         rows, hidden = part.shape
         fp8 = fp8_comm and part.nbytes >= FP8_MIN_BYTES
-        if uses_stream(rows, hidden, part.dtype.itemsize):
+        if (
+            num_devices == 8
+            and mesh_to_phys_chip is None
+            and uses_stream(rows, hidden, part.dtype.itemsize)
+        ):
             if not fp8:
                 return reduce_scatter_stream_local(
                     part, axis_name=axis_name, order=order
@@ -88,6 +94,8 @@ def make_reduce_scatter_fn(
             num_devices=num_devices,
             axis_name=axis_name,
             order=order,
+            mesh_to_phys_chip=mesh_to_phys_chip,
+            pad_hidden=pad_hidden,
             fp8_comm=fp8,
             fp8_static_scale=fp8_static_scale if fp8 else None,
         )
