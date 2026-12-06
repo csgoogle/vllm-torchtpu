@@ -20,6 +20,10 @@ from vllm_torchtpu.kernels.collectives.hierrs_tc.kernel_stream import (
     reduce_scatter_stream_local,
     supports_stream,
 )
+from vllm_torchtpu.kernels.collectives.hierrs_tc.kernel_stream_16 import (
+    reduce_scatter_stream_16_local,
+    supports_stream_16,
+)
 from vllm_torchtpu.kernels.collectives.hierrs_tc.wrapper import (
     hierarchical_reduce_scatter_local,
 )
@@ -52,6 +56,9 @@ def make_reduce_scatter_fn(
     pad_hidden: bool = False,
     fp8_comm: bool = False,
     fp8_static_scale: float | None = None,
+    stream_16: bool = True,
+    block_rows_16: int | None = None,
+    col_widths_16: tuple[int, int, int] | None = None,
 ):
     """Reduce-scatter in which mesh index i gets the block of rank `order[i]`.
 
@@ -88,6 +95,34 @@ def make_reduce_scatter_fn(
                 order=order,
                 fp8_comm=True,
                 fp8_static_scale=fp8_static_scale,
+            )
+        if (
+            num_devices == 16
+            and stream_16
+            and supports_stream_16(
+                rows,
+                hidden,
+                part.dtype.itemsize,
+                block_rows=block_rows_16,
+                fp8_comm=fp8,
+                col_widths=col_widths_16,
+            )
+        ):
+            kwargs = dict(
+                axis_name=axis_name,
+                order=order,
+                mesh_to_phys_chip=mesh_to_phys_chip,
+                block_rows=block_rows_16,
+                col_widths=col_widths_16,
+            )
+            if not fp8:
+                return reduce_scatter_stream_16_local(part, **kwargs)
+            assert fp8_static_scale is not None
+            return reduce_scatter_stream_16_local(
+                part,
+                fp8_comm=True,
+                fp8_static_scale=fp8_static_scale,
+                **kwargs,
             )
         return hierarchical_reduce_scatter_local(
             part,

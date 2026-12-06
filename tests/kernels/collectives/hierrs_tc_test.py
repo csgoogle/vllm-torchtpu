@@ -764,6 +764,100 @@ class HierarchicalReduceScatterPlanningTest(jtu.JaxTestCase):
                 self.assertEqual(jaxpr.out_avals[0].shape, (seq_len, 8192))
                 self.assertEqual(jaxpr.out_avals[0].dtype, jnp.bfloat16)
 
+    def test_16_device_stream_planning_and_vmem_budget(self):
+        from vllm_torchtpu.kernels.collectives.hierrs_tc import kernel_stream_16 as ks16
+
+        self.assertEqual(
+            ks16.col_splits_16(8192), ((0, 2816, 5504), (2816, 2688, 2688))
+        )
+        self.assertEqual(
+            ks16.col_splits_16(8448), ((0, 2816, 5632), (2816, 2816, 2816))
+        )
+        self.assertEqual(
+            ks16.col_splits_16(8192, (2560, 2560, 3072)),
+            ((0, 2560, 5120), (2560, 2560, 3072)),
+        )
+        with self.assertRaises(ValueError):
+            ks16.col_splits_16(8192, (2816, 2816, 2816))
+
+        budget = ks16._VMEM_LIMIT_BYTES - ks16._VMEM_HEADROOM_BYTES
+        for br in (8, 16, 32):
+            bf16_bytes = ks16.scratch_bytes_16(8192, 2, br, fp8_comm=False)
+            fp8_bytes = ks16.scratch_bytes_16(8192, 2, br, fp8_comm=True)
+            self.assertLessEqual(bf16_bytes, budget)
+            self.assertLessEqual(fp8_bytes, budget)
+
+        self.assertEqual(ks16.pick_block_rows_16(512, 8192, 2), 8)
+        self.assertEqual(ks16.pick_block_rows_16(1024, 8192, 2), 16)
+        self.assertEqual(ks16.pick_block_rows_16(2048, 8192, 2), 16)
+        self.assertEqual(ks16.pick_block_rows_16(4096, 8192, 2), 16)
+        for rows in (512, 1024, 2048, 4096):
+            self.assertTrue(ks16.supports_stream_16(rows, 8192, 2))
+        self.assertTrue(ks16.supports_stream_16(4096, 8192, 2, block_rows=32))
+        self.assertFalse(ks16.supports_stream_16(64, 8192, 2))
+
+    @parameterized.parameters(False, True)
+    def test_16_device_stream_jaxpr_traces_cleanly_on_cpu(self, fp8_comm):
+        """Trace zero-pad 16-device 3D VMEM streaming Pallas kernel on abstract
+        TPU7x across T in {512, 1024, 2048, 4096} and block_rows in {8, 16, 32}
+        with hanu's DCP=2 Gray-code mesh and a non-identity EP order."""
+        from vllm_torchtpu.kernels.collectives.hierrs_tc import dispatch as hrs_dispatch
+        from vllm_torchtpu.kernels.collectives.hierrs_tc import kernel_stream_16 as ks16
+
+        hanu_ids = (0, 1, 4, 5, 6, 7, 2, 3, 8, 9, 12, 13, 14, 15, 10, 11)
+        m2p = hrs.mesh_to_phys_chip_from_device_ids(hanu_ids)
+        self.assertEqual(m2p, (0, 2, 3, 1, 4, 6, 7, 5))
+        ep_order = (15, 14, 0, 1, 12, 13, 2, 3, 10, 11, 4, 5, 8, 9, 6, 7)
+
+        abs_dev = jax.sharding.AbstractDevice("TPU7x", 2, "tpu")
+        abs_mesh = jax.sharding.AbstractMesh((16,), ("x",), abstract_device=abs_dev)
+        spec = P("x", None)
+        sharding = jax.sharding.NamedSharding(abs_mesh, spec)
+        with jax.sharding.use_abstract_mesh(abs_mesh):
+            for seq_len in (512, 1024, 2048, 4096):
+                x_spec = jax.ShapeDtypeStruct(
+                    (seq_len * 16, 8192), jnp.bfloat16, sharding=sharding
+                )
+                rs_fn = hrs_dispatch.make_reduce_scatter_fn(
+                    abs_mesh,
+                    ep_order,
+                    axis_name="x",
+                    mesh_to_phys_chip=m2p,
+                    fp8_comm=fp8_comm,
+                    fp8_static_scale=16.0 if fp8_comm else None,
+                )
+                jaxpr = jax.make_jaxpr(rs_fn)(x_spec)
+                self.assertEqual(len(jaxpr.out_avals), 1)
+                self.assertEqual(jaxpr.out_avals[0].shape, (seq_len, 8192))
+                self.assertEqual(jaxpr.out_avals[0].dtype, jnp.bfloat16)
+                # Zero external pad/slice HBM copies in the traced jaxpr.
+                self.assertNotIn("pad", str(jaxpr))
+
+            # Explicit block_rows=8, 16, 32 at T=4096 H=8192.
+            x_4k = jax.ShapeDtypeStruct(
+                (4096 * 16, 8192), jnp.bfloat16, sharding=sharding
+            )
+            for br in (8, 16, 32):
+                jaxpr = jax.make_jaxpr(
+                    lambda x, _br=br: jax.shard_map(
+                        lambda lx: ks16.reduce_scatter_stream_16_local(
+                            lx,
+                            axis_name="x",
+                            order=ep_order,
+                            mesh_to_phys_chip=m2p,
+                            block_rows=_br,
+                            fp8_comm=fp8_comm,
+                            fp8_static_scale=16.0,
+                        ),
+                        mesh=abs_mesh,
+                        in_specs=spec,
+                        out_specs=spec,
+                        check_vma=False,
+                    )(x)
+                )(x_4k)
+                self.assertEqual(jaxpr.out_avals[0].shape, (4096, 8192))
+                self.assertNotIn("pad", str(jaxpr))
+
 
 if __name__ == "__main__":
     absltest.main()
