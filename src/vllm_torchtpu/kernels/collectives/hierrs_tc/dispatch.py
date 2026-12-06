@@ -16,6 +16,10 @@
 import jax
 from jax.sharding import PartitionSpec as P
 
+from vllm_torchtpu.kernels.collectives.hierrs_tc.kernel_ag_stream_16 import (
+    all_gather_stream_16_local,
+    supports_ag_stream_16,
+)
 from vllm_torchtpu.kernels.collectives.hierrs_tc.kernel_stream import (
     reduce_scatter_stream_local,
     supports_stream,
@@ -145,3 +149,58 @@ def make_reduce_scatter_fn(
         )(x)
 
     return reduce_scatter
+
+
+def make_all_gather_16_fn(
+    mesh,
+    *,
+    axis_name: str,
+    order: tuple[int, ...] | None = None,
+    mesh_to_phys_chip: tuple[int, ...] | None = None,
+    block_rows: int | None = None,
+    col_widths: tuple[int, int, int] | None = None,
+):
+    """0-ULP bit-exact 16-device 3D VMEM-streaming All-Gather on `mesh`.
+
+    Input shard per device: `(chunk_rows, hidden)` (e.g. `bf16` or `u8`/`fp8`).
+    Output (replicated): `(16 * chunk_rows, hidden)`, bit-identical to
+    `jax.lax.all_gather(x, axis_name, tiled=True)` when `order is None`.
+    Falls back cleanly to `jax.lax.all_gather` if the shape is not supported.
+    """
+
+    def local(part: jax.Array) -> jax.Array:
+        chunk_rows, hidden = part.shape
+        if supports_ag_stream_16(
+            chunk_rows,
+            hidden,
+            part.dtype.itemsize,
+            block_rows=block_rows,
+            col_widths=col_widths,
+        ):
+            return all_gather_stream_16_local(
+                part,
+                axis_name=axis_name,
+                order=order,
+                mesh_to_phys_chip=mesh_to_phys_chip,
+                block_rows=block_rows,
+                col_widths=col_widths,
+            )
+        out = jax.lax.all_gather(part, axis_name, tiled=True)
+        if order is not None and tuple(order) != tuple(range(16)):
+            inv = [0] * 16
+            for src_m, dst_b in enumerate(order):
+                inv[dst_b] = src_m
+            chunks = out.reshape(16, chunk_rows, hidden)
+            out = chunks[jax.numpy.asarray(inv)].reshape(16 * chunk_rows, hidden)
+        return out
+
+    def all_gather(x: jax.Array) -> jax.Array:
+        return jax.shard_map(
+            local,
+            mesh=mesh,
+            in_specs=P(axis_name, None),
+            out_specs=P(None, None),
+            check_vma=False,
+        )(x)
+
+    return all_gather

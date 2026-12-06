@@ -858,6 +858,53 @@ class HierarchicalReduceScatterPlanningTest(jtu.JaxTestCase):
                 self.assertEqual(jaxpr.out_avals[0].shape, (4096, 8192))
                 self.assertNotIn("pad", str(jaxpr))
 
+    @parameterized.parameters(jnp.bfloat16, jnp.uint8, jnp.float8_e4m3fn)
+    def test_16_device_all_gather_stream_jaxpr_traces_cleanly_on_cpu(self, dtype):
+        """Trace 0-ULP 16-device 3D VMEM streaming All-Gather (`hierag_tc_16`)
+        against abstract TPU7x across bf16, uint8, and float8_e4m3fn for
+        T in {512, 1024, 2048, 4096}, H=8192, hanu Gray-code m2p, zero pad."""
+        from vllm_torchtpu.kernels.collectives.hierrs_tc import dispatch as hrs_dispatch
+        from vllm_torchtpu.kernels.collectives.hierrs_tc import (
+            kernel_ag_stream_16 as kag16,
+        )
+
+        hanu_ids = (0, 1, 4, 5, 6, 7, 2, 3, 8, 9, 12, 13, 14, 15, 10, 11)
+        m2p = hrs.mesh_to_phys_chip_from_device_ids(hanu_ids)
+        self.assertEqual(m2p, (0, 2, 3, 1, 4, 6, 7, 5))
+        itemsize = jnp.dtype(dtype).itemsize
+        budget = kag16._VMEM_LIMIT_BYTES - kag16._VMEM_HEADROOM_BYTES
+        for br in (8, 16, 32):
+            self.assertLessEqual(kag16.scratch_bytes_ag_16(8192, itemsize, br), budget)
+
+        abs_dev = jax.sharding.AbstractDevice("TPU7x", 2, "tpu")
+        abs_mesh = jax.sharding.AbstractMesh((16,), ("x",), abstract_device=abs_dev)
+        spec = P("x", None)
+        sharding = jax.sharding.NamedSharding(abs_mesh, spec)
+        with jax.sharding.use_abstract_mesh(abs_mesh):
+            for total_rows in (512, 1024, 2048, 4096):
+                x_spec = jax.ShapeDtypeStruct(
+                    (total_rows, 8192), dtype, sharding=sharding
+                )
+                ag_fn = hrs_dispatch.make_all_gather_16_fn(
+                    abs_mesh, axis_name="x", mesh_to_phys_chip=m2p
+                )
+                jaxpr = jax.make_jaxpr(ag_fn)(x_spec)
+                self.assertEqual(len(jaxpr.out_avals), 1)
+                self.assertEqual(jaxpr.out_avals[0].shape, (total_rows, 8192))
+                self.assertEqual(jaxpr.out_avals[0].dtype, dtype)
+                self.assertNotIn("pad", str(jaxpr))
+
+            # Explicit block_rows in {8, 16, 32} at T=4096 H=8192.
+            x_4k = jax.ShapeDtypeStruct((4096, 8192), dtype, sharding=sharding)
+            for br in (8, 16, 32):
+                ag_br = hrs_dispatch.make_all_gather_16_fn(
+                    abs_mesh, axis_name="x", mesh_to_phys_chip=m2p, block_rows=br
+                )
+                jaxpr = jax.make_jaxpr(ag_br)(x_4k)
+                self.assertEqual(jaxpr.out_avals[0].shape, (4096, 8192))
+                self.assertEqual(jaxpr.out_avals[0].dtype, dtype)
+                self.assertNotIn("pad", str(jaxpr))
+
 
 if __name__ == "__main__":
     absltest.main()
