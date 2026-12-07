@@ -478,6 +478,14 @@ def _substitute_placeholder_token(
 
 logger = init_logger(__name__)
 
+# Opt-in (default OFF): copy the sampled tokens before seeding a bucketed
+# drafter with them (see sample_tokens, #1935).
+_DRAFT_SEED_CLONE = os.environ.get("TPU_DRAFT_SEED_CLONE", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
 
 def _rotate_precompile_sweep(items: Collection[Any], sweep: str) -> list[Any]:
     """Start this local rank at its own share of a precompile sweep.
@@ -6355,6 +6363,15 @@ class TPUModelRunner(GPUModelRunner):
                     # One bucketed tensor per chunk; the drafter masks the
                     # padded tail on device (no exact-count slice here).
                     device_seed = [sel.view(-1) for sel in combined_selected_tokens]
+                    if _DRAFT_SEED_CLONE:
+                        # Break the alias between the drafter's seed and the
+                        # sampled-token buffer whose async D2H copy (and the
+                        # logprob gather) is still pending: `fit_rows` returns
+                        # its input unchanged when the draft bucket equals the
+                        # sample bucket (all-1-token steps), so the draft
+                        # graph would otherwise run on, and may reuse, that
+                        # very buffer (#1935: token 0 != logprob token).
+                        device_seed = [s.clone() for s in device_seed]
                 else:
                     flat_seed = torch.cat(
                         [
