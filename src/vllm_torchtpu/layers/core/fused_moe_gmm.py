@@ -1146,6 +1146,34 @@ _ERGO_EXPERT_REPLICAS_MAX_TOKENS = int(
 )
 
 
+def _ergo_r2_prefill_balance_mode() -> str:
+    """Opt-in replicated-expert load balancing for large gmm_v2 prefill buckets.
+
+    Env ``ERGO_R2_PREFILL_BALANCE``:
+      - ``"0"`` / ``"off"`` (default): disabled (primary-only routing on large buckets).
+      - ``"1"`` / ``"load"``: 8-iter damped diffusion on ``[e_tot]`` for ``R=2``
+        (eliminates ~96% of prefill straggler imbalance with zero collectives),
+        uniform hash split for ``R > 2``.
+      - ``"parity"``: uniform hash split across replicas for hot experts (ablation).
+    """
+    raw = os.environ.get("ERGO_R2_PREFILL_BALANCE", "0").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return "off"
+    if raw in ("parity", "uniform", "hash"):
+        return "parity"
+    return "load"
+
+
+def _ergo_r2_prefill_min_tok() -> int:
+    """Minimum token count for an expert to split across replicas in prefill.
+
+    Cold experts with ``cnt_e < ERGO_R2_PREFILL_MIN_TOK`` (default 64) route
+    solely to primary ``k=0`` so replica slots stay ``group_sizes == 0`` with
+    zero HBM weight DMA.
+    """
+    return max(0, int(os.environ.get("ERGO_R2_PREFILL_MIN_TOK", "64")))
+
+
 def _env_ergo_ep_submesh_r2() -> bool:
     """True when ``ERGO_EP_SUBMESH_R2=1`` (opt-in Z-half mirrored EP=16 cubes on 2x2x4)."""
     return os.environ.get("ERGO_EP_SUBMESH_R2", "0").strip().lower() not in (
@@ -1246,6 +1274,94 @@ def build_ergo_replica_owners(
         tuple((e // n_prim + shifts[k][e % n_prim]) % ep_size for k in range(num_replicas))
         for e in range(num_experts)
     )
+
+
+def route_replicated_prefill_experts(
+    topk_ids: jax.Array,
+    topk_weights: jax.Array,
+    my_ep_rank: jax.Array,
+    *,
+    ep_size: int,
+    n_prim: int,
+    ep_num_replicas: int,
+    mode: str = "load",
+    min_tok: int = 64,
+) -> tuple[jax.Array, jax.Array]:
+    """Deterministic zero-collective replicated-expert routing for gmm_v2 prefill.
+
+    Maps every valid ``(token, topk_slot)`` pair to exactly one of its
+    ``ep_num_replicas`` owner ranks and returns ``(local_ids, masked_weights)``
+    where owned pairs hold local slot indices in ``[0, n_prim * ep_num_replicas)``
+    and non-owned / invalid / padded pairs hold ``(-1, 0.0)``.
+
+    Cold experts (``cnt_e < min_tok``) route solely to primary (``k=0``) so
+    replica weight slots receive ``group_sizes == 0`` (zero HBM DMA). Hot
+    experts split across their replica owners using either 8-iteration damped
+    load diffusion (``mode="load"``, ``R=2``) or period-immune hash parity
+    (``mode="parity"`` or ``R > 2``).
+    """
+    e_tot = n_prim * ep_size
+    owners_arr = jnp.asarray(
+        build_ergo_replica_owners(e_tot, ep_size, ep_num_replicas),
+        dtype=jnp.int32,
+    )
+    valid_in = (topk_ids >= 0) & (topk_ids < e_tot) & (topk_weights != 0)
+    safe_ids = jnp.where(valid_in, topk_ids.astype(jnp.int32), jnp.int32(0))
+
+    cnt = jnp.zeros((e_tot,), dtype=jnp.int32).at[safe_ids.reshape(-1)].add(
+        valid_in.reshape(-1).astype(jnp.int32)
+    )
+    hot_thresh = jnp.int32(max(1, int(min_tok)))
+    is_hot = cnt >= hot_thresh
+
+    # Period-immune uint32 bit-mix hash per (token_idx, expert_id): immune to
+    # repeating 2/4-token code patterns while staying O(T * K) lightweight ALU.
+    t_idx = jnp.arange(topk_ids.shape[0], dtype=jnp.uint32)[:, None]
+    e_u32 = safe_ids.astype(jnp.uint32)
+    h = (t_idx * jnp.uint32(0x9E3779B1)) ^ (e_u32 * jnp.uint32(0x85EBCA6B))
+    h = h ^ (h >> jnp.uint32(16))
+    h = h * jnp.uint32(0x7FEB352D)
+    h = h ^ (h >> jnp.uint32(15))
+
+    if ep_num_replicas == 2 and mode == "load":
+        o0 = owners_arr[:, 0]
+        o1 = owners_arr[:, 1]
+        cnt_f = cnt.astype(jnp.float32)
+        hot_f = is_hot.astype(jnp.float32)
+        f1 = jnp.where(is_hot, jnp.float32(0.5), jnp.float32(0.0))
+        for _ in range(8):
+            loads = (
+                jnp.zeros((ep_size,), dtype=jnp.float32)
+                .at[o0]
+                .add(cnt_f * (jnp.float32(1.0) - f1))
+                .at[o1]
+                .add(cnt_f * f1)
+            )
+            l0 = loads[o0]
+            l1 = loads[o1]
+            diff = (l0 - l1) / (l0 + l1 + jnp.float32(1.0))
+            f1 = (
+                jnp.clip(
+                    f1 + jnp.float32(0.8) * diff,
+                    jnp.float32(0.0),
+                    jnp.float32(1.0),
+                )
+                * hot_f
+            )
+        thresh = jnp.rint(f1 * jnp.float32(256.0)).astype(jnp.int32)
+        u256 = (h & jnp.uint32(255)).astype(jnp.int32)
+        rep_k = jnp.where(u256 < thresh[safe_ids], jnp.int32(1), jnp.int32(0))
+    else:
+        u_rep = (h % jnp.uint32(ep_num_replicas)).astype(jnp.int32)
+        rep_k = jnp.where(is_hot[safe_ids], u_rep, jnp.int32(0))
+
+    assigned_owner = owners_arr[safe_ids, rep_k]
+    my_rank = my_ep_rank.reshape(()).astype(jnp.int32)
+    keep = valid_in & (assigned_owner == my_rank)
+    local_slot = rep_k * jnp.int32(n_prim) + (safe_ids % jnp.int32(n_prim))
+    out_ids = jnp.where(keep, local_slot, jnp.full_like(local_slot, -1))
+    out_weights = jnp.where(keep, topk_weights, jnp.zeros_like(topk_weights))
+    return out_ids, out_weights
 
 
 def assign_replicated_experts_jax(
@@ -3798,15 +3914,71 @@ def fused_moe_func(
                 ep_size=ep_size,
                 my_ep_rank=my_ep_rank,
             )
-        # Large buckets route ONLY to primary [0..n_prim) experts without slicing
-        # w1/w2 (XLA materializes w1[:n_prim] as a 59.4 ms/step 18 GB HBM copy!).
-        # Replica slots [n_prim..n_prim*R) receive group_sizes==0 and are skipped
-        # with zero DMA and zero compute by vmem_moe, gmm_v2, and expert_major_rms_norm.
-        active_local_experts = n_prim
+        # Large buckets default to primary-only [0..n_prim) experts without
+        # slicing w1/w2 (XLA materializes w1[:n_prim] as a 59.4 ms/step 18 GB
+        # HBM copy!). When opt-in ERGO_R2_PREFILL_BALANCE is enabled on the
+        # gmm_v2 prefill path (not vmem_moe), deterministically route hot
+        # experts across all ep_num_replicas slots [0..n_prim*R) to eliminate
+        # prefill gmm straggler barrier wait with zero extra collectives.
+        r2_prefill_mode = _ergo_r2_prefill_balance_mode()
+        will_use_vmem = (
+            row_info is None
+            and not return_rows
+            and expert_output_norm_scale is not None
+            and can_use_ergo_small_batch_vmem_moe(
+                hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                w1_bias,
+                w2_bias,
+                expert_output_norm_scale,
+                activation=activation,
+                rhs_quant_dtype=rhs_quant_dtype,
+                topk=topk,
+            )
+        )
+        if (
+            r2_prefill_mode != "off"
+            and row_info is None
+            and not return_rows
+            and not will_use_vmem
+        ):
+            r2_min_tok = _ergo_r2_prefill_min_tok()
+            logger.info_once(
+                "Selected Ergo replicated prefill gmm_v2 balancing "
+                "(mode=%s, min_tok=%d, replicas=%d, ep_size=%d, local_e=%d)",
+                r2_prefill_mode,
+                r2_min_tok,
+                ep_num_replicas,
+                ep_size,
+                w1.shape[0],
+            )
+            my_ep_rank = experts_start // jnp.int32(n_prim)
+            topk_ids, topk_weights = route_replicated_prefill_experts(
+                topk_ids,
+                topk_weights,
+                my_ep_rank,
+                ep_size=ep_size,
+                n_prim=n_prim,
+                ep_num_replicas=ep_num_replicas,
+                mode=r2_prefill_mode,
+                min_tok=r2_min_tok,
+            )
+            active_local_experts = w1.shape[0]
+            ep_ids_remapped = True
+        else:
+            # Replica slots [n_prim..n_prim*R) receive group_sizes==0 and are
+            # skipped with zero DMA and zero compute by vmem_moe, gmm_v2, and
+            # expert_major_rms_norm.
+            active_local_experts = n_prim
+            ep_ids_remapped = False
     else:
         active_local_experts = w1.shape[0]
+        ep_ids_remapped = False
 
-    if use_ep and experts_start is not None:
+    if use_ep and experts_start is not None and not ep_ids_remapped:
         local_ids = topk_ids - experts_start
         valid = (local_ids >= 0) & (local_ids < active_local_experts)
         topk_weights = jnp.where(valid, topk_weights, jnp.zeros_like(topk_weights))

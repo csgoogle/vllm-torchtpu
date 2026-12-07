@@ -4926,3 +4926,344 @@ def test_ergo_sp_hierag_tc_16_eligibility_and_tpu7x_lowering(monkeypatch):
                 )
                 assert "custom_call" in hlo
                 assert "stablehlo.pad" not in hlo, f"Unexpected pad in HLO for {dt} T={total_t}"
+
+
+def test_ergo_r2_prefill_balance_partition_and_skew() -> None:
+    """Replicated prefill routing partitions every (token, slot) exactly once and crushes skew."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    np = pytest.importorskip("numpy")
+
+    from vllm_torchtpu.layers.core.fused_moe_gmm import (
+        build_ergo_replica_shifts,
+        route_replicated_prefill_experts,
+    )
+
+    rng = np.random.default_rng(20261208)
+
+    for ep, e_tot, r_cnt, mode, min_tok in (
+        (16, 256, 2, "load", 64),
+        (16, 256, 2, "load", 0),
+        (16, 256, 2, "parity", 64),
+        (32, 256, 2, "load", 32),
+        (8, 64, 3, "load", 16),
+    ):
+        n_prim = e_tot // ep
+        shifts = build_ergo_replica_shifts(e_tot, ep, r_cnt)
+        # Inverse table: (rank, local_slot) -> global expert id.
+        inv_e = np.empty((ep, n_prim * r_cnt), dtype=np.int32)
+        for r in range(ep):
+            for k in range(r_cnt):
+                for j in range(n_prim):
+                    inv_e[r, k * n_prim + j] = ((r - shifts[k][j]) % ep) * n_prim + j
+
+        t_tok, top_k = 1024, 8
+        # Build heavily skewed batch: ranks 0..2 get ~3x average tokens, plus cold experts + padded tail.
+        probs = np.ones(e_tot, dtype=np.float64)
+        probs[: 3 * n_prim] = 6.0
+        probs[-n_prim:] = 0.08  # cold experts (< min_tok)
+        probs /= probs.sum()
+        ids_np = np.empty((t_tok, top_k), dtype=np.int32)
+        for t in range(t_tok):
+            ids_np[t] = rng.choice(e_tot, size=top_k, replace=False, p=probs)
+        w_np = rng.uniform(0.05, 0.25, size=(t_tok, top_k)).astype(np.float32)
+        # Zero out final 32 padded tokens + inject -1 on final 8.
+        w_np[-32:] = 0.0
+        ids_np[-8:] = -1
+
+        ids_j = jnp.asarray(ids_np)
+        w_j = jnp.asarray(w_np)
+        ranks_j = jnp.arange(ep, dtype=jnp.int32)
+        route_all = jax.jit(
+            jax.vmap(
+                lambda r: route_replicated_prefill_experts(
+                    ids_j,
+                    w_j,
+                    r,
+                    ep_size=ep,
+                    n_prim=n_prim,
+                    ep_num_replicas=r_cnt,
+                    mode=mode,
+                    min_tok=min_tok,
+                )
+            )
+        )
+        out_ids, out_w = jax.device_get(route_all(ranks_j))
+
+        # 1. Exact partition invariant: every valid (t, k) assigned to exactly ONE rank
+        #    at a local slot whose global expert matches ids_np[t, k], with identical weight.
+        owned = out_ids >= 0
+        valid_gt = (ids_np >= 0) & (ids_np < e_tot) & (w_np != 0)
+        assert np.array_equal(owned.sum(axis=0), valid_gt.astype(np.int32))
+        assert np.all(out_w[~owned] == 0.0)
+        assert np.allclose(out_w.sum(axis=0), np.where(valid_gt, w_np, 0.0), atol=0.0, rtol=0.0)
+        # Verify global expert identity at assigned (rank, local_slot).
+        r_idx, t_idx, k_idx = np.nonzero(owned)
+        slot_idx = out_ids[r_idx, t_idx, k_idx]
+        assert np.all((slot_idx >= 0) & (slot_idx < n_prim * r_cnt))
+        assert np.array_equal(inv_e[r_idx, slot_idx], ids_np[t_idx, k_idx])
+
+        # 2. Cold experts (cnt < min_tok) must never touch replica slots [n_prim..n_prim*R).
+        if min_tok > 0:
+            cnt = np.bincount(ids_np[valid_gt], minlength=e_tot)
+            cold_experts = set(np.nonzero(cnt < min_tok)[0].tolist())
+            replica_mask = owned & (out_ids >= n_prim)
+            rr, rt, rk = np.nonzero(replica_mask)
+            for r_v, s_v in zip(rr.tolist(), out_ids[rr, rt, rk].tolist()):
+                assert int(inv_e[r_v, s_v]) not in cold_experts
+
+        # 3. Empty/all-padded batch -> zero owned pairs across all ranks.
+        z_ids, z_w = jax.device_get(
+            jax.vmap(
+                lambda r: route_replicated_prefill_experts(
+                    ids_j,
+                    jnp.zeros_like(w_j),
+                    r,
+                    ep_size=ep,
+                    n_prim=n_prim,
+                    ep_num_replicas=r_cnt,
+                    mode=mode,
+                    min_tok=min_tok,
+                )
+            )(ranks_j)
+        )
+        assert int((z_ids >= 0).sum()) == 0
+        assert float(np.abs(z_w).max()) == 0.0
+
+    # 4. Skewed T=4096 EP=16 R=2 load-balance verification: mode="load" crushes primary skew.
+    ep, e_tot, r_cnt = 16, 256, 2
+    n_prim = e_tot // ep
+    t_tok, top_k = 4096, 8
+    probs = np.ones(e_tot, dtype=np.float64)
+    probs[: 3 * n_prim] = 4.5  # ranks 0..2 get ~2.6x average load!
+    probs /= probs.sum()
+    ids_np = np.empty((t_tok, top_k), dtype=np.int32)
+    for t in range(t_tok):
+        ids_np[t] = rng.choice(e_tot, size=top_k, replace=False, p=probs)
+    w_np = np.full((t_tok, top_k), 0.125, dtype=np.float32)
+
+    prim_loads = np.bincount(ids_np.reshape(-1) // n_prim, minlength=ep)
+    mean_load = prim_loads.mean()
+    prim_ratio = prim_loads.max() / mean_load
+    assert prim_ratio > 2.2
+
+    ranks_j = jnp.arange(ep, dtype=jnp.int32)
+    load_ids, _ = jax.device_get(
+        jax.vmap(
+            lambda r: route_replicated_prefill_experts(
+                jnp.asarray(ids_np),
+                jnp.asarray(w_np),
+                r,
+                ep_size=ep,
+                n_prim=n_prim,
+                ep_num_replicas=r_cnt,
+                mode="load",
+                min_tok=64,
+            )
+        )(ranks_j)
+    )
+    par_ids, _ = jax.device_get(
+        jax.vmap(
+            lambda r: route_replicated_prefill_experts(
+                jnp.asarray(ids_np),
+                jnp.asarray(w_np),
+                r,
+                ep_size=ep,
+                n_prim=n_prim,
+                ep_num_replicas=r_cnt,
+                mode="parity",
+                min_tok=64,
+            )
+        )(ranks_j)
+    )
+    load_ratio = (load_ids >= 0).sum(axis=(1, 2)).max() / mean_load
+    par_ratio = (par_ids >= 0).sum(axis=(1, 2)).max() / mean_load
+    assert load_ratio < 1.15, f"Expected load_ratio < 1.15, got {load_ratio:.4f}"
+    assert load_ratio < par_ratio - 0.30, (
+        f"Expected damped diffusion ({load_ratio:.4f}) to beat parity ({par_ratio:.4f})"
+    )
+
+
+def test_ergo_r2_prefill_balance_fused_moe_func_parity(monkeypatch) -> None:
+    """End-to-end fused_moe_func parity: ERGO_R2_PREFILL_BALANCE matches primary-only EP sum."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    np = pytest.importorskip("numpy")
+
+    import vllm_torchtpu.layers.core.fused_moe_gmm as fm
+    from vllm_torchtpu.layers.core.fused_moe_gmm import (
+        build_ergo_replica_shifts,
+        fused_moe_func,
+    )
+
+    def _cpu_gmm_wrapper(
+        lhs,
+        rhs,
+        rhs_scale,
+        rhs_bias,
+        group_sizes,
+        group_offset,
+        zero_initialize=False,
+        fuse_act=None,
+        preferred_element_type=None,
+        rhs_quant_dtype=None,
+        expected_m=None,
+    ):
+        del rhs_scale, rhs_bias, group_offset, zero_initialize, rhs_quant_dtype, expected_m
+        m = lhs.shape[0]
+        local_e = rhs.shape[0]
+        ends = jnp.cumsum(group_sizes, dtype=jnp.int32)
+        valid_count = ends[-1]
+        row_idx = jnp.arange(m, dtype=jnp.int32)
+        e_of_row = jnp.clip(jnp.searchsorted(ends, row_idx, side="right"), 0, local_e - 1)
+        out = jnp.einsum(
+            "mk,mkn->mn",
+            lhs.astype(jnp.float32),
+            rhs[e_of_row].astype(jnp.float32),
+        )
+        if fuse_act == "relu2_no_mul":
+            r = jnp.maximum(out, 0.0)
+            out = r * r
+        out_dt = preferred_element_type or lhs.dtype
+        out = out.astype(out_dt)
+        # Inject NaN past valid_count to verify prefix-only safety on TPU/CPU.
+        return jnp.where((row_idx < valid_count)[:, None], out, jnp.asarray(jnp.nan, dtype=out_dt))
+
+    monkeypatch.setattr(fm, "gmm_wrapper", _cpu_gmm_wrapper)
+
+    ep, n_prim, r_cnt = 4, 4, 2
+    e_tot = ep * n_prim
+    t_tok, h, inter, top_k = 256, 128, 128, 4
+    rng = np.random.default_rng(77)
+
+    x_bf16 = jnp.asarray(rng.normal(0.0, 0.5, size=(t_tok, h)), dtype=jnp.bfloat16)
+    w1_full = jnp.asarray(rng.normal(0.0, 0.08, size=(e_tot, h, inter)), dtype=jnp.bfloat16)
+    w2_full = jnp.asarray(rng.normal(0.0, 0.08, size=(e_tot, inter, h)), dtype=jnp.bfloat16)
+    norm_full = jnp.asarray(rng.uniform(0.7, 1.3, size=(e_tot, h)), dtype=jnp.float32)
+
+    # Skewed routing with hot experts (>= 32 tok) + cold experts (< 32 tok) + padded tail.
+    probs = np.ones(e_tot, dtype=np.float64)
+    probs[:n_prim] = 6.0
+    probs[-n_prim:] = 0.2
+    probs /= probs.sum()
+    ids_np = np.empty((t_tok, top_k), dtype=np.int32)
+    for t in range(t_tok):
+        ids_np[t] = rng.choice(e_tot, size=top_k, replace=False, p=probs)
+    w_np = rng.uniform(0.1, 0.4, size=(t_tok, top_k)).astype(np.float32)
+    w_np[-16:] = 0.0  # padded tail tokens
+    ids_j = jnp.asarray(ids_np)
+    w_j = jnp.asarray(w_np)
+
+    shifts = build_ergo_replica_shifts(e_tot, ep, r_cnt)
+
+    def _run_all_ranks(balance_mode: str, min_tok: int) -> np.ndarray:
+        monkeypatch.setenv("ERGO_R2_PREFILL_BALANCE", balance_mode)
+        monkeypatch.setenv("ERGO_R2_PREFILL_MIN_TOK", str(min_tok))
+        monkeypatch.setattr(fm, "_ERGO_SMALL_BATCH_VMEM_MOE", False)
+        total = np.zeros((t_tok, h), dtype=np.float32)
+        for r in range(ep):
+            slot_e = [
+                ((r - shifts[k][j]) % ep) * n_prim + j
+                for k in range(r_cnt)
+                for j in range(n_prim)
+            ]
+            idx = jnp.asarray(slot_e, dtype=jnp.int32)
+            out_r = fused_moe_func(
+                x_bf16,
+                w1_full[idx],
+                w2_full[idx],
+                None,
+                None,
+                None,
+                None,
+                w_j,
+                ids_j,
+                jnp.int32(r * n_prim),
+                topk=top_k,
+                activation="relu2_no_mul",
+                use_ep=True,
+                use_sparse_core=False,
+                skip_padded_tokens=True,
+                expert_output_norm_scale=norm_full[idx],
+                expert_output_norm_eps=1e-6,
+                ep_num_replicas=r_cnt,
+                ep_size=ep,
+            )
+            total += np.asarray(out_r, dtype=np.float32)
+        return total
+
+    ref = _run_all_ranks("0", 32)
+    # Padded tail must stay strictly zero and non-NaN.
+    assert np.all(np.isfinite(ref))
+    assert float(np.abs(ref[-16:]).max()) == 0.0
+
+    for mode in ("load", "parity"):
+        cand = _run_all_ranks(mode, 32)
+        assert np.all(np.isfinite(cand))
+        assert float(np.abs(cand[-16:]).max()) == 0.0
+        max_abs = float(np.abs(cand - ref).max())
+        denom = float(np.linalg.norm(ref) * np.linalg.norm(cand)) + 1e-12
+        cos = float(np.sum(ref * cand) / denom)
+        assert max_abs < 1.5e-2, f"mode={mode} max_abs={max_abs}"
+        assert cos > 0.99999, f"mode={mode} cos={cos}"
+
+
+def test_ergo_r2_prefill_balance_tpu7x_lowering(monkeypatch) -> None:
+    """Production T=4096 EP=16 R=2 fused_moe_func lowers cleanly to TPU7x with zero collectives."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.sharding import AbstractDevice, AbstractMesh, AxisType, use_abstract_mesh
+
+    from vllm_torchtpu.layers.core.fused_moe_gmm import fused_moe_func
+
+    monkeypatch.setenv("ERGO_R2_PREFILL_BALANCE", "1")
+    monkeypatch.setenv("ERGO_R2_PREFILL_MIN_TOK", "64")
+
+    mesh1 = AbstractMesh(
+        (1,),
+        ("x",),
+        axis_types=(AxisType.Auto,),
+        abstract_device=AbstractDevice("TPU7x", num_cores=2, platform="tpu"),
+    )
+    t_tok, h, inter, top_k = 4096, 8192, 4096, 8
+    ep_size, r_cnt, local_e = 16, 2, 32
+    with use_abstract_mesh(mesh1):
+        fn = jax.jit(
+            lambda x, w1, w2, w, ids, ns, es: fused_moe_func(
+                x,
+                w1,
+                w2,
+                None,
+                None,
+                None,
+                None,
+                w,
+                ids,
+                es,
+                topk=top_k,
+                activation="relu2_no_mul",
+                use_ep=True,
+                use_sparse_core=True,
+                skip_padded_tokens=True,
+                expert_output_norm_scale=ns,
+                expert_output_norm_eps=1e-6,
+                ep_num_replicas=r_cnt,
+                ep_size=ep_size,
+            )
+        )
+        hlo = (
+            fn.trace(
+                jax.ShapeDtypeStruct((t_tok, h), jnp.bfloat16),
+                jax.ShapeDtypeStruct((local_e, h, inter), jnp.bfloat16),
+                jax.ShapeDtypeStruct((local_e, inter, h), jnp.bfloat16),
+                jax.ShapeDtypeStruct((t_tok, top_k), jnp.float32),
+                jax.ShapeDtypeStruct((t_tok, top_k), jnp.int32),
+                jax.ShapeDtypeStruct((local_e, h), jnp.float32),
+                jax.ShapeDtypeStruct((), jnp.int32),
+            )
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
+        )
+    assert "gmm_v2" in hlo
+    assert "ergo_expert_major_rms_norm_e32_h8192" in hlo
+    assert "all-gather" not in hlo and "all-reduce" not in hlo and "all-to-all" not in hlo
