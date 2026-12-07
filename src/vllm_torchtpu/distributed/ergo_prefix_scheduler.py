@@ -192,6 +192,16 @@ class ErgoPrefixScheduler(AsyncScheduler):
         )
         self._hold_stalled_steps: dict[str, int] = {}
         self._hold_total_holds: int = 0
+        # Opt-in (default OFF): never let a local prefix-cache hit leave a
+        # single token to compute. A 1-token first step under spec decode +
+        # async scheduling corrupts the first output token at T>0 (#1906:
+        # rem=1 5/5 corrupt, rem>=2 45/45 clean). Capping the hit at
+        # num_tokens - 2 makes a block-aligned hit leave >= 2 tokens; it only
+        # ever shortens hits, so outputs stay exact. Local hits only: KV
+        # connector (P->D) requests keep their external hits.
+        self._min_first_step_tokens2 = _env_bool(
+            "TPU_SCHED_MIN_FIRST_STEP_TOKENS2", False
+        )
 
         self._step_wall_time: float = 0.0
         self._step_num_decoding: int = 0
@@ -234,6 +244,22 @@ class ErgoPrefixScheduler(AsyncScheduler):
             self._kv_prefetch_n,
             self._kv_prefetch_reserve,
         )
+        if self._min_first_step_tokens2:
+            logger.info(
+                "ErgoPrefixScheduler: TPU_SCHED_MIN_FIRST_STEP_TOKENS2=1 "
+                "(local prefix hits capped at num_tokens - 2)"
+            )
+
+    def add_request(self, request: Request) -> None:
+        if (
+            getattr(self, "_min_first_step_tokens2", False)
+            and getattr(self, "connector", None) is None
+            and int(getattr(self, "num_spec_tokens", 0) or 0) > 0
+            and getattr(request, "prefix_cache_hit_limit", 0) is None
+            and int(request.num_tokens) >= 2
+        ):
+            request.prefix_cache_hit_limit = int(request.num_tokens) - 2
+        super().add_request(request)
 
     _KV_PREFETCH_LOG_INTERVAL_S = 60.0
 

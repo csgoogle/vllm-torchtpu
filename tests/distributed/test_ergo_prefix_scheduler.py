@@ -403,3 +403,45 @@ def test_hold_long_prefill_default_off_and_paw_warm_cut_ahead(monkeypatch):
     )
     sched.schedule()
     assert sched._is_hold_stalled(cold_722k)
+
+
+def test_min_first_step_tokens2_caps_local_prefix_hit(monkeypatch):
+    """#1906: a 1-token first step (rem=1) corrupts token 0 at T>0. With
+    TPU_SCHED_MIN_FIRST_STEP_TOKENS2=1 (no KV connector, spec decode on) a new
+    request's local prefix hit is capped at num_tokens - 2, so a block-aligned
+    hit always leaves >= 2 tokens. Off by default and with a KV connector."""
+    added: list[object] = []
+    monkeypatch.setattr(
+        eps.AsyncScheduler, "add_request", lambda self, req: added.append(req)
+    )
+
+    def req(num_tokens, limit=None):
+        return types.SimpleNamespace(num_tokens=num_tokens, prefix_cache_hit_limit=limit)
+
+    sched = _make_sched()
+    sched.connector = None
+    sched.num_spec_tokens = 8
+    sched._min_first_step_tokens2 = False
+    r = req(3073)
+    sched.add_request(r)
+    assert r.prefix_cache_hit_limit is None and added[-1] is r
+
+    sched._min_first_step_tokens2 = True
+    r = req(3073)
+    sched.add_request(r)
+    assert r.prefix_cache_hit_limit == 3071  # hit <= 3071 -> 512-aligned 2560
+    # Explicit limits (prompt logprobs / skip cache) are left alone.
+    r = req(3073, limit=0)
+    sched.add_request(r)
+    assert r.prefix_cache_hit_limit == 0
+    # P->D decode engines (KV connector) keep their external hits.
+    sched.connector = object()
+    r = req(3073)
+    sched.add_request(r)
+    assert r.prefix_cache_hit_limit is None
+    # No spec decode: unchanged.
+    sched.connector = None
+    sched.num_spec_tokens = 0
+    r = req(3073)
+    sched.add_request(r)
+    assert r.prefix_cache_hit_limit is None
