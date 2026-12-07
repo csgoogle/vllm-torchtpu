@@ -445,3 +445,27 @@ def test_min_first_step_tokens2_caps_local_prefix_hit(monkeypatch):
     r = req(3073)
     sched.add_request(r)
     assert r.prefix_cache_hit_limit is None
+
+
+def test_no_pad_spec_decode_sets_neutral_dynamic_lookup():
+    """#2018: vLLM pads a 1-token first step to 1+K dummy [-1] drafts unless a
+    dynamic spec lookup is set. TPU_SCHED_NO_PAD_SPEC_DECODE=1 installs a lookup
+    that always returns K (static schedule otherwise unchanged)."""
+    sched = _make_sched()
+    sched.num_spec_tokens = 8
+    sched.scheduler_config = types.SimpleNamespace(max_num_seqs=64)
+    sched.dynamic_sd_lookup = None
+    sched._no_pad_spec_decode = False
+    sched._apply_no_pad_spec_decode()
+    assert sched.dynamic_sd_lookup is None
+    sched._no_pad_spec_decode = True
+    sched._apply_no_pad_spec_decode()
+    assert sched.dynamic_sd_lookup == [8] * 65
+    # Never overrides a configured dynamic schedule, or acts without spec.
+    sched.dynamic_sd_lookup = [1, 2, 3]
+    sched._apply_no_pad_spec_decode()
+    assert sched.dynamic_sd_lookup == [1, 2, 3]
+    sched.dynamic_sd_lookup = None
+    sched.num_spec_tokens = 0
+    sched._apply_no_pad_spec_decode()
+    assert sched.dynamic_sd_lookup is None

@@ -202,6 +202,16 @@ class ErgoPrefixScheduler(AsyncScheduler):
         self._min_first_step_tokens2 = _env_bool(
             "TPU_SCHED_MIN_FIRST_STEP_TOKENS2", False
         )
+        # Opt-in (default OFF) root-cause fix for #1900/#2018: vLLM pads a new
+        # request whose first step has 1 token (rem=1: full local prefix hit,
+        # or the P->D handoff) to 1 + K with K dummy [-1] drafts ("preserve
+        # full cudagraph"). On TPU those dummy drafts reach the probabilistic
+        # rejection sampler without stored draft probs and get accepted at T>0,
+        # corrupting token 0. vLLM skips that padding when a dynamic spec
+        # lookup is configured; a lookup that always returns K is otherwise
+        # identical to the static schedule, so it disables only the padding.
+        self._no_pad_spec_decode = _env_bool("TPU_SCHED_NO_PAD_SPEC_DECODE", False)
+        self._apply_no_pad_spec_decode()
 
         self._step_wall_time: float = 0.0
         self._step_num_decoding: int = 0
@@ -249,6 +259,22 @@ class ErgoPrefixScheduler(AsyncScheduler):
                 "ErgoPrefixScheduler: TPU_SCHED_MIN_FIRST_STEP_TOKENS2=1 "
                 "(local prefix hits capped at num_tokens - 2)"
             )
+        if self._no_pad_spec_decode:
+            logger.info(
+                "ErgoPrefixScheduler: TPU_SCHED_NO_PAD_SPEC_DECODE=1 "
+                "(no dummy-draft padding of 1-token first steps; lookup=%s)",
+                "set" if getattr(self, "dynamic_sd_lookup", None) else "unchanged",
+            )
+
+    def _apply_no_pad_spec_decode(self) -> None:
+        k = int(getattr(self, "num_spec_tokens", 0) or 0)
+        if (
+            getattr(self, "_no_pad_spec_decode", False)
+            and k > 0
+            and getattr(self, "dynamic_sd_lookup", None) is None
+        ):
+            max_seqs = int(self.scheduler_config.max_num_seqs)
+            self.dynamic_sd_lookup = [k] * (max_seqs + 1)
 
     def add_request(self, request: Request) -> None:
         if (
