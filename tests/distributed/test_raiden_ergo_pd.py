@@ -1068,6 +1068,95 @@ def test_toy_proxy_direct_decode_kv_residency_gate():
     assert mod._DirectDecodeTracker(1, 0).resident("x", 0)
 
 
+def test_toy_proxy_max_inflight_per_decode_gates_before_prefill():
+    """--max-inflight-per-decode 1: a 2nd request for the same decode replica
+    waits for the 1st stream to end before its prefill hop (no Stage-3 KV
+    pinned while queued); slots and inflight counts are released."""
+    import asyncio
+    import itertools
+
+    mod = _load_toy_proxy("toy_proxy_server_slots_test")
+    events: list[str] = []
+
+    async def scenario():
+        gate = asyncio.Event()
+
+        class _Resp:
+            status_code = 200
+
+            def __init__(self, body=None):
+                self._body = body or {}
+
+            def json(self):
+                return self._body
+
+            def raise_for_status(self):
+                return None
+
+            async def aread(self):
+                return b""
+
+            async def aiter_bytes(self):
+                yield b"data: {}\n\n"
+                await gate.wait()
+
+        class _Stream:
+            async def __aenter__(self):
+                return _Resp()
+
+            async def __aexit__(self, *exc):
+                return False
+
+        class _P:
+            async def post(self, endpoint, json=None, headers=None):
+                events.append(f"P:{json['messages'][-1]['content']}")
+                return _Resp({"kv_transfer_params": {"uuid": 1, "req_id": "p"}})
+
+        class _D:
+            def stream(self, method, endpoint, json=None, headers=None):
+                events.append(f"D:{json['messages'][-1]['content']}")
+                return _Stream()
+
+        state = SimpleNamespace(
+            prefill_clients=[{"client": _P(), "host": "p", "port": 1, "id": 0}],
+            decode_clients=[{"client": _D(), "host": "d", "port": 2, "id": 0}],
+            prefill_iterator=itertools.cycle([0]),
+            decode_router=mod._DecodeRouter(1, "sticky_session", 0),
+            direct_tracker=mod._DirectDecodeTracker(0, 0),
+            decode_slots=[asyncio.Semaphore(1)],
+        )
+        app = SimpleNamespace(state=state)
+
+        class _Req:
+            def __init__(self, sid, content):
+                self.app = app
+                self.headers = {"x-session-id": sid}
+                self._body = {"model": "ergo", "stream": True,
+                              "messages": [{"role": "user", "content": content}]}
+
+            async def json(self):
+                return dict(self._body)
+
+        async def run(sid, content):
+            resp = await mod._handle_completions("/v1/chat/completions", _Req(sid, content))
+            async for _ in resp.body_iterator:
+                pass
+
+        t1 = asyncio.create_task(run("s1", "one"))
+        await asyncio.sleep(0.05)
+        t2 = asyncio.create_task(run("s2", "two"))
+        await asyncio.sleep(0.05)
+        assert events == ["P:one", "D:one"]  # "two" queued before its prefill
+        assert state.decode_router.inflight == [2]
+        gate.set()
+        await asyncio.gather(t1, t2)
+        assert events == ["P:one", "D:one", "P:two", "D:two"]
+        assert state.decode_router.inflight == [0]
+        assert state.decode_slots[0]._value == 1
+
+    asyncio.run(scenario())
+
+
 def test_toy_proxy_direct_decode_request_flow():
     """End-to-end through _handle_completions with fake P/D clients: cold turn
     goes P->D with kv_transfer_params, a short continuation goes straight to

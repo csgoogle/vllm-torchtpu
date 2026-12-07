@@ -735,6 +735,10 @@ async def lifespan(app: FastAPI):
         "sticky_session"
     ):
         raise ValueError("--direct-decode-max-delta-* needs --decode-routing sticky_session")
+    k = int(global_args.max_inflight_per_decode)
+    app.state.decode_slots = (
+        [asyncio.Semaphore(k) for _ in app.state.decode_clients] if k > 0 else None
+    )
 
     print(
         f"Initialized {len(app.state.prefill_clients)} prefill clients "
@@ -830,6 +834,15 @@ def parse_args():
         default=_env_int("PROXY_DIRECT_DECODE_SWA_TOKENS", 512),
         help="Smallest sliding window (tokens) among the decode replica's "
         "KV groups, for --direct-decode-align-tokens.",
+    )
+    parser.add_argument(
+        "--max-inflight-per-decode",
+        type=int,
+        default=_env_int("PROXY_MAX_INFLIGHT_PER_DECODE", 0),
+        help="Admit at most K requests per decode replica (0 = unlimited): a "
+        "request picks its decode replica, then waits for one of its K slots "
+        "before the prefill hop and holds it until its stream ends; the "
+        "proxy-side analogue of decode --max-num-seqs=K.",
     )
     parser.add_argument(
         "--direct-decode-d-kv-budget-tokens",
@@ -1070,6 +1083,18 @@ async def _handle_completions(api: str, request: Request):
         )
         tracker = request.app.state.direct_tracker
         direct_idx = tracker.match(session_key, req_data, router.peek(session_key))
+        # Optional per-decode admission cap (--max-inflight-per-decode): pick
+        # and pin the decode replica first and wait for one of its K slots
+        # before the prefill hop, so a waiting request pins no Stage-3 KV.
+        slots = getattr(request.app.state, "decode_slots", None)
+        early_idx: int | None = None
+        if slots is not None:
+            early_idx = router.acquire(session_key)
+            try:
+                await slots[early_idx].acquire()
+            except BaseException:
+                router.release(early_idx)
+                raise
         if direct_idx is not None:
             # Conditional disaggregation: the session's decode replica holds
             # the whole previous turn; it prefills this short delta itself.
@@ -1083,17 +1108,25 @@ async def _handle_completions(api: str, request: Request):
         else:
             if tracker.enabled:
                 tracker.pd_routes += 1
-            kv_uuid_log = await _prefill_hop(
-                prefill_client_info, api, req_data, request_id, forwarded,
-                t_request_recv_perf,
-            )
+            try:
+                kv_uuid_log = await _prefill_hop(
+                    prefill_client_info, api, req_data, request_id, forwarded,
+                    t_request_recv_perf,
+                )
+            except BaseException:
+                if early_idx is not None:
+                    slots[early_idx].release()
+                    router.release(early_idx)
+                raise
 
         # Pick the decode instance: round-robin, least loaded, or sticky session.
-        decode_idx = router.acquire(session_key)
+        decode_idx = early_idx if early_idx is not None else router.acquire(session_key)
         if direct_idx is not None and decode_idx != direct_idx:
             # No await between peek() and acquire(), so the pin cannot move;
             # guarded anyway because a direct request carries no KV handle and
             # must land on the replica that holds its prefix.
+            if slots is not None:
+                slots[decode_idx].release()
             router.release(decode_idx)
             raise RuntimeError(
                 f"direct decode replica moved: {direct_idx} -> {decode_idx}"
@@ -1110,6 +1143,8 @@ async def _handle_completions(api: str, request: Request):
             nonlocal released
             if not released:
                 released = True
+                if slots is not None:
+                    slots[decode_idx].release()
                 router.release(decode_idx)
 
         logger.debug("Using %s %s", prefill_client_info, decode_client_info)
