@@ -485,6 +485,11 @@ _DRAFT_SEED_CLONE = os.environ.get("TPU_DRAFT_SEED_CLONE", "0").strip().lower() 
     "true",
     "yes",
 )
+# Debug only (default OFF; forces a host sync): log the sampled tokens of every
+# all-1-token step at sampling time, to compare with what the host emits.
+_DEBUG_DECODE_ONLY_SAMPLES = os.environ.get(
+    "TPU_DEBUG_DECODE_ONLY_SAMPLES", "0"
+).strip().lower() in ("1", "true", "yes")
 
 
 def _rotate_precompile_sweep(items: Collection[Any], sweep: str) -> list[Any]:
@@ -5981,6 +5986,40 @@ class TPUModelRunner(GPUModelRunner):
         return next_tokens
 
     @torch.no_grad()
+    def _debug_log_decode_only_samples(
+        self, scheduler_output, req_ids, combined_selected_tokens, is_spec_step
+    ) -> None:
+        """TPU_DEBUG_DECODE_ONLY_SAMPLES: log an all-1-token step's sampled
+        tokens as seen right after sampling (synchronous copy), plus the
+        request state the rows map to."""
+        counts = [int(scheduler_output.num_scheduled_tokens[r]) for r in req_ids]
+        if not counts or max(counts) != 1:
+            return
+        rows = [t.detach().to("cpu").reshape(t.shape[0], -1)[:, 0].tolist()
+                for t in combined_selected_tokens]
+        info = []
+        for i, req_id in enumerate(req_ids):
+            st = self.requests[req_id]
+            info.append(
+                (
+                    req_id[-12:],
+                    int(st.num_computed_tokens),
+                    int(st.num_tokens),
+                    len(st.output_token_ids),
+                    float(self.input_batch.temperature_cpu_tensor[i]),
+                    int(self.input_batch.top_k_cpu_tensor[i]),
+                )
+            )
+        logger.warning(
+            "DEBUG decode-only step: spec=%s sampled=%s reqs(id,computed,"
+            "num_tokens,n_out,temp,top_k)=%s spec_tokens=%s",
+            is_spec_step,
+            rows,
+            info,
+            {k[-12:]: len(v) for k, v in
+             scheduler_output.scheduled_spec_decode_tokens.items()},
+        )
+
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncTPUModelRunnerOutput:
@@ -6296,6 +6335,10 @@ class TPUModelRunner(GPUModelRunner):
         # Those copies are blocking. Once they become async., kv_save
         # should be called right after each single forward pass,
         # instead of the forwards of the entire input batch.
+        if _DEBUG_DECODE_ONLY_SAMPLES and combined_selected_tokens:
+            self._debug_log_decode_only_samples(
+                scheduler_output, req_ids, combined_selected_tokens, is_spec_step
+            )
 
         # Ignore the sampled token from the partial request.
         # Rewind the generator state as if the token was not sampled.
