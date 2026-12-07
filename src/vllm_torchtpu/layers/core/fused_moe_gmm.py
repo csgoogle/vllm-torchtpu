@@ -1167,11 +1167,12 @@ def _ergo_r2_prefill_balance_mode() -> str:
 def _ergo_r2_prefill_min_tok() -> int:
     """Minimum token count for an expert to split across replicas in prefill.
 
-    Cold experts with ``cnt_e < ERGO_R2_PREFILL_MIN_TOK`` (default 64) route
+    Cold experts with ``cnt_e < ERGO_R2_PREFILL_MIN_TOK`` (default 128, argmin of
+    the compute+weight-DMA roofline across real AgentX 4K prefill chunks) route
     solely to primary ``k=0`` so replica slots stay ``group_sizes == 0`` with
     zero HBM weight DMA.
     """
-    return max(0, int(os.environ.get("ERGO_R2_PREFILL_MIN_TOK", "64")))
+    return max(0, int(os.environ.get("ERGO_R2_PREFILL_MIN_TOK", "128")))
 
 
 def _env_ergo_ep_submesh_r2() -> bool:
@@ -1324,33 +1325,31 @@ def route_replicated_prefill_experts(
     h = h ^ (h >> jnp.uint32(15))
 
     if ep_num_replicas == 2 and mode == "load":
+        # Integer-only int32 fixed-point 8-iter damped diffusion (f1_q in [0, 256]):
+        # bit-identical across all EP ranks by construction (zero FP rounding risk).
         o0 = owners_arr[:, 0]
         o1 = owners_arr[:, 1]
-        cnt_f = cnt.astype(jnp.float32)
-        hot_f = is_hot.astype(jnp.float32)
-        f1 = jnp.where(is_hot, jnp.float32(0.5), jnp.float32(0.0))
+        f1_q = jnp.where(is_hot, jnp.int32(128), jnp.int32(0))
         for _ in range(8):
-            loads = (
-                jnp.zeros((ep_size,), dtype=jnp.float32)
+            loads_q = (
+                jnp.zeros((ep_size,), dtype=jnp.int32)
                 .at[o0]
-                .add(cnt_f * (jnp.float32(1.0) - f1))
+                .add(cnt * (jnp.int32(256) - f1_q))
                 .at[o1]
-                .add(cnt_f * f1)
+                .add(cnt * f1_q)
             )
-            l0 = loads[o0]
-            l1 = loads[o1]
-            diff = (l0 - l1) / (l0 + l1 + jnp.float32(1.0))
-            f1 = (
-                jnp.clip(
-                    f1 + jnp.float32(0.8) * diff,
-                    jnp.float32(0.0),
-                    jnp.float32(1.0),
-                )
-                * hot_f
+            l0 = loads_q[o0] >> jnp.int32(8)
+            l1 = loads_q[o1] >> jnp.int32(8)
+            num = (l0 - l1) * jnp.int32(205)  # 205/256 ~= 0.80 damping step
+            den = l0 + l1 + jnp.int32(1)
+            step = jnp.where(num >= 0, num // den, -((-num) // den))
+            f1_q = jnp.where(
+                is_hot,
+                jnp.clip(f1_q + step, jnp.int32(0), jnp.int32(256)),
+                jnp.int32(0),
             )
-        thresh = jnp.rint(f1 * jnp.float32(256.0)).astype(jnp.int32)
         u256 = (h & jnp.uint32(255)).astype(jnp.int32)
-        rep_k = jnp.where(u256 < thresh[safe_ids], jnp.int32(1), jnp.int32(0))
+        rep_k = jnp.where(u256 < f1_q[safe_ids], jnp.int32(1), jnp.int32(0))
     else:
         u_rep = (h % jnp.uint32(ep_num_replicas)).astype(jnp.int32)
         rep_k = jnp.where(is_hot[safe_ids], u_rep, jnp.int32(0))
