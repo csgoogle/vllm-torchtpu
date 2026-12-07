@@ -23,6 +23,7 @@ path, and workers report send-completion metadata back to the scheduler.
 import dataclasses
 import importlib
 import json
+import os
 import queue
 import threading
 import time
@@ -593,6 +594,12 @@ def _raiden_seq_on_lane_layout() -> bool:
     return vllm_envs.VLLM_KV_CACHE_LAYOUT == "HND"
 
 
+def _handoff_truncate_tokens() -> int:
+    """Prompt tokens a Stage-3 producer leaves for the consumer (1 or 2)."""
+    raw = os.environ.get("TPU_RAIDEN_HANDOFF_TRUNCATE_TOKENS", "1").strip()
+    return 2 if raw == "2" else 1
+
+
 def _raiden_dst_shards() -> int:
     configured = tpu_envs.TPU_RAIDEN_DST_SHARDS
     shards = 1 if configured is None else int(configured)
@@ -1082,9 +1089,20 @@ class TPURaidenConnectorScheduler:
             return
         if request.prompt_token_ids is None:
             return
-        next_prompt_token_id = request.prompt_token_ids.pop()
-        request._all_token_ids.pop()
-        request.num_prompt_tokens -= 1
+        # TPU_RAIDEN_HANDOFF_TRUNCATE_TOKENS=2 (default 1) stops P two tokens
+        # short, so D's first step computes 2 tokens. A 1-token first step on
+        # D lands in an all-1-token step, which corrupts token 0 at T>0
+        # (#1906/#1926: rem=1 corrupt unless a multi-token row shares the
+        # step; rem=2 clean).
+        drop = 2 if _handoff_truncate_tokens() == 2 else 1
+        if request.num_prompt_tokens <= drop:
+            drop = 1
+        dropped = [request.prompt_token_ids.pop() for _ in range(drop)]
+        for _ in range(drop):
+            request._all_token_ids.pop()
+        request.num_prompt_tokens -= drop
+        # The first token the consumer computes (the boundary draft row seed).
+        next_prompt_token_id = dropped[-1]
         if request.kv_transfer_params is None:
             request.kv_transfer_params = {}
         request.kv_transfer_params["_p_side_truncated"] = True

@@ -1004,6 +1004,41 @@ class TestTPURaidenConnectorScheduler:
                 "key": "preserved"
             }
 
+    def test_stage3_handoff_truncate_two_tokens_opt_in(self, monkeypatch):
+        """TPU_RAIDEN_HANDOFF_TRUNCATE_TOKENS=2: P stops two tokens short so
+        D's first step computes 2 tokens (#1926: a 1-token first step in an
+        all-1-token step corrupts token 0 at T>0). The boundary seed is the
+        first token the consumer computes."""
+        monkeypatch.setenv("TPU_RAIDEN_HANDOFF_TRUNCATE_TOKENS", "2")
+        producer = _make_raiden_scheduler(is_producer=True)
+        producer._stage3_mamba_group_indices = [1]
+        req = MagicMock()
+        req.request_id = "req-trunc2"
+        req.prompt_token_ids = list(range(33))
+        req._all_token_ids = list(range(33))
+        req.num_prompt_tokens = 33
+        req.kv_transfer_params = {"do_remote_decode": True}
+        producer.on_new_request(req)
+        assert req.prompt_token_ids == list(range(31))
+        assert req._all_token_ids == list(range(31))
+        assert req.num_prompt_tokens == 31
+        assert req.kv_transfer_params["_p_side_truncated"] is True
+        assert req.kv_transfer_params["_p_side_next_prompt_token_id"] == 31
+        # Transfer extent equals what P computed (31 tokens).
+        assert producer._stage3_transfer_tokens(req, 31) == 31
+        producer.on_new_request(req)  # idempotent on re-admission
+        assert req.num_prompt_tokens == 31
+        # A 2-token prompt still keeps one token.
+        req2 = MagicMock()
+        req2.request_id = "req-short"
+        req2.prompt_token_ids = [5, 6]
+        req2._all_token_ids = [5, 6]
+        req2.num_prompt_tokens = 2
+        req2.kv_transfer_params = {"do_remote_decode": True}
+        producer.on_new_request(req2)
+        assert req2.prompt_token_ids == [5]
+        assert req2.kv_transfer_params["_p_side_next_prompt_token_id"] == 6
+
     def test_stage3_mamba_truncation_happens_at_admission(self):
         producer = _make_raiden_scheduler(is_producer=True)
         producer._stage3_mamba_group_indices = [1]

@@ -286,6 +286,7 @@ class _DirectDecodeTracker:
         align_tokens: int = 0,
         swa_tokens: int = 512,
         d_kv_budget_tokens: int = 0,
+        transfer_offset: int = 1,
     ):
         self.max_delta_chars = max(0, int(max_delta_chars))
         self.max_delta_tokens = max(0, int(max_delta_tokens))
@@ -293,6 +294,8 @@ class _DirectDecodeTracker:
         self.align_tokens = max(0, int(align_tokens))
         self.swa_tokens = max(1, int(swa_tokens))
         self.d_kv_budget_tokens = max(0, int(d_kv_budget_tokens))
+        # Prompt tokens the producer leaves for D (TPU_RAIDEN_HANDOFF_TRUNCATE_TOKENS).
+        self.transfer_offset = max(1, int(transfer_offset))
         # decode idx -> LRU of session -> tokens of its last turn there.
         self._resident: dict[int, OrderedDict[str, int]] = {}
         self.evicted = 0
@@ -330,7 +333,9 @@ class _DirectDecodeTracker:
         """
         if self.align_tokens <= 0:
             return True
-        return (int(prompt_tokens) - 1) % self.align_tokens <= self.swa_tokens - 2
+        return (
+            int(prompt_tokens) - self.transfer_offset
+        ) % self.align_tokens <= self.swa_tokens - 2
 
     def _set_aligned(self, session_key: str, value: bool) -> None:
         self._aligned[session_key] = value
@@ -730,6 +735,7 @@ async def lifespan(app: FastAPI):
         global_args.direct_decode_align_tokens,
         global_args.direct_decode_swa_tokens,
         global_args.direct_decode_d_kv_budget_tokens,
+        global_args.direct_decode_transfer_offset,
     )
     if app.state.direct_tracker.enabled and global_args.decode_routing != (
         "sticky_session"
@@ -834,6 +840,14 @@ def parse_args():
         default=_env_int("PROXY_DIRECT_DECODE_SWA_TOKENS", 512),
         help="Smallest sliding window (tokens) among the decode replica's "
         "KV groups, for --direct-decode-align-tokens.",
+    )
+    parser.add_argument(
+        "--direct-decode-transfer-offset",
+        type=int,
+        default=_env_int("PROXY_DIRECT_DECODE_TRANSFER_OFFSET", 1),
+        help="Prompt tokens the prefill replica leaves for the decode replica "
+        "(match TPU_RAIDEN_HANDOFF_TRUNCATE_TOKENS on P); the transfer extent "
+        "is prompt_tokens - offset, for --direct-decode-align-tokens.",
     )
     parser.add_argument(
         "--max-inflight-per-decode",
