@@ -59,6 +59,7 @@ from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
+    ReplicatedLinear,
     RowParallelLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -118,9 +119,11 @@ from .layers import (
     ErgoRMSNorm,
     ErgoSPHierAllGather,
     ErgoSPHierReduceScatter,
+    ErgoSPUlyssesA2A,
     ergo_post_expert_finalize,
     ergo_residual_norm,
     maybe_enable_shared_expert_w8a16,
+    sp_ulysses_wo_enabled,
     pack_ergo_dp_moe_inputs,
     pack_ergo_dp_moe_inputs_fp8,
     replicate_ergo_moe_weights_over_ep,
@@ -249,6 +252,7 @@ class ErgoAttention(nn.Module):
         sp_capable: bool = False,
         sp_hierrs_tc: ErgoSPHierReduceScatter | None = None,
         sp_hierag_tc: ErgoSPHierAllGather | None = None,
+        sp_ulysses: ErgoSPUlyssesA2A | None = None,
     ) -> None:
         super().__init__()
         self.head_dim = config.head_dim
@@ -282,6 +286,23 @@ class ErgoAttention(nn.Module):
             reduce_results=(self._direct_tp_ar is None and not self._sp_capable),
             prefix=f"{prefix}.wo",
         )
+        # P-ULYSSES-wo (ERGO_PREFILL_ULYSSES_WO=1, default off): a replicated copy
+        # of wo for SP prefill, fed from the same checkpoint tensor by
+        # ErgoForCausalLM.load_weights. Decode keeps the RowParallel wo.
+        self._sp_ulysses = (
+            sp_ulysses
+            if sp_ulysses is not None and sp_ulysses.armed and self._sp_capable
+            else None
+        )
+        self.wo_rep: ReplicatedLinear | None = None
+        if self._sp_ulysses is not None:
+            self.wo_rep = ReplicatedLinear(
+                config.num_attention_heads * config.head_dim,
+                config.hidden_size,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.wo_rep",
+            )
         self.num_heads = self.wqkv.num_heads
         self.num_kv_heads = self.wqkv.num_kv_heads
         self.q_size = self.num_heads * self.head_dim
@@ -339,6 +360,17 @@ class ErgoAttention(nn.Module):
             q = self.q_norm(q, out_dtype=x.dtype)
             k = self.k_norm(k, out_dtype=x.dtype)
         attn_out = self.attn(q.flatten(1), k.flatten(1), v)
+        uly = getattr(self, "_sp_ulysses", None)
+        if (
+            sp_reduce_scatter
+            and uly is not None
+            and self.wo_rep is not None
+            and uly.is_eligible(attn_out)
+        ):
+            # Head-sharded [T, D/N] -> own tokens, all heads [T/N, D]; the
+            # replicated wo then yields this rank's SP rows with no RS.
+            out_sp, _ = self.wo_rep(uly(attn_out))
+            return small_all_reduce_op.retain(out_sp)
         output, _ = self.wo(attn_out)
         if sp_reduce_scatter:
             # Keep small_all_reduce_op._RANK lifted at the identical FX
@@ -1467,6 +1499,7 @@ class ErgoDecoderLayer(nn.Module):
         sp_hierrs_tc: ErgoSPHierReduceScatter | None = None,
         sp_hierag_tc: ErgoSPHierAllGather | None = None,
         ep_direct_write_combine: ErgoEPDirectWriteCombine | None = None,
+        sp_ulysses: ErgoSPUlyssesA2A | None = None,
     ) -> None:
         super().__init__()
         config = cast("ErgoConfig", vllm_config.model_config.hf_config)
@@ -1492,6 +1525,7 @@ class ErgoDecoderLayer(nn.Module):
             sp_capable=sp_capable,
             sp_hierrs_tc=sp_hierrs_tc,
             sp_hierag_tc=sp_hierag_tc,
+            sp_ulysses=sp_ulysses,
         )
         self.post_attention_norm = ErgoRMSNorm(hidden_size, eps)
         self.post_attention_residual = ErgoResidual(hidden_size)
@@ -1740,6 +1774,11 @@ class ErgoModel(nn.Module, EagleModelMixin):
             dw_cand = ErgoEPDirectWriteCombine()
             if dw_cand.arm(self.embed_tokens.weight.device):
                 self.ep_direct_write_combine = dw_cand
+        self.sp_ulysses: ErgoSPUlyssesA2A | None = None
+        if self._sp_residual_enabled and sp_ulysses_wo_enabled():
+            uly_cand = ErgoSPUlyssesA2A()
+            if uly_cand.arm(self.embed_tokens.weight.device):
+                self.sp_ulysses = uly_cand
         self.register_buffer(
             "_tp_rank_buf",
             torch.tensor(
@@ -1762,6 +1801,7 @@ class ErgoModel(nn.Module, EagleModelMixin):
                     sp_hierrs_tc=self.sp_hierrs_tc,
                     sp_hierag_tc=self.sp_hierag_tc,
                     ep_direct_write_combine=self.ep_direct_write_combine,
+                    sp_ulysses=self.sp_ulysses,
                 )
                 for layer_id in range(config.num_hidden_layers)
             ]
@@ -2186,7 +2226,37 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
                 weight = weight.t()
             yield name, weight
 
+    def _duplicate_ulysses_wo(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> Iterable[tuple[str, torch.Tensor]]:
+        """P-ULYSSES-wo: feed each ``attention.wo.weight`` to ``wo_rep`` as well."""
+        for name, weight in weights:
+            yield name, weight
+            if name.endswith(".attention.wo.weight"):
+                yield name[: -len(".wo.weight")] + ".wo_rep.weight", weight
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        return AutoWeightsLoader(self).load_weights(
+        uly_attn = [
+            m
+            for m in self.modules()
+            if isinstance(m, ErgoAttention) and getattr(m, "wo_rep", None) is not None
+        ]
+        if uly_attn:
+            weights = self._duplicate_ulysses_wo(weights)
+        loaded = AutoWeightsLoader(self).load_weights(
             self._transpose_in_out(weights), mapper=self.hf_to_vllm_mapper
         )
+        if uly_attn:
+            n_rep = sum(1 for n in loaded if n.endswith(".attention.wo_rep.weight"))
+            if n_rep != len(uly_attn):
+                # Never run an unloaded replica: fall back to RowParallel wo + RS.
+                from vllm_torchtpu.logger import init_logger
+
+                init_logger(__name__).warning(
+                    "ERGO_PREFILL_ULYSSES_WO disabled: loaded %d/%d wo_rep weights",
+                    n_rep,
+                    len(uly_attn),
+                )
+                for m in uly_attn:
+                    m._sp_ulysses = None
+        return loaded

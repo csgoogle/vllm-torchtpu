@@ -1234,6 +1234,140 @@ class ErgoEPDirectWriteCombine:
         )
 
 
+_SP_ULYSSES_OP_CACHE: dict[tuple[Any, ...], Any] = {}
+
+
+def sp_ulysses_wo_enabled() -> bool:
+    """``ERGO_PREFILL_ULYSSES_WO`` (default off), read at model init."""
+    return os.environ.get("ERGO_PREFILL_ULYSSES_WO", "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+class ErgoSPUlyssesA2A:
+    """Opt-in P-ULYSSES-wo head->token all-to-all for Ergo SP prefill.
+
+    Gated behind ``ERGO_PREFILL_ULYSSES_WO=1`` (default off). Turns the
+    head-sharded attention output ``[T, num_heads * head_dim / N]`` into this
+    rank's token shard with every head ``[T / N, num_heads * head_dim]`` (column
+    blocks in TP-rank order), so a replicated ``wo`` replaces RowParallel ``wo``
+    + reduce-scatter. Token ownership matches ``ErgoSPHierReduceScatter``.
+    """
+
+    def __init__(self) -> None:
+        self.armed = False
+        self._op: Any = None
+        self._num_devices = 8
+
+    @property
+    def num_devices(self) -> int:
+        return self._num_devices
+
+    def is_eligible(self, x: torch.Tensor) -> bool:
+        from vllm_torchtpu.compilation import shape_variants
+
+        if not self.armed or x.ndim != 2 or x.dtype != torch.bfloat16:
+            return False
+        if x.device.type != "tpu":
+            return False
+        if torch.compiler.is_compiling() and not shape_variants.can_branch_on_token_count():
+            return False
+        rows = x.shape[0]
+        return bool(rows >= self._num_devices and rows % self._num_devices == 0)
+
+    def arm(self, device: torch.device) -> bool:
+        """Build/reuse ``pallas::ergo_sp_ulysses_a2a_*``. Collective over TP."""
+        if self.armed or device.type != "tpu":
+            return self.armed
+        if not torch.distributed.is_initialized():
+            return False
+
+        from vllm.distributed import parallel_state
+
+        from vllm_torchtpu.distributed.ep_mesh import (
+            EP_AXIS_NAME,
+            build_ep_mesh,
+            ep_rank_order,
+            get_ep_group,
+        )
+        from vllm_torchtpu.kernels.collectives.ulysses_a2a import (
+            make_ulysses_heads_to_tokens,
+        )
+        from vllm_torchtpu.logger import init_logger
+
+        logger = init_logger(__name__)
+        tp = parallel_state.get_tp_group()
+        dp = parallel_state.get_dp_group()
+        ep = get_ep_group()
+        reason: str | None = None
+        if int(dp.world_size) != 1:
+            reason = f"DP world_size={dp.world_size} != 1"
+        elif ep is None:
+            reason = "expert parallelism is off"
+        elif int(tp.world_size) not in (8, 16):
+            reason = f"TP world_size={tp.world_size} not in (8, 16)"
+        elif tuple(int(r) for r in tp.ranks) != tuple(int(r) for r in ep.ranks):
+            reason = "TP ranks differ from EP ranks"
+        elif int(tp.world_size) != int(torch.distributed.get_world_size()):
+            reason = "TP/EP group does not span world"
+        seen: list[str | None] = [None] * int(tp.world_size)
+        torch.distributed.all_gather_object(seen, reason, group=tp.cpu_group)
+        if any(r is not None for r in seen):
+            logger.info("ERGO_PREFILL_ULYSSES_WO skipped: %s", seen)
+            return False
+
+        mesh = build_ep_mesh(axis_name=EP_AXIS_NAME)
+        order = ep_rank_order()
+        assert mesh is not None and order is not None
+        ids = tuple(int(d.id) for d in mesh.devices.flat)
+        num_devices = len(ids)
+        order_t = tuple(int(r) for r in order)
+        cache_key = (tuple(int(r) for r in tp.ranks), order_t, ids)
+        op = _SP_ULYSSES_OP_CACHE.get(cache_key)
+        if op is None:
+            from jax.sharding import PartitionSpec as P
+            from torch_tpu._internal import pallas
+
+            spec = P(EP_AXIS_NAME, None)
+            local_fn = make_ulysses_heads_to_tokens(order_t, EP_AXIS_NAME)
+
+            def _fn(x: jax.Array) -> jax.Array:
+                return jax.shard_map(
+                    local_fn, mesh=mesh, in_specs=spec, out_specs=spec, check_vma=False
+                )(x)
+
+            op = pallas.jax_op(
+                f"pallas::ergo_sp_ulysses_a2a_{num_devices}c",
+                _fn,
+                mesh=mesh,
+                input_partition_specs=(spec,),
+                output_partition_specs=(spec,),
+            )
+            op.register_fake(
+                lambda x: x.new_empty(
+                    (x.shape[0] // num_devices, x.shape[1] * num_devices)
+                )
+            )
+            _SP_ULYSSES_OP_CACHE[cache_key] = op
+        self._op = op
+        self._num_devices = num_devices
+        self.armed = True
+        logger.info_once(
+            "ERGO_PREFILL_ULYSSES_WO armed: %dc head->token all-to-all (order=%s)",
+            num_devices,
+            order_t,
+        )
+        return True
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        assert self.armed and self._op is not None
+        return self._op(x.contiguous())
+
+
 _SP_HIERAG_OP_CACHE: dict[tuple[Any, ...], dict[torch.dtype, Any]] = {}
 
 
