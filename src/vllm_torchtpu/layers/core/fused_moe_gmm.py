@@ -1186,6 +1186,148 @@ def _ergo_r2_prefill_min_tok() -> int:
     return max(0, int(os.environ.get("ERGO_R2_PREFILL_MIN_TOK", "128")))
 
 
+def _ergo_r2_prefill_balance_smem() -> bool:
+    """Opt-in SMEM Pallas kernel for ``ERGO_R2_PREFILL_BALANCE=load`` diffusion.
+
+    Env ``ERGO_R2_PREFILL_BALANCE_SMEM`` (default ``0`` off): replaces the
+    Python-unrolled 8-iteration ``jnp.roll`` diffusion loop (~600 HLO ops/layer,
+    ~35K ops / ~8.2 ms across 63 layers) with a single Scalar-Core SMEM Pallas
+    kernel that computes the bit-exact same ``int32`` fixed-point thresholds.
+    """
+    return os.environ.get("ERGO_R2_PREFILL_BALANCE_SMEM", "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _ergo_r2_prefill_diffusion_smem_kernel(
+    cnt_ref,
+    shift1_ref,
+    my_rank_ref,
+    thresh_s_ref,
+    f1_q_ref,
+    loads_ref,
+    *,
+    ep_size: int,
+    n_prim: int,
+    hot_thresh: int,
+):
+    """Scalar-Core SMEM 8-iter int32 fixed-point diffusion for R=2 prefill."""
+    e_tot = ep_size * n_prim
+    hot_t = jnp.int32(hot_thresh)
+    ep_i32 = jnp.int32(ep_size)
+
+    def _init_f1(e, _):
+        f1_q_ref[e] = jnp.where(cnt_ref[e] >= hot_t, jnp.int32(128), jnp.int32(0))
+
+    lax.fori_loop(0, e_tot, _init_f1, None)
+
+    def _iter(_, __):
+        def _zero_load(r, ___):
+            loads_ref[r] = jnp.int32(0)
+
+        lax.fori_loop(0, ep_size, _zero_load, None)
+
+        def _acc_r(r, ___):
+            def _acc_j(j, ____):
+                e = r * n_prim + j
+                c = cnt_ref[e]
+                f = f1_q_ref[e]
+                loads_ref[r] = loads_ref[r] + c * (jnp.int32(256) - f)
+                r1 = r + shift1_ref[j]
+                r1 = jnp.where(r1 >= ep_i32, r1 - ep_i32, r1)
+                loads_ref[r1] = loads_ref[r1] + c * f
+
+            lax.fori_loop(0, n_prim, _acc_j, None)
+
+        lax.fori_loop(0, ep_size, _acc_r, None)
+
+        def _shift_r(r, ___):
+            loads_ref[r] = loads_ref[r] >> jnp.int32(8)
+
+        lax.fori_loop(0, ep_size, _shift_r, None)
+
+        def _upd_r(r, ___):
+            l0 = loads_ref[r]
+
+            def _upd_j(j, ____):
+                e = r * n_prim + j
+                is_hot = cnt_ref[e] >= hot_t
+                r1 = r + shift1_ref[j]
+                r1 = jnp.where(r1 >= ep_i32, r1 - ep_i32, r1)
+                l1 = loads_ref[r1]
+                num = (l0 - l1) * jnp.int32(205)
+                den = l0 + l1 + jnp.int32(1)
+                abs_num = jnp.where(num >= 0, num, -num)
+                q = lax.div(abs_num, den)
+                step = jnp.where(num >= 0, q, -q)
+                nf = f1_q_ref[e] + step
+                nf = jnp.where(
+                    nf < jnp.int32(0),
+                    jnp.int32(0),
+                    jnp.where(nf > jnp.int32(256), jnp.int32(256), nf),
+                )
+                f1_q_ref[e] = jnp.where(is_hot, nf, jnp.int32(0))
+
+            lax.fori_loop(0, n_prim, _upd_j, None)
+
+        lax.fori_loop(0, ep_size, _upd_r, None)
+
+    lax.fori_loop(0, 8, _iter, None)
+
+    my_rank = my_rank_ref[0]
+
+    def _out_j(j, _):
+        thresh_s_ref[j] = f1_q_ref[my_rank * n_prim + j]
+        r0 = my_rank - shift1_ref[j]
+        r0 = jnp.where(r0 < jnp.int32(0), r0 + ep_i32, r0)
+        thresh_s_ref[n_prim + j] = f1_q_ref[r0 * n_prim + j]
+
+    lax.fori_loop(0, n_prim, _out_j, None)
+
+
+def _ergo_r2_prefill_diffusion_smem(
+    cnt: jax.Array,
+    shift1: tuple[int, ...],
+    my_rank: jax.Array,
+    *,
+    ep_size: int,
+    n_prim: int,
+    hot_thresh: int,
+    interpret: bool = False,
+) -> jax.Array:
+    """Compute local rank's ``[2 * n_prim]`` int32 diffusion thresholds in SMEM."""
+    shift1_arr = jnp.asarray(shift1, dtype=jnp.int32)
+    return pl.pallas_call(
+        functools.partial(
+            _ergo_r2_prefill_diffusion_smem_kernel,
+            ep_size=ep_size,
+            n_prim=n_prim,
+            hot_thresh=hot_thresh,
+        ),
+        out_shape=jax.ShapeDtypeStruct((2 * n_prim,), jnp.int32),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            in_specs=[
+                pl.BlockSpec(memory_space=pltpu.SMEM),
+                pl.BlockSpec(memory_space=pltpu.SMEM),
+                pl.BlockSpec(memory_space=pltpu.SMEM),
+            ],
+            out_specs=pl.BlockSpec(memory_space=pltpu.SMEM),
+            scratch_shapes=(
+                pltpu.SMEM((ep_size * n_prim,), jnp.int32),
+                pltpu.SMEM((ep_size,), jnp.int32),
+            ),
+        ),
+        compiler_params=pltpu.CompilerParams(disable_bounds_checks=True),
+        interpret=interpret,
+        name=f"ergo_r2_prefill_diffusion_ep{ep_size}_np{n_prim}",
+    )(cnt, shift1_arr, my_rank.reshape((1,)))
+
+
 def _env_ergo_ep_submesh_r2() -> bool:
     """True when ``ERGO_EP_SUBMESH_R2=1`` (opt-in Z-half mirrored EP=16 cubes on 2x2x4)."""
     return os.environ.get("ERGO_EP_SUBMESH_R2", "0").strip().lower() not in (
@@ -1350,38 +1492,53 @@ def route_replicated_prefill_experts(
     g_s = ((my_rank + ep_size - shifts_flat) % ep_size) * n_prim + j_flat
 
     if ep_num_replicas == 2 and mode == "load":
-        # Integer-only int32 fixed-point 8-iter damped diffusion using static
-        # per-column rolls (zero scatters, zero gathers, bit-identical across
-        # all EP ranks by construction).
         shift1 = shifts[1]
-        cnt_2d = cnt.reshape(ep_size, n_prim)
-        is_hot_2d = is_hot.reshape(ep_size, n_prim)
-        f1_q = jnp.where(is_hot_2d, jnp.int32(128), jnp.int32(0))
-        for _ in range(8):
-            loads0 = jnp.sum(cnt_2d * (jnp.int32(256) - f1_q), axis=1)
-            x1 = cnt_2d * f1_q
-            x1_rolled = jnp.stack(
-                [jnp.roll(x1[:, j], shift1[j]) for j in range(n_prim)],
-                axis=1,
+        if _ergo_r2_prefill_balance_smem():
+            try:
+                tpu_info = pltpu.get_tpu_info()
+            except ValueError:
+                tpu_info = None
+            thresh_s = _ergo_r2_prefill_diffusion_smem(
+                cnt,
+                shift1,
+                my_rank,
+                ep_size=ep_size,
+                n_prim=n_prim,
+                hot_thresh=max(1, int(min_tok)),
+                interpret=(tpu_info is None),
             )
-            loads_q = loads0 + jnp.sum(x1_rolled, axis=1)
-            loads_s = loads_q >> jnp.int32(8)
-            l0 = loads_s[:, None]
-            l1 = jnp.stack(
-                [jnp.roll(loads_s, -shift1[j]) for j in range(n_prim)],
-                axis=1,
-            )
-            num = (l0 - l1) * jnp.int32(205)  # 205/256 ~= 0.80 damping step
-            den = l0 + l1 + jnp.int32(1)
-            step = jnp.where(num >= 0, num // den, -((-num) // den))
-            f1_q = jnp.where(
-                is_hot_2d,
-                jnp.clip(f1_q + step, jnp.int32(0), jnp.int32(256)),
-                jnp.int32(0),
-            )
-        f1_q_flat = f1_q.reshape(e_tot)
-        # Gather only 32 local thresholds (never [T, K]!).
-        thresh_s = f1_q_flat[g_s]
+        else:
+            # Integer-only int32 fixed-point 8-iter damped diffusion using static
+            # per-column rolls (zero scatters, zero gathers, bit-identical across
+            # all EP ranks by construction).
+            cnt_2d = cnt.reshape(ep_size, n_prim)
+            is_hot_2d = is_hot.reshape(ep_size, n_prim)
+            f1_q = jnp.where(is_hot_2d, jnp.int32(128), jnp.int32(0))
+            for _ in range(8):
+                loads0 = jnp.sum(cnt_2d * (jnp.int32(256) - f1_q), axis=1)
+                x1 = cnt_2d * f1_q
+                x1_rolled = jnp.stack(
+                    [jnp.roll(x1[:, j], shift1[j]) for j in range(n_prim)],
+                    axis=1,
+                )
+                loads_q = loads0 + jnp.sum(x1_rolled, axis=1)
+                loads_s = loads_q >> jnp.int32(8)
+                l0 = loads_s[:, None]
+                l1 = jnp.stack(
+                    [jnp.roll(loads_s, -shift1[j]) for j in range(n_prim)],
+                    axis=1,
+                )
+                num = (l0 - l1) * jnp.int32(205)  # 205/256 ~= 0.80 damping step
+                den = l0 + l1 + jnp.int32(1)
+                step = jnp.where(num >= 0, num // den, -((-num) // den))
+                f1_q = jnp.where(
+                    is_hot_2d,
+                    jnp.clip(f1_q + step, jnp.int32(0), jnp.int32(256)),
+                    jnp.int32(0),
+                )
+            f1_q_flat = f1_q.reshape(e_tot)
+            # Gather only 32 local thresholds (never [T, K]!).
+            thresh_s = f1_q_flat[g_s]
         u256 = (h & jnp.uint32(255)).astype(jnp.int32)
         slot_ok = jnp.where(
             k_flat[None, None, :] == jnp.int32(1),

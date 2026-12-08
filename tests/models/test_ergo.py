@@ -5294,3 +5294,117 @@ def test_ergo_sparse_row_tile64_min_t(monkeypatch):
     ]
     monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE", 32)
     assert gmm._resolve_ergo_sparse_row_tile(216) == 32
+
+
+def test_ergo_r2_prefill_balance_smem_bit_exact_and_hlo_reduction(monkeypatch) -> None:
+    """ERGO_R2_PREFILL_BALANCE_SMEM=1 is 0-diff bit-exact with the JAX loop and
+    replaces ~600 unrolled HLO ops/layer with a single TPU7x SMEM custom-call."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    np = pytest.importorskip("numpy")
+    from jax.sharding import AbstractDevice, AbstractMesh, AxisType, use_abstract_mesh
+
+    from vllm_torchtpu.layers.core.fused_moe_gmm import (
+        fused_moe_func,
+        route_replicated_prefill_experts,
+    )
+
+    rng = np.random.default_rng(1234)
+    for ep, n_prim, t_tok, top_k, min_tok in [
+        (4, 4, 256, 4, 32),
+        (16, 16, 1024, 8, 64),
+    ]:
+        e_tot = ep * n_prim
+        probs = np.ones(e_tot, dtype=np.float64)
+        probs[: 2 * n_prim] = 5.0
+        probs[-n_prim:] = 0.2
+        probs /= probs.sum()
+        ids_np = np.empty((t_tok, top_k), dtype=np.int32)
+        for t in range(t_tok):
+            ids_np[t] = rng.choice(e_tot, size=top_k, replace=False, p=probs)
+        w_np = rng.uniform(0.05, 0.3, size=(t_tok, top_k)).astype(np.float32)
+        w_np[-17:] = 0.0
+        ids_j = jnp.asarray(ids_np)
+        w_j = jnp.asarray(w_np)
+        ranks_j = jnp.arange(ep, dtype=jnp.int32)
+
+        monkeypatch.setenv("ERGO_R2_PREFILL_BALANCE_SMEM", "0")
+        ref_ids, ref_w = jax.device_get(
+            jax.vmap(
+                lambda r: route_replicated_prefill_experts(
+                    ids_j, w_j, r, ep_size=ep, n_prim=n_prim, ep_num_replicas=2, mode="load", min_tok=min_tok
+                )
+            )(ranks_j)
+        )
+        monkeypatch.setenv("ERGO_R2_PREFILL_BALANCE_SMEM", "1")
+        got_ids, got_w = jax.device_get(
+            jax.vmap(
+                lambda r: route_replicated_prefill_experts(
+                    ids_j, w_j, r, ep_size=ep, n_prim=n_prim, ep_num_replicas=2, mode="load", min_tok=min_tok
+                )
+            )(ranks_j)
+        )
+        np.testing.assert_array_equal(got_ids, ref_ids)
+        np.testing.assert_array_equal(got_w, ref_w)
+
+    # TPU7x lowering comparison on production T=4096 EP=16 R=2: SMEM cuts HLO
+    # ops by >400/layer and emits the single ergo_r2_prefill_diffusion custom-call.
+    mesh1 = AbstractMesh(
+        (1,),
+        ("x",),
+        axis_types=(AxisType.Auto,),
+        abstract_device=AbstractDevice("TPU7x", num_cores=2, platform="tpu"),
+    )
+    t_tok, h, inter, top_k = 4096, 8192, 4096, 8
+    ep_size, r_cnt, local_e = 16, 2, 32
+
+    def _lower(smem_flag: str) -> str:
+        fused_moe_func.clear_cache()
+        monkeypatch.setenv("ERGO_R2_PREFILL_BALANCE", "1")
+        monkeypatch.setenv("ERGO_R2_PREFILL_MIN_TOK", "128")
+        monkeypatch.setenv("ERGO_R2_PREFILL_BALANCE_SMEM", smem_flag)
+        with use_abstract_mesh(mesh1):
+            fn = jax.jit(
+                lambda x, w1, w2, w, ids, ns, es: fused_moe_func(
+                    x,
+                    w1,
+                    w2,
+                    None,
+                    None,
+                    None,
+                    None,
+                    w,
+                    ids,
+                    es,
+                    topk=top_k,
+                    activation="relu2_no_mul",
+                    use_ep=True,
+                    use_sparse_core=True,
+                    skip_padded_tokens=True,
+                    expert_output_norm_scale=ns,
+                    expert_output_norm_eps=1e-6,
+                    ep_num_replicas=r_cnt,
+                    ep_size=ep_size,
+                )
+            )
+            return (
+                fn.trace(
+                    jax.ShapeDtypeStruct((t_tok, h), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((local_e, h, inter), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((local_e, inter, h), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((t_tok, top_k), jnp.float32),
+                    jax.ShapeDtypeStruct((t_tok, top_k), jnp.int32),
+                    jax.ShapeDtypeStruct((local_e, h), jnp.float32),
+                    jax.ShapeDtypeStruct((), jnp.int32),
+                )
+                .lower(lowering_platforms=("tpu",))
+                .as_text()
+            )
+
+    hlo_base = _lower("0")
+    hlo_smem = _lower("1")
+    assert "ergo_r2_prefill_diffusion_ep16_np16" in hlo_smem
+    assert "ergo_r2_prefill_diffusion_ep16_np16" not in hlo_base
+    assert "gmm_v2" in hlo_smem
+    assert "all-gather" not in hlo_smem and "all-reduce" not in hlo_smem
+    assert len(hlo_base.splitlines()) - len(hlo_smem.splitlines()) > 400
