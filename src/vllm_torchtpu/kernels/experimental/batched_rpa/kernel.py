@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import dataclasses
+import os
 from collections.abc import Callable
 from typing import cast
 
@@ -31,6 +32,20 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import (
     stitch_utils,
     utils,
 )
+
+
+def _skip_empty_init_enabled() -> bool:
+    """Opt-in TPU_BATCHED_RPA_SKIP_EMPTY_INIT (default off, read at trace time).
+
+    When on, a pass whose schedule has zero steps skips the kernel's VMEM
+    prologue (scratch -inf / zero fills and Q / KV window zeroing) entirely.
+    Outputs are bit-identical: with zero steps no HBM write happens either way.
+    """
+    return os.environ.get("TPU_BATCHED_RPA_SKIP_EMPTY_INIT", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
 
 
 def strided_load_bkv(
@@ -1169,6 +1184,18 @@ def rpa_kernel(
             ),
         )
         def _run(final_allocs, schedule_ref, dma_sem, scratches):
+            if _skip_empty_init_enabled():
+                # An empty pass (e.g. the MIXED pass of a pure-decode step) has
+                # zero schedule steps: the loop below would run no iterations and
+                # every HBM write (o / kv / lse) happens inside it, so skipping
+                # the VMEM prologue as well leaves all outputs bit-identical.
+                pl.when(actual_steps > 0)(
+                    lambda: _run_body(final_allocs, schedule_ref, dma_sem, scratches)
+                )
+            else:
+                _run_body(final_allocs, schedule_ref, dma_sem, scratches)
+
+        def _run_body(final_allocs, schedule_ref, dma_sem, scratches):
             # Initialize Q to zeros to prevent NaN pollution.
             #
             # When a query block is partially filled, tail slots in uninitialized VMEM
