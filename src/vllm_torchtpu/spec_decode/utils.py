@@ -13,6 +13,7 @@
 # limitations under the License.
 import contextlib
 import copy
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -248,6 +249,58 @@ def populate_draft_embed_from_target(
     )
 
 
+class _BF16AllReduceVocabParallelEmbedding(torch.nn.Module):
+    """0-ULP bit-exact BF16-AR wrapper around an FP32 ``VocabParallelEmbedding``
+    for draft models (opt-in ``TPU_DSPARK_BF16_EMBED_AR=1``).
+
+    Because every token ID belongs to at most one TP vocab shard (all other
+    ranks write exact 0.0), casting masked shard rows ``f32 -> bf16`` BEFORE
+    ``tensor_model_parallel_all_reduce`` produces bit-identical BF16 output to
+    reducing in FP32 and casting after, while halving wire bytes and making the
+    2D ``[T, H]`` all-reduce eligible for SC-AR and ``small_all_reduce``.
+    """
+
+    def __init__(self, embed: VocabParallelEmbedding) -> None:
+        super().__init__()
+        self._embed = embed
+
+    def forward(self, input_: torch.Tensor) -> torch.Tensor:
+        from vllm.distributed import tensor_model_parallel_all_reduce
+        from vllm.model_executor.layers.vocab_parallel_embedding import (
+            get_masked_input_and_mask,
+        )
+
+        embed = self._embed
+        si = embed.shard_indices
+        ids = input_.reshape(-1)
+        masked_input, input_mask = get_masked_input_and_mask(
+            ids,
+            getattr(embed, "org_vocab_start_index", si.org_vocab_start_index),
+            getattr(embed, "org_vocab_end_index", si.org_vocab_end_index),
+            getattr(embed, "num_org_vocab_padding", si.num_org_vocab_padding),
+            getattr(embed, "added_vocab_start_index", si.added_vocab_start_index),
+            getattr(embed, "added_vocab_end_index", si.added_vocab_end_index),
+        )
+        local_emb = embed.quant_method.embedding(embed, masked_input.long())
+        local_emb = local_emb.masked_fill(input_mask.unsqueeze(-1), 0)
+        reduced = tensor_model_parallel_all_reduce(local_emb.to(torch.bfloat16))
+        return reduced.view(*input_.shape, reduced.shape[-1])
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(self._embed, name)
+
+
+def _dspark_bf16_embed_ar_enabled() -> bool:
+    return os.environ.get("TPU_DSPARK_BF16_EMBED_AR", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
 def maybe_share_embeddings(
     draft_model: torch.nn.Module,
     target_model: torch.nn.Module,
@@ -301,11 +354,27 @@ def maybe_share_embeddings(
                 "Draft embedding sharing requires target_lm.model.embed_tokens"
             )
         if tp_layout_matches:
-            logger.info(
-                "Sharing the target's embed_tokens with the draft using the "
-                "same TP layout."
-            )
-            draft_model.model.embed_tokens = target_embed
+            if (
+                _dspark_bf16_embed_ar_enabled()
+                and isinstance(target_embed, VocabParallelEmbedding)
+                and getattr(target_embed, "tp_size", 1) > 1
+                and isinstance(getattr(target_embed, "weight", None), torch.Tensor)
+                and target_embed.weight.dtype == torch.float32
+                and not getattr(target_embed, "_tpu_dp_vocab", False)
+            ):
+                logger.info(
+                    "Sharing target's FP32 embed_tokens with draft via "
+                    "0-ULP BF16-all-reduce wrapper (TPU_DSPARK_BF16_EMBED_AR=1)."
+                )
+                draft_model.model.embed_tokens = (
+                    _BF16AllReduceVocabParallelEmbedding(target_embed)
+                )
+            else:
+                logger.info(
+                    "Sharing the target's embed_tokens with the draft using the "
+                    "same TP layout."
+                )
+                draft_model.model.embed_tokens = target_embed
         else:
             logger.info(
                 "Populating draft's own embed_tokens with a host-gathered copy of "

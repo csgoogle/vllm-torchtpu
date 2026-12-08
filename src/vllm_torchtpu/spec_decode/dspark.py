@@ -1161,6 +1161,7 @@ class DSparkProposer(DFlashProposer):
                     set_vllm_model_wrapper_context(
                         mesh=self.runner.mesh, vllm_config=self.vllm_config
                     ),
+                    self._draft_small_all_reduce_ctx(),
                 ):
                     draft_tokens_chunk, draft_aux, draft_probs_chunk = (
                         self._dflash_forward_and_sample_prob(
@@ -1235,6 +1236,7 @@ class DSparkProposer(DFlashProposer):
                 set_vllm_model_wrapper_context(
                     mesh=self.runner.mesh, vllm_config=self.vllm_config
                 ),
+                self._draft_small_all_reduce_ctx(),
             ):
                 draft_tokens_chunk, draft_aux, draft_probs_chunk = (
                     self._dflash_forward_and_sample_prob(
@@ -1470,6 +1472,7 @@ class DSparkProposer(DFlashProposer):
             set_vllm_model_wrapper_context(
                 mesh=self.runner.mesh, vllm_config=self.vllm_config
             ),
+            self._draft_small_all_reduce_ctx(),
         ):
             draft_tokens_chunk, _, draft_probs_chunk = (
                 self._dflash_forward_and_sample_prob(

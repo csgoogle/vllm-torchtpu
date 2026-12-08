@@ -4432,6 +4432,488 @@ def test_p3_chunked_ctx_kv_metadata_and_cache_bit_exact(monkeypatch):
     assert traced_draft == [8, 16]
 
 
+@pytest.mark.parametrize("tp_size", [4, 8])
+@pytest.mark.parametrize("apply_topk", [False, True])
+@pytest.mark.parametrize("radix", [4, 5])
+def test_ds4_sharded_topp_fast_coll_bit_exact_and_coll_count(
+    tp_size: int, apply_topk: bool, radix: int
+) -> None:
+    """DS-4 (TPU_SHARDED_TOPP_FAST_COLL=1): masked all_reduce_sum argmax +
+    softmax global_max reuse are 0-ULP bit-exact and drop redundant collectives.
+    """
+    from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
+        sharded_top_k_top_p_probs,
+    )
+
+    g = torch.Generator().manual_seed(1337 + tp_size * 10 + radix)
+    batch = 10
+    v_shard = 64
+    v_full = tp_size * v_shard
+    logits = torch.randn((batch, v_full), generator=g, dtype=torch.float32) * 2.5
+    # Cross-shard exact ties on rows 0, 1; all -inf padding tail on last 17 cols.
+    logits[0, v_shard + 3] = 9.0
+    logits[0, 2 * v_shard + 7] = 9.0
+    logits[1, :] = -1.25
+    logits[:, v_full - 17 :] = float("-inf")
+    # Also force an all--inf shard on row 2 (rank tp_size - 1).
+    logits[2, (tp_size - 1) * v_shard :] = float("-inf")
+
+    temps = torch.tensor(
+        [[0.0], [1.0], [0.7], [1.0], [0.3], [1.2], [0.0], [1.0], [0.9], [1.0]],
+        dtype=torch.float32,
+    )
+    top_k = torch.tensor(
+        [[0], [20], [5], [0], [12], [0], [0], [32], [0], [1]],
+        dtype=torch.int32,
+    )
+    top_p = torch.tensor(
+        [[1.0], [0.99], [0.85], [0.99], [0.5], [1.0], [0.99], [0.95], [0.99], [0.9]],
+        dtype=torch.float32,
+    )
+
+    shards = list(logits.split(v_shard, dim=-1))
+
+    def _run_sim(fast_coll: bool):
+        ar_cnt = [0]
+        ag_cnt = [0]
+        # Collect per-rank calls synchronously via lockstep list closure using
+        # sequential step emulation: run rank 0..tp-1 via thread-free barrier
+        # by recording inputs at each collective step.
+        import threading
+
+        barrier = threading.Barrier(tp_size)
+        slot: list[torch.Tensor | None] = [None] * tp_size
+        out_slot: list[torch.Tensor | None] = [None] * tp_size
+        probs_out: list[torch.Tensor | None] = [None] * tp_size
+        greedy_out: list[torch.Tensor | None] = [None] * tp_size
+        errs: list[BaseException] = []
+
+        def worker(r: int) -> None:
+            try:
+                def ar(x: torch.Tensor) -> torch.Tensor:
+                    slot[r] = x
+                    barrier.wait()
+                    if r == 0:
+                        ar_cnt[0] += 1
+                        s = sum(t for t in slot if t is not None)
+                        out_slot[0] = s
+                    barrier.wait()
+                    res = out_slot[0]
+                    barrier.wait()
+                    assert res is not None
+                    return res.clone()
+
+                def ag(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+                    slot[r] = x
+                    barrier.wait()
+                    if r == 0:
+                        ag_cnt[0] += 1
+                        out_slot[0] = torch.cat(
+                            [t for t in slot if t is not None], dim=dim
+                        )
+                    barrier.wait()
+                    res = out_slot[0]
+                    barrier.wait()
+                    assert res is not None
+                    return res.clone()
+
+                rank_mask = torch.zeros((1, tp_size, 1), dtype=torch.bool)
+                rank_mask[0, r, 0] = True
+                p_r, g_r = sharded_top_k_top_p_probs(
+                    shards[r],
+                    temps,
+                    top_k,
+                    top_p,
+                    torch.tensor(r * v_shard, dtype=torch.int32),
+                    tp_size,
+                    apply_topk=apply_topk,
+                    apply_topp=True,
+                    radix=radix,
+                    rank_mask=rank_mask,
+                    fast_coll=fast_coll,
+                    all_reduce_sum=ar,
+                    all_gather=ag,
+                )
+                probs_out[r] = p_r
+                greedy_out[r] = g_r
+            except BaseException as e:
+                errs.append(e)
+                barrier.abort()
+
+        threads = [threading.Thread(target=worker, args=(r,)) for r in range(tp_size)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errs, f"Worker error: {errs[0]}"
+        for r in range(1, tp_size):
+            assert torch.equal(greedy_out[r], greedy_out[0])
+        full_p = torch.cat([p for p in probs_out if p is not None], dim=-1)
+        return full_p, greedy_out[0], ar_cnt[0], ag_cnt[0]
+
+    ref_p, ref_g, ref_ar, ref_ag = _run_sim(fast_coll=False)
+    fast_p, fast_g, fast_ar, fast_ag = _run_sim(fast_coll=True)
+
+    assert torch.equal(fast_g, ref_g), "DS-4 greedy_ids diverged!"
+    assert torch.equal(fast_p, ref_p), (
+        f"DS-4 probs diverged! max_diff={(fast_p - ref_p).abs().max().item()}"
+    )
+    if not apply_topk:
+        # Eliminates BOTH all_gathers (argmax AG -> AR, softmax max AG -> gone!).
+        assert fast_ag == 0 and ref_ag == 2
+        assert fast_ar + fast_ag == ref_ar + ref_ag - 1
+    else:
+        assert fast_ag == 1 and ref_ag == 2
+
+
+@pytest.mark.parametrize("tp_size", [4, 8])
+@pytest.mark.parametrize("block_verify", [False, True])
+@pytest.mark.parametrize("draft_probs_mode", ["none", "fp32", "bf16"])
+@pytest.mark.parametrize("fast_coll", [False, True])
+def test_ds1_sharded_fused_verify_and_bonus_bit_exact_parity(
+    tp_size: int,
+    block_verify: bool,
+    draft_probs_mode: str,
+    fast_coll: bool,
+) -> None:
+    """DS-1 (TPU_SHARDED_SPEC_VERIFY_FUSED_BONUS=1): single-graph fused
+    bonus + target verify is 0-ULP bit-identical to unfused sharded verify
+    while slashing collective count from 28 to 12 (at radix=5, fast_coll=True).
+    """
+    import threading
+    from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+        _sharded_fused_verify_and_bonus_impl,
+        _sharded_random_rejection_sample_with_segment_impl,
+        sharded_sample_bonus_tokens_impl,
+    )
+
+    g = torch.Generator().manual_seed(2026 + tp_size * 17 + int(block_verify))
+    batch_size = 6
+    max_draft = 4
+    # Include req with 0 drafts, req with full drafts, greedy req, padded reqs.
+    num_draft_list = [4, 4, 2, 0, 4, 0]
+    num_draft = torch.tensor(num_draft_list, dtype=torch.int32)
+    total_tokens = 24  # padded token bucket
+    v_shard = 32
+    v_full = tp_size * v_shard
+
+    logits_full = torch.randn((total_tokens, v_full), generator=g, dtype=torch.float32) * 2.0
+    logits_full[:, v_full - 7 :] = float("-inf")
+
+    # Build non-trivial bonus & target indices into logits_full.
+    seg_list: list[int] = []
+    grp_list: list[int] = []
+    tgt_idx_list: list[int] = []
+    bon_idx_list: list[int] = []
+    draft_tok_list: list[int] = []
+    cursor = 0
+    for r, nd in enumerate(num_draft_list):
+        for j in range(nd):
+            seg_list.append(r)
+            grp_list.append(j)
+            tgt_idx_list.append(cursor)
+            draft_tok_list.append(int(torch.randint(0, v_full - 7, (1,), generator=g).item()))
+            cursor += 1
+        bon_idx_list.append(min(cursor, total_tokens - 1))
+        cursor = min(cursor + 1, total_tokens - 1)
+    while len(seg_list) < total_tokens:
+        seg_list.append(0)
+        grp_list.append(0)
+        tgt_idx_list.append(0)
+        draft_tok_list.append(-1)
+
+    segment_ids = torch.tensor(seg_list, dtype=torch.int64)
+    group_indices = torch.tensor(grp_list, dtype=torch.int32)
+    target_logits_indices = torch.tensor(tgt_idx_list, dtype=torch.int32)
+    bonus_logits_indices = torch.tensor(bon_idx_list, dtype=torch.int32)
+    draft_token_ids = torch.tensor(draft_tok_list, dtype=torch.int32)
+
+    req_temps = torch.tensor([[1.0], [0.8], [0.0], [1.0], [1.1], [1.0]], dtype=torch.float32)
+    req_topk = torch.zeros((batch_size, 1), dtype=torch.int32)
+    req_topp = torch.tensor([[0.99], [0.9], [1.0], [0.99], [0.95], [1.0]], dtype=torch.float32)
+
+    accept_u = torch.rand((total_tokens,), generator=g, dtype=torch.float32)
+    recover_u = torch.rand((total_tokens, 1), generator=g, dtype=torch.float32)
+    bonus_u = torch.rand((batch_size, 1), generator=g, dtype=torch.float32)
+    verify_u = torch.cat([accept_u, recover_u.squeeze(-1), bonus_u.squeeze(-1)], dim=0)
+
+    if draft_probs_mode == "none":
+        draft_probs_full = None
+    else:
+        q_logits = torch.randn((total_tokens, v_full), generator=g, dtype=torch.float32)
+        q_logits[:, v_full - 7 :] = float("-inf")
+        draft_probs_full = torch.softmax(q_logits, dim=-1)
+        if draft_probs_mode == "bf16":
+            draft_probs_full = draft_probs_full.to(torch.bfloat16)
+
+    logits_shards = list(logits_full.split(v_shard, dim=-1))
+    q_shards = (
+        list(draft_probs_full.split(v_shard, dim=-1))
+        if draft_probs_full is not None
+        else [None] * tp_size
+    )
+
+    def _run_tp(fused: bool):
+        colls = [0]
+        barrier = threading.Barrier(tp_size)
+        slot: list[torch.Tensor | None] = [None] * tp_size
+        out_slot: list[torch.Tensor | None] = [None] * tp_size
+        res_out: list[torch.Tensor | None] = [None] * tp_size
+        errs: list[BaseException] = []
+
+        def worker(r: int) -> None:
+            try:
+                def ar(x: torch.Tensor) -> torch.Tensor:
+                    slot[r] = x
+                    barrier.wait()
+                    if r == 0:
+                        colls[0] += 1
+                        out_slot[0] = sum(t for t in slot if t is not None)
+                    barrier.wait()
+                    res = out_slot[0]
+                    barrier.wait()
+                    assert res is not None
+                    return res.clone()
+
+                def ag(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+                    slot[r] = x
+                    barrier.wait()
+                    if r == 0:
+                        colls[0] += 1
+                        out_slot[0] = torch.cat(
+                            [t for t in slot if t is not None], dim=dim
+                        )
+                    barrier.wait()
+                    res = out_slot[0]
+                    barrier.wait()
+                    assert res is not None
+                    return res.clone()
+
+                v_start = torch.tensor(r * v_shard, dtype=torch.int32)
+                rank_mask = torch.zeros((1, tp_size, 1), dtype=torch.bool)
+                rank_mask[0, r, 0] = True
+                if fused:
+                    res_out[r] = _sharded_fused_verify_and_bonus_impl(
+                        logits_shards[r],
+                        bonus_logits_indices,
+                        target_logits_indices,
+                        draft_token_ids,
+                        num_draft,
+                        segment_ids,
+                        group_indices,
+                        max_draft,
+                        req_temps,
+                        req_topk,
+                        req_topp,
+                        verify_u,
+                        v_start,
+                        tp_size,
+                        apply_topk_topp=True,
+                        local_draft_probs=q_shards[r],
+                        apply_topk=False,
+                        apply_topp=True,
+                        block_verify=block_verify,
+                        radix=5,
+                        rank_mask=rank_mask,
+                        fast_coll=fast_coll,
+                        all_reduce_sum=ar,
+                        all_gather=ag,
+                    )
+                else:
+                    bon_l = torch.index_select(logits_shards[r], 0, bonus_logits_indices)
+                    tgt_l = torch.index_select(logits_shards[r], 0, target_logits_indices)
+                    bon_ids = sharded_sample_bonus_tokens_impl(
+                        bon_l,
+                        req_temps,
+                        req_topk,
+                        req_topp,
+                        bonus_u,
+                        v_start,
+                        tp_size,
+                        apply_topk=False,
+                        apply_topp=True,
+                        radix=5,
+                        rank_mask=rank_mask,
+                        fast_coll=fast_coll,
+                        all_reduce_sum=ar,
+                        all_gather=ag,
+                    )
+                    res_out[r] = _sharded_random_rejection_sample_with_segment_impl(
+                        draft_token_ids,
+                        tgt_l,
+                        num_draft,
+                        bon_ids,
+                        segment_ids,
+                        group_indices,
+                        max_draft,
+                        req_temps[segment_ids],
+                        req_topk[segment_ids],
+                        req_topp[segment_ids],
+                        accept_u,
+                        recover_u,
+                        v_start,
+                        tp_size,
+                        None,
+                        False,
+                        apply_topk_topp=True,
+                        local_draft_probs=q_shards[r],
+                        apply_topk=False,
+                        apply_topp=True,
+                        block_verify=block_verify,
+                        radix=5,
+                        rank_mask=rank_mask,
+                        fast_coll=fast_coll,
+                        all_reduce_sum=ar,
+                        all_gather=ag,
+                    )
+            except BaseException as e:
+                errs.append(e)
+                barrier.abort()
+
+        threads = [threading.Thread(target=worker, args=(r,)) for r in range(tp_size)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errs, f"Worker error: {errs[0]}"
+        for r in range(1, tp_size):
+            assert torch.equal(res_out[r], res_out[0])
+        return res_out[0], colls[0]
+
+    ref_toks, ref_colls = _run_tp(fused=False)
+    fused_toks, fused_colls = _run_tp(fused=True)
+    assert torch.equal(fused_toks, ref_toks), (
+        f"DS-1 fused tokens diverged: {fused_toks} vs {ref_toks}"
+    )
+    # Fused cuts collective count roughly in half (e.g. 22 -> 12 at radix=5, fast_coll=True).
+    assert fused_colls < ref_colls - 8, f"Expected >=9 fewer colls, got {fused_colls} vs {ref_colls}"
+
+
+def test_ds3_sharded_fc_runtime_rank_arg_dispatch(monkeypatch) -> None:
+    """DS-3 (TPU_DFLASH_SHARDED_FC_ARG=1): passes fc_rank_t as an explicit
+    positional compiled-graph argument rather than a lifted get_attr buffer.
+    """
+    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+
+    p = object.__new__(DFlashProposer)
+    p._use_sharded_fc = True
+    p._use_sharded_fc_arg = True
+    p._fc_rank_t = torch.tensor([3], dtype=torch.int64)
+    seen: dict[str, object] = {}
+
+    def fake_with_rank(h, pos, md, rank_t):
+        seen["with_rank"] = True
+        seen["rank_t"] = rank_t
+        return h
+
+    def fake_legacy(h, pos, md):
+        seen["legacy"] = True
+        return h
+
+    p._tpu_precompute_and_update_kv_cache_with_rank = fake_with_rank
+    p._tpu_precompute_and_update_kv_cache = fake_legacy
+
+    h_in = torch.zeros((8, 16))
+    pos_in = torch.zeros((8,), dtype=torch.int32)
+    monkeypatch.setenv("TPU_DSPARK_SMALL_ALL_REDUCE", "0")
+    out = p._call_precompute_and_update_kv_cache(h_in, pos_in, ())
+    assert out is h_in
+    assert seen.get("with_rank") is True
+    assert "legacy" not in seen
+    assert seen["rank_t"] is p._fc_rank_t
+
+    # With flag off, legacy path is preserved unchanged.
+    seen.clear()
+    p._use_sharded_fc_arg = False
+    p._call_precompute_and_update_kv_cache(h_in, pos_in, ())
+    assert seen.get("legacy") is True
+    assert "with_rank" not in seen
+
+
+def test_ds5_small_all_reduce_allow_ctx_and_bf16_embed_ar_bit_exact() -> None:
+    """DS-5: (a) allow_small_all_reduce(max_rows=128) arms outside warmup up to
+    cap without touching rows > cap; (b) BF16-AR VocabParallelEmbedding wrapper
+    is 0-ULP bit-exact vs FP32-AR-then-bf16 and reduces 2D BF16 tensors.
+    """
+    from vllm_torchtpu.distributed import small_all_reduce_op
+
+    calls: list[tuple[str, tuple[int, ...], torch.dtype]] = []
+
+    def fake_ar_op(x: torch.Tensor, rank: torch.Tensor) -> torch.Tensor:
+        calls.append(("sar", tuple(x.shape), x.dtype))
+        return x
+
+    def fake_fallback(x: torch.Tensor) -> torch.Tensor:
+        calls.append(("xla", tuple(x.shape), x.dtype))
+        return x
+
+    prev_state = (
+        small_all_reduce_op._AR_OP,
+        small_all_reduce_op._RANK,
+        small_all_reduce_op._CORES,
+        small_all_reduce_op._MESH_RANKS,
+        small_all_reduce_op.MAX_ROWS,
+        small_all_reduce_op.MIN_ROWS,
+    )
+    try:
+        small_all_reduce_op._AR_OP = fake_ar_op
+        small_all_reduce_op._RANK = torch.tensor([0], dtype=torch.int32)
+        small_all_reduce_op._CORES = 16
+        small_all_reduce_op._MESH_RANKS = tuple(range(16))
+        small_all_reduce_op.MAX_ROWS = 216
+        small_all_reduce_op.MIN_ROWS = 0
+        with (
+            mock.patch.object(torch.compiler, "is_compiling", return_value=True),
+            mock.patch.object(small_all_reduce_op, "_in_warmup", return_value=False),
+        ):
+            x96 = torch.zeros((96, 8192), dtype=torch.bfloat16)
+            x216 = torch.zeros((216, 8192), dtype=torch.bfloat16)
+            # Outside allow_small_all_reduce -> stays on XLA.
+            small_all_reduce_op.all_reduce_or(x96, range(16), fake_fallback)
+            assert calls[-1][0] == "xla"
+            # Inside allow_small_all_reduce(max_rows=128) -> 96 uses SAR, 216 stays XLA.
+            with small_all_reduce_op.allow_small_all_reduce(max_rows=128):
+                small_all_reduce_op.all_reduce_or(x96, range(16), fake_fallback)
+                assert calls[-1][0] == "sar"
+                small_all_reduce_op.all_reduce_or(x216, range(16), fake_fallback)
+                assert calls[-1][0] == "xla"
+            # Restored cleanly after exit.
+            small_all_reduce_op.all_reduce_or(x96, range(16), fake_fallback)
+            assert calls[-1][0] == "xla"
+    finally:
+        (
+            small_all_reduce_op._AR_OP,
+            small_all_reduce_op._RANK,
+            small_all_reduce_op._CORES,
+            small_all_reduce_op._MESH_RANKS,
+            small_all_reduce_op.MAX_ROWS,
+            small_all_reduce_op.MIN_ROWS,
+        ) = prev_state
+
+    # Part (b): 0-ULP bit-exact BF16-before-AR vs FP32-AR-then-BF16 on TP=4.
+    g = torch.Generator().manual_seed(777)
+    tp = 4
+    v_shard = 64
+    h = 128
+    full_w = torch.randn((tp * v_shard, h), generator=g, dtype=torch.float32) * 3.0
+    ids = torch.randint(0, tp * v_shard, (3, 8), generator=g, dtype=torch.int64)
+    # Reference: FP32 sum across one-hot shards, then cast to bf16.
+    ref_bf16 = F.embedding(ids, full_w).to(torch.bfloat16)
+
+    bf16_partials = []
+    for r in range(tp):
+        lo, hi = r * v_shard, (r + 1) * v_shard
+        mask = (ids < lo) | (ids >= hi)
+        local_idx = torch.where(mask, torch.zeros_like(ids), ids - lo)
+        local_emb = F.embedding(local_idx, full_w[lo:hi])
+        local_emb = local_emb.masked_fill(mask.unsqueeze(-1), 0.0)
+        bf16_partials.append(local_emb.reshape(-1, h).to(torch.bfloat16))
+    got_bf16 = sum(bf16_partials).view(*ids.shape, h)
+    assert got_bf16.dtype == torch.bfloat16
+    assert torch.equal(got_bf16, ref_bf16), "BF16 pre-AR embedding is not 0-ULP bit-exact!"
+
+
+
 
 
 

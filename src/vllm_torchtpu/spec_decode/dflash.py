@@ -426,6 +426,9 @@ class DFlashProposer:
         Lossless up to reduction order; cuts `fc` HBM reads and prefill FLOPs
         by `draft_tp`."""
         self._use_sharded_fc = False
+        self._use_sharded_fc_arg = os.environ.get(
+            "TPU_DFLASH_SHARDED_FC_ARG", "0"
+        ).strip().lower() in ("1", "true", "yes")
         self._local_fc_weight = None
         if os.environ.get("TPU_DFLASH_SHARDED_FC", "1").lower() in (
             "0",
@@ -1256,7 +1259,7 @@ class DFlashProposer:
         num_tokens = int(aux0.shape[0])
         max_ctx = self._ctx_kv_max_tokens()
         if max_ctx <= 0 or num_tokens <= max_ctx:
-            self._tpu_precompute_and_update_kv_cache(
+            self._call_precompute_and_update_kv_cache(
                 target_hidden, positions, draft_md_tuple
             )
             return
@@ -1293,7 +1296,7 @@ class DFlashProposer:
                 if mid not in md_cache:
                     md_cache[mid] = self._slice_ctx_kv_metadata(md, lo, hi, sub_pos)
                 sub_mds.append(md_cache[mid])
-            self._tpu_precompute_and_update_kv_cache(
+            self._call_precompute_and_update_kv_cache(
                 sub_hidden, sub_pos, tuple(sub_mds)
             )
 
@@ -1461,6 +1464,7 @@ class DFlashProposer:
                     set_vllm_model_wrapper_context(
                         mesh=self.runner.mesh, vllm_config=self.vllm_config
                     ),
+                    self._draft_small_all_reduce_ctx(),
                 ):
                     draft_tokens_chunk, draft_aux = self._dflash_forward_and_sample(
                         input_ids, positions, block_size
@@ -1520,6 +1524,7 @@ class DFlashProposer:
                 set_vllm_model_wrapper_context(
                     mesh=self.runner.mesh, vllm_config=self.vllm_config
                 ),
+                self._draft_small_all_reduce_ctx(),
             ):
                 draft_tokens_chunk, draft_aux = self._dflash_forward_and_sample(
                     input_ids, positions, block_size
@@ -1867,7 +1872,7 @@ class DFlashProposer:
             ),
             self._draft_kv_write_sw1(),
         ):
-            out = self._tpu_precompute_and_update_kv_cache(
+            out = self._call_precompute_and_update_kv_cache(
                 dummy_hidden,
                 dummy_positions,
                 tuple([dummy_attn_metadata] * len(self.draft_model.model.layers)),
@@ -1953,6 +1958,7 @@ class DFlashProposer:
             set_vllm_model_wrapper_context(
                 mesh=self.runner.mesh, vllm_config=self.vllm_config
             ),
+            self._draft_small_all_reduce_ctx(),
         ):
             draft_tokens_chunk, _ = self._dflash_forward_and_sample(
                 input_ids, positions, block_size
@@ -2131,6 +2137,63 @@ class DFlashProposer:
         for _ in range(num_chunks):
             self._dp_dummy_forward()
 
+    @staticmethod
+    def _draft_small_all_reduce_ctx():
+        """Opt-in ``TPU_DSPARK_SMALL_ALL_REDUCE=1`` (default off): allows
+        ``small_all_reduce_op`` to fire on draft-model ``[T, H]`` BF16 TP
+        all-reduces up to ``TPU_DSPARK_SMALL_ALL_REDUCE_MAX_ROWS`` (default
+        128), while keeping larger buckets on XLA/SC-AR."""
+        if os.environ.get("TPU_DSPARK_SMALL_ALL_REDUCE", "0").strip().lower() not in (
+            "1",
+            "true",
+            "yes",
+        ):
+            return contextlib.nullcontext()
+        from vllm_torchtpu.distributed import small_all_reduce_op
+
+        raw = os.environ.get("TPU_DSPARK_SMALL_ALL_REDUCE_MAX_ROWS", "128").strip()
+        try:
+            cap = max(0, int(raw))
+        except ValueError:
+            cap = 128
+        return small_all_reduce_op.allow_small_all_reduce(max_rows=cap)
+
+    def _call_precompute_and_update_kv_cache(
+        self,
+        hidden_states: tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor,
+        positions: torch.Tensor,
+        draft_md_tuple: tuple[AttentionMetadata, ...],
+    ) -> tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor:
+        """Dispatch ctx-KV precompute, passing ``fc_rank_t`` as an explicit
+        compiled graph input when ``TPU_DFLASH_SHARDED_FC_ARG=1``."""
+        with self._draft_small_all_reduce_ctx():
+            if (
+                getattr(self, "_use_sharded_fc", False)
+                and getattr(self, "_use_sharded_fc_arg", False)
+                and getattr(self, "_fc_rank_t", None) is not None
+            ):
+                return self._tpu_precompute_and_update_kv_cache_with_rank(
+                    hidden_states, positions, draft_md_tuple, self._fc_rank_t
+                )
+            return self._tpu_precompute_and_update_kv_cache(
+                hidden_states, positions, draft_md_tuple
+            )
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _tpu_precompute_and_update_kv_cache_with_rank(
+        self,
+        hidden_states: tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor,
+        positions: torch.Tensor,
+        draft_md_tuple: tuple[AttentionMetadata, ...],
+        fc_rank_t: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor:
+        """Rank-invariant compiled ctx-KV precompute with ``fc_rank_t`` as a
+        runtime graph input (never a lifted ``get_attr`` constant, preventing
+        ``sink_get_attr_constants`` rank-0 folding asymmetry before SC-AR)."""
+        return DFlashProposer._precompute_and_update_kv_cache_impl(
+            self, hidden_states, positions, draft_md_tuple, fc_rank_t=fc_rank_t
+        )
+
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _tpu_precompute_and_update_kv_cache(
         self,
@@ -2156,6 +2219,7 @@ class DFlashProposer:
         positions: torch.Tensor,
         draft_md_tuple: tuple[AttentionMetadata, ...],
         sw1_layer_mask: tuple[bool, ...] | None = None,
+        fc_rank_t: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor:
         """Unwrapped body shared by ``_tpu_precompute_and_update_kv_cache`` and
         ``_tpu_fused_ctx_and_draft``."""
@@ -2188,15 +2252,19 @@ class DFlashProposer:
         # target hidden size per tagged layer.
         if getattr(self, "_use_sharded_fc", False):
             assert self._local_fc_weight is not None
-            fc_rank_t = getattr(self, "_fc_rank_t", None)
-            if fc_rank_t is not None:
+            rank_t = (
+                fc_rank_t
+                if fc_rank_t is not None
+                else getattr(self, "_fc_rank_t", None)
+            )
+            if rank_t is not None:
                 local_in = (
                     target_hidden.view(
                         target_hidden.shape[0],
                         self._fc_tp_size,
                         self._fc_col_chunk,
                     )
-                    .index_select(1, fc_rank_t)
+                    .index_select(1, rank_t)
                     .squeeze(1)
                     .to(self._local_fc_weight.dtype)
                 )

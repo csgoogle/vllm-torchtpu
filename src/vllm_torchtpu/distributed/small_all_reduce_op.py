@@ -47,6 +47,8 @@ _MESH_RANKS: tuple[int, ...] = ()
 MAX_ROWS = 128
 MIN_ROWS = 0
 _FORCE_SMALL_AR = False
+_ALLOW_OUTSIDE_WARMUP = False
+_OVERRIDE_MAX_ROWS: int | None = None
 
 
 def is_enabled() -> bool:
@@ -123,6 +125,23 @@ def force_small_all_reduce(enabled: bool = True):
         yield
     finally:
         _FORCE_SMALL_AR = prev
+
+
+@contextlib.contextmanager
+def allow_small_all_reduce(max_rows: int | None = None):
+    """Allow ``all_reduce_or`` to fire inside compiled graphs outside
+    ``shape_variants`` warmup (e.g., DSpark draft forward & sharded ``fc``),
+    while still respecting ``MIN_ROWS`` and ``min(MAX_ROWS, max_rows)``."""
+    global _ALLOW_OUTSIDE_WARMUP, _OVERRIDE_MAX_ROWS
+    prev_allow = _ALLOW_OUTSIDE_WARMUP
+    prev_cap = _OVERRIDE_MAX_ROWS
+    _ALLOW_OUTSIDE_WARMUP = True
+    _OVERRIDE_MAX_ROWS = max_rows
+    try:
+        yield
+    finally:
+        _ALLOW_OUTSIDE_WARMUP = prev_allow
+        _OVERRIDE_MAX_ROWS = prev_cap
 
 
 def reset() -> None:
@@ -231,7 +250,11 @@ def _fits(
 ) -> bool:
     return (
         torch.compiler.is_compiling()
-        and (_in_warmup() or (allow_forced and _FORCE_SMALL_AR))
+        and (
+            _in_warmup()
+            or _ALLOW_OUTSIDE_WARMUP
+            or (allow_forced and _FORCE_SMALL_AR)
+        )
         and x.dim() == 2
         and x.dtype == torch.bfloat16
         and x.shape[1] % width_multiple == 0
@@ -252,6 +275,11 @@ def all_reduce_or(x: torch.Tensor, ranks, fallback) -> torch.Tensor:
         return fallback(x)
     if not _fits(x, _CORES * LANES, allow_forced=True):
         return fallback(x)
-    if _FORCE_SMALL_AR or MIN_ROWS <= x.shape[0] <= MAX_ROWS:
+    eff_max = (
+        min(MAX_ROWS, _OVERRIDE_MAX_ROWS)
+        if _OVERRIDE_MAX_ROWS is not None
+        else MAX_ROWS
+    )
+    if _FORCE_SMALL_AR or MIN_ROWS <= x.shape[0] <= eff_max:
         return _AR_OP(x, _RANK)
     return retain(fallback(x))
