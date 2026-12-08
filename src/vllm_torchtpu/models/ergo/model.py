@@ -108,6 +108,7 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import (
 )
 from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
 
+from . import fused_residual_norm
 from .layers import (
     ErgoDirectTPAllReduce,
     ErgoEPRaggedA2AMoE,
@@ -1401,6 +1402,9 @@ class ErgoDecoderLayer(nn.Module):
         config = cast("ErgoConfig", vllm_config.model_config.hf_config)
         hidden_size = config.hidden_size
         eps = config.rms_norm_eps
+        if fused_residual_norm.fused_residual_norm_enabled():
+            # R-5: build the custom ops outside torch.compile tracing.
+            fused_residual_norm.register_fused_residual_norm_ops(eps)
         linear_quant_config = non_expert_linear_quant_config(vllm_config.quant_config)
         self._sp_hierag_tc = (
             sp_hierag_tc if sp_hierag_tc is not None and sp_hierag_tc.armed else None

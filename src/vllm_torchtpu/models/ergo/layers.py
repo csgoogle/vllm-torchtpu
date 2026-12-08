@@ -38,6 +38,7 @@ from vllm_torchtpu.layers.core.quantization import (
     e8m0_to_fp32_bits,
     quantize_tensor,
 )
+from vllm_torchtpu.models.ergo import fused_residual_norm as _frn
 
 
 class ErgoRMSNorm(nn.Module):
@@ -134,6 +135,20 @@ def ergo_residual_norm(
     Returns:
         ``(residual_out_fp32, next_input_in_branch_dtype)``.
     """
+    if _frn.can_use_fused_residual_norm(branch, eps):
+        # Opt-in R-5 (ERGO_FUSED_RESIDUAL_RMSNORM=1): one Pallas pass per row block.
+        if shared is not None:
+            assert shared_scale is not None
+        return _frn.fused_residual_norm(
+            branch,
+            residual,
+            post_weight,
+            branch_coef,
+            residual_coef,
+            next_weight,
+            shared=shared,
+            shared_scale=shared_scale,
+        )
     branch_dtype = branch.dtype
     b = branch.float()
     if shared is not None:
