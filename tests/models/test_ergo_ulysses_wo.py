@@ -23,11 +23,14 @@ permutations (bitwise, before the matmul).
 
 import json
 import os
+import pathlib
 import subprocess
 import sys
 import textwrap
 
 import pytest
+
+_SRC_DIR = str(pathlib.Path(__file__).resolve().parents[2] / "src")
 
 _CHILD = textwrap.dedent(
     r"""
@@ -89,6 +92,8 @@ def test_ulysses_heads_to_tokens_matches_rowparallel_rs(n, kind):
     env = dict(os.environ)
     env["JAX_PLATFORMS"] = "cpu"
     env["XLA_FLAGS"] = f"--xla_force_host_platform_device_count={n}"
+    prev_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{_SRC_DIR}{os.pathsep}{prev_pp}" if prev_pp else _SRC_DIR
     proc = subprocess.run(
         [sys.executable, "-c", _CHILD, str(n), json.dumps(order)],
         capture_output=True,

@@ -161,6 +161,19 @@ def _sp_reduce_scatter(
     return tensor_model_parallel_reduce_scatter(tensor.contiguous(), 0)
 
 
+def _retain_linear_params(
+    tensor: torch.Tensor, linear: nn.Module
+) -> torch.Tensor:
+    """Keep ``linear``'s lifted FX placeholders (weight, optional weight_scale)
+    present across SP and non-SP ``shape_variants`` traces at zero runtime cost
+    (XLA folds ``* 0.0`` away)."""
+    z = cast(torch.Tensor, linear.weight).reshape(-1)[0].to(tensor.dtype) * 0.0
+    scale = getattr(linear, "weight_scale", None)
+    if isinstance(scale, torch.Tensor):
+        z = z + scale.reshape(-1)[0].to(tensor.dtype) * 0.0
+    return tensor + z
+
+
 def _sp_all_gather(
     tensor: torch.Tensor,
     num_tokens: int | torch.SymInt,
@@ -369,9 +382,14 @@ class ErgoAttention(nn.Module):
         ):
             # Head-sharded [T, D/N] -> own tokens, all heads [T/N, D]; the
             # replicated wo then yields this rank's SP rows with no RS.
-            out_sp, _ = self.wo_rep(uly(attn_out))
+            # Retain wo BEFORE wo_rep so SP and non-SP shape_variants traces
+            # lift (wo.*, wo_rep.*, _RANK) in the identical FX placeholder order.
+            uly_in = _retain_linear_params(uly(attn_out), self.wo)
+            out_sp, _ = self.wo_rep(uly_in)
             return small_all_reduce_op.retain(out_sp)
         output, _ = self.wo(attn_out)
+        if self.wo_rep is not None and uly is not None:
+            output = _retain_linear_params(output, self.wo_rep)
         if sp_reduce_scatter:
             # Keep small_all_reduce_op._RANK lifted at the identical FX
             # placeholder position as non-SP tensor_model_parallel_all_reduce.
