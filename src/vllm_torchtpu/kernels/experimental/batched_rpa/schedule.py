@@ -14,6 +14,7 @@
 
 import dataclasses
 import functools
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from typing import Any, cast
@@ -25,6 +26,21 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, utils
+
+
+def _trim_schedule_flush_enabled() -> bool:
+    """Opt-in TPU_BATCHED_RPA_TRIM_SCHEDULE_FLUSH (default off, read at trace time).
+
+    When on, the final flush of ``rpa_metadata_schedule`` copies only the steps
+    it filled to HBM, not the whole ``max_steps_ub`` SMEM schedule (about 330 KB
+    on v7x for every call, including empty passes). The RPA kernel executes
+    exactly ``actual_steps`` steps and clamps out-of-range pipeline steps to
+    block 0 with zero-size DMAs (``bref_override._step_guard``), so it never
+    reads the unwritten tail. The entries it does consume are bit-identical.
+    """
+    return os.environ.get(
+        "TPU_BATCHED_RPA_TRIM_SCHEDULE_FLUSH", "0"
+    ).strip().lower() in ("1", "true", "yes")
 
 
 class FieldOffset:
@@ -485,11 +501,19 @@ def flush_to_hbm(
         _mask_out_steps(step, b_idx=b_idx, schedule_smem=schedule)
 
     _compute_waits(schedule, 0, last_step // cfgs.batch_size, cfgs=cfgs)
+    num_write_steps = cfgs.max_steps_ub
+    if _trim_schedule_flush_enabled():
+        # Steps [0, cdiv(count, batch_size)) are the ones filled (tail lanes of
+        # the last step masked above). Keep >= 1 step so no DMA is zero-sized;
+        # mid-loop flushes have count == max_steps_ub * batch_size (unchanged).
+        num_write_steps = jnp.clip(
+            last_step // cfgs.batch_size, 1, cfgs.max_steps_ub
+        )
     _write_schedule_to_hbm(
         schedule,
         schedule_hbm_ref,
         hbm_offset,
-        cfgs.max_steps_ub,
+        num_write_steps,
         dma_sem,
         cfgs=cfgs,
     )

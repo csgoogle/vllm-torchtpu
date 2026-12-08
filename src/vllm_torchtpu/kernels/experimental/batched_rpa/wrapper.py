@@ -545,6 +545,18 @@ def calculate_block_sizes(
             max(decode_bkv_stride, model_cfgs.sliding_window // 2),
             decode_bkv_stride,
         )
+        # Opt-in SWA decode tile override (default off = unchanged). Decode is
+        # latency-bound per pipeline step at q<=9, so fewer, larger steps
+        # (e.g. bkv 512 + 16 lanes at W=512) can beat the masked-MXU-row
+        # heuristic above. Changes the online-softmax KV blocking, so outputs
+        # are not bitwise identical to the default tiles.
+        swa_bkv = _env_int("TPU_BATCHED_RPA_SWA_DECODE_BKV_SZ", 0)
+        if swa_bkv > 0:
+            decode_max_bkv_sz = utils.align_to(swa_bkv, decode_bkv_stride)
+            decode_bkv_cap_override = decode_max_bkv_sz
+        swa_bs = _env_int("TPU_BATCHED_RPA_SWA_DECODE_BATCH_SIZE", 0)
+        if swa_bs > 0:
+            decode_batch_size = swa_bs
     elif (
         model_cfgs.sliding_window is None
         and serve_cfgs.kv_layout == configs.KVLayout.SEQ_ALONG_LANE
