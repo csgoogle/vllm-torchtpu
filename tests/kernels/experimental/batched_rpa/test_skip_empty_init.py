@@ -30,10 +30,11 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import configs, wrapper
 _ENV = "TPU_BATCHED_RPA_SKIP_EMPTY_INIT"
 
 
-requires_tpu = pytest.mark.skipif(
-    jax.default_backend() != "tpu",
-    reason="batched_rpa uses bitcast VMEM refs that Pallas interpret mode lacks",
-)
+def _require_tpu():
+    # Checked at test time, not import time: the root conftest forbids backend
+    # initialization during collection.
+    if jax.default_backend() != "tpu":
+        pytest.skip("batched_rpa uses bitcast VMEM refs that Pallas interpret mode lacks")
 
 
 def _case(rng, q_lens, kv_lengths, max_seqs, page_size, head_dim, num_q_heads):
@@ -99,10 +100,10 @@ _CASES = {
 
 
 @pytest.mark.tpu_test
-@requires_tpu
 @pytest.mark.parametrize("return_lse", [False, True], ids=["o_kv", "o_kv_lse"])
 @pytest.mark.parametrize("case", sorted(_CASES))
 def test_skip_empty_init_is_bit_exact(monkeypatch, case, return_lse):
+    _require_tpu()
     q_lens, kv_lengths, distribution, dq = _CASES[case]
     head_dim, num_q_heads, page_size, max_seqs = 256, 16, 256, 8
     inputs = _case(
