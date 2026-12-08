@@ -5795,3 +5795,140 @@ def test_ergo_sparse_row_tile16_max_t(monkeypatch):
     # Below-default values never shrink the stock m_tile=16 range.
     monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE16_MAX_T", 8)
     assert gmm._resolve_ergo_sparse_row_tile(72) == 16
+
+
+def test_ergo_vmem_moe_in_kernel_chunks_bit_exact_and_tpu7x_lowering(
+    monkeypatch,
+) -> None:
+    """D-M2 ERGO_VMEM_MOE_IN_KERNEL_CHUNKS=1 is 0-ULP bit-exact with stock
+    _build_sparse_vmem_chunks (R=1, R=2, overflow, empty, hbm_out) and eliminates
+    all pre-kernel gather ops and [K, m_tile, m_p_pad] p_ref in TPU7x HLO."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    np = pytest.importorskip("numpy")
+    from jax.sharding import AbstractDevice, AbstractMesh, AxisType, use_abstract_mesh
+
+    from vllm_torchtpu.layers.core import fused_moe_gmm as gmm
+
+    rng = np.random.default_rng(202612)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW", True)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_MIN_TOKENS", 17)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS", 256)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE", 16)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_IB", 128)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SUBTILE", 128)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_W4A8", "0")
+
+    # 1. R=1 bit-exact parity (normal + overflow >16 rows + empty experts + padded tail + hbm_out)
+    t_tok, h, inter, experts, top_k = 40, 256, 256, 8, 4
+    x = jnp.asarray(rng.normal(0.0, 0.3, size=(t_tok, h)), dtype=jnp.bfloat16)
+    w1 = jnp.asarray(rng.normal(0.0, 0.08, size=(experts, h, inter)), dtype=jnp.float4_e2m1fn)
+    w2 = jnp.asarray(rng.normal(0.0, 0.08, size=(experts, inter, h)), dtype=jnp.float4_e2m1fn)
+    s1 = jnp.asarray(rng.integers(120, 132, size=(experts, h // 32, inter)), dtype=jnp.uint8)
+    s2 = jnp.asarray(rng.integers(120, 132, size=(experts, inter // 32, h)), dtype=jnp.uint8)
+    ns = jnp.asarray(rng.uniform(0.7, 1.3, size=(experts, h)), dtype=jnp.float32)
+
+    # Skew heavily to expert 0 (>24 tokens -> forces 2 chunks at m_tile=16) and leave expert 7 empty.
+    probs = np.array([0.45, 0.2, 0.15, 0.1, 0.05, 0.03, 0.02, 0.0], dtype=np.float64)
+    ids_np = np.empty((t_tok, top_k), dtype=np.int32)
+    for t in range(t_tok):
+        ids_np[t] = rng.choice(experts, size=top_k, replace=False, p=probs)
+    w_np = rng.uniform(0.1, 0.5, size=(t_tok, top_k)).astype(np.float32)
+    w_np[-6:] = 0.0  # padded tail
+    ids_j = jnp.asarray(ids_np)
+    w_j = jnp.asarray(w_np)
+
+    for hbm_mode in ("off", "on"):
+        monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_HBM_OUT_RAW", hbm_mode)
+        monkeypatch.setenv("ERGO_VMEM_MOE_IN_KERNEL_CHUNKS", "0")
+        ref = gmm.ergo_small_batch_vmem_moe(
+            x, w1, w2, s1, s2, w_j, ids_j, ns, 1e-6, interpret=True
+        )
+        monkeypatch.setenv("ERGO_VMEM_MOE_IN_KERNEL_CHUNKS", "1")
+        got = gmm.ergo_small_batch_vmem_moe(
+            x, w1, w2, s1, s2, w_j, ids_j, ns, 1e-6, interpret=True
+        )
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
+
+    # All-empty routing (cnt == 0)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_HBM_OUT_RAW", "off")
+    monkeypatch.setenv("ERGO_VMEM_MOE_IN_KERNEL_CHUNKS", "1")
+    z_out = gmm.ergo_small_batch_vmem_moe(
+        x, w1, w2, s1, s2, jnp.zeros_like(w_j), ids_j, ns, 1e-6, interpret=True
+    )
+    assert float(np.abs(np.asarray(z_out)).max()) == 0.0
+
+    # 2. R=2 replicated bit-exact parity across all 4 EP ranks
+    ep_size, n_prim, r_cnt = 4, 2, 2
+    e_local = n_prim * r_cnt
+    e_tot = ep_size * n_prim
+    w1_r = w1[:e_local]
+    w2_r = w2[:e_local]
+    s1_r = s1[:e_local]
+    s2_r = s2[:e_local]
+    ns_r = ns[:e_local]
+    for rank in range(ep_size):
+        monkeypatch.setenv("ERGO_VMEM_MOE_IN_KERNEL_CHUNKS", "0")
+        ref_r = gmm.ergo_small_batch_vmem_moe(
+            x, w1_r, w2_r, s1_r, s2_r, w_j, ids_j, ns_r, 1e-6,
+            interpret=True, ep_num_replicas=r_cnt, ep_size=ep_size, my_ep_rank=jnp.int32(rank),
+        )
+        monkeypatch.setenv("ERGO_VMEM_MOE_IN_KERNEL_CHUNKS", "1")
+        got_r = gmm.ergo_small_batch_vmem_moe(
+            x, w1_r, w2_r, s1_r, s2_r, w_j, ids_j, ns_r, 1e-6,
+            interpret=True, ep_num_replicas=r_cnt, ep_size=ep_size, my_ep_rank=jnp.int32(rank),
+        )
+        np.testing.assert_array_equal(np.asarray(got_r), np.asarray(ref_r))
+
+    # 3. Production TPU7x Mosaic lowering (L_R1 E=16 & L_R2 E=32, B=12 T=108 mt=16 & B=24 T=216 mt=64)
+    mesh1 = AbstractMesh(
+        (1,),
+        ("x",),
+        axis_types=(AxisType.Auto,),
+        abstract_device=AbstractDevice("TPU7x", num_cores=2, platform="tpu"),
+    )
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_IB", 0)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SUBTILE", 0)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE", 0)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE16_MAX_T", 144)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE64_MIN_T", 180)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_MAX_TOKENS", 256)
+
+    for rep, ep_s, e_loc, t_prod in [
+        (1, 1, 16, 108),
+        (1, 1, 16, 216),
+        (2, 16, 32, 108),
+        (2, 16, 32, 216),
+    ]:
+        def _lower_prod(ikc_flag: str) -> str:
+            monkeypatch.setenv("ERGO_VMEM_MOE_IN_KERNEL_CHUNKS", ikc_flag)
+            with use_abstract_mesh(mesh1):
+                fn = jax.jit(
+                    lambda x_, w1_, w2_, s1_, s2_, tw_, ti_, ns_, rk_: gmm.ergo_small_batch_vmem_moe(
+                        x_, w1_, w2_, s1_, s2_, tw_, ti_, ns_, 1e-6,
+                        ep_num_replicas=rep,
+                        ep_size=ep_s,
+                        my_ep_rank=rk_ if rep > 1 else None,
+                    )
+                )
+                return (
+                    fn.trace(
+                        jax.ShapeDtypeStruct((t_prod, 8192), jnp.bfloat16),
+                        jax.ShapeDtypeStruct((e_loc, 8192, 4096), jnp.float4_e2m1fn),
+                        jax.ShapeDtypeStruct((e_loc, 4096, 8192), jnp.float4_e2m1fn),
+                        jax.ShapeDtypeStruct((e_loc, 256, 4096), jnp.uint8),
+                        jax.ShapeDtypeStruct((e_loc, 128, 8192), jnp.uint8),
+                        jax.ShapeDtypeStruct((t_prod, 8), jnp.float32),
+                        jax.ShapeDtypeStruct((t_prod, 8), jnp.int32),
+                        jax.ShapeDtypeStruct((e_loc, 8192), jnp.float32),
+                        jax.ShapeDtypeStruct((), jnp.int32),
+                    )
+                    .lower(lowering_platforms=("tpu",))
+                    .as_text()
+                )
+
+        hlo_stock = _lower_prod("0")
+        hlo_ikc = _lower_prod("1")
+        assert "_ikc" in hlo_ikc and "_ikc" not in hlo_stock
+        assert hlo_stock.count("stablehlo.gather") >= 3
+        assert hlo_ikc.count("stablehlo.gather") == 0

@@ -1092,6 +1092,18 @@ def _ergo_sparse_row_hbm_out_mode() -> str:
     return "on"
 
 
+def _ergo_sparse_row_in_kernel_chunks() -> bool:
+    """Opt-in (default 0 off, D-M2): build sparse-row chunks in SMEM + VPU
+    inside the VMEM MoE kernel instead of pre-materializing ``chunk_p_pad``
+    ``[K, m_tile, m_p_pad]`` via 3x ``gather_fusion`` + ``one_hot`` + ``pad``
+    outside the kernel (~0.35-0.45 ms/step + 0.5-1.4 MB VMEM/DMA saved/layer,
+    0-ULP bit-exact).
+    """
+    return os.environ.get(
+        "ERGO_VMEM_MOE_IN_KERNEL_CHUNKS", "0"
+    ).strip().lower() not in ("", "0", "false", "no", "off")
+
+
 # Opt-in (default 257 = unchanged): auto picks m_tile=64 from this many tokens
 # up. At B=24 spec-verify (T=216) hot experts get 36-63 rows, which m_tile=32
 # splits into 2 chunks that each re-stream the expert's full weights; m_tile=64
@@ -2491,6 +2503,73 @@ def _build_sparse_vmem_chunks(
     return e_of_k, p_kmt, total_chunks[None]
 
 
+def _build_sparse_vmem_pos_table(
+    coeff: jax.Array,
+    top_k: int,
+    m_p_pad: int,
+    m_tile: int,
+) -> tuple[jax.Array, jax.Array, int]:
+    """Compact per-expert token-ordinal table for in-kernel SMEM chunking (D-M2).
+
+    Replaces ``_build_sparse_vmem_chunks``'s 3x ``gather_fusion`` + ``one_hot``
+    + ``[K, m_tile, m_p_pad]`` BF16 pad with:
+    - ``e_cnt``: ``[E] int32`` (64-128 B in SMEM)
+    - ``pos_pad``: ``[E_pad, m_p_pad] int32`` (8-32 KB in VMEM; ``0..cnt-1`` for
+      active tokens of each expert, ``-1`` elsewhere)
+    - ``max_chunks``: static exact upper bound on emitted chunks.
+    """
+    num_tokens, e_cnt_n = coeff.shape
+    act_et = coeff.T != 0.0  # [E, T]
+    act_i32 = act_et.astype(jnp.int32)
+    pos_et = jnp.where(
+        act_et, jnp.cumsum(act_i32, axis=1) - jnp.int32(1), jnp.int32(-1)
+    )
+    e_cnt = jnp.sum(act_i32, axis=1)
+    e_pos_pad = max(8, -(-e_cnt_n // 8) * 8)
+    pos_pad = jnp.pad(
+        pos_et,
+        ((0, e_pos_pad - e_cnt_n), (0, m_p_pad - num_tokens)),
+        constant_values=jnp.int32(-1),
+    )
+    max_chunks = max(
+        1,
+        min(
+            e_cnt_n * ((num_tokens + m_tile - 1) // m_tile),
+            e_cnt_n + (num_tokens * min(top_k, e_cnt_n)) // m_tile,
+        ),
+    )
+    return e_cnt, pos_pad, max_chunks
+
+
+def _build_smem_chunk_schedule(
+    e_cnt_ref: jax.Ref,
+    local_assigned_ref: jax.Ref | None,
+    chunk_e_smem: jax.Ref,
+    chunk_off_smem: jax.Ref,
+    *,
+    experts: int,
+    m_tile: int,
+) -> jax.Array:
+    """Emit ``(expert_id, row_offset)`` chunk pairs in SMEM (16-32 scalar iters)."""
+    mt_i32 = jnp.int32(m_tile)
+    mt_m1 = jnp.int32(m_tile - 1)
+
+    def _build_e(e, k):
+        c = e_cnt_ref[e]
+        if local_assigned_ref is not None:
+            c = jnp.where(local_assigned_ref[e] != 0, c, jnp.int32(0))
+        n_c = (c + mt_m1) // mt_i32
+
+        def _emit_c(ci, kk):
+            chunk_e_smem[kk] = e
+            chunk_off_smem[kk] = ci * mt_i32
+            return kk + jnp.int32(1)
+
+        return lax.fori_loop(0, n_c, _emit_c, k)
+
+    return lax.fori_loop(0, experts, _build_e, jnp.int32(0))
+
+
 def _run_sparse_row_vmem_moe_loop(
     cnt: jax.Array,
     chunk_e_ref: jax.Ref,
@@ -2498,7 +2577,7 @@ def _run_sparse_row_vmem_moe_loop(
     x_ref: jax.Ref,
     coeff_ref: jax.Ref,
     norm_scale_ref: jax.Ref,
-    p_ref: jax.Ref,
+    p_ref: jax.Ref | None,
     w1_hbm: jax.Ref,
     s1_hbm: jax.Ref,
     w2_hbm: jax.Ref,
@@ -2531,6 +2610,9 @@ def _run_sparse_row_vmem_moe_loop(
     p_tile_ref: jax.Ref | None = None,
     aux_sem_ref: jax.Ref | None = None,
     hbm_out: bool = False,
+    chunk_off_ref: jax.Ref | None = None,
+    pos_ref: jax.Ref | None = None,
+    m_p_pad: int = 0,
 ) -> None:
     """Shared double-buffered sparse-row VMEM MoE chunk loop (R=1 & R=2)."""
     inv_h = 1.0 / float(h)
@@ -2538,6 +2620,11 @@ def _run_sparse_row_vmem_moe_loop(
     cross_chunk_prefetch = n_blocks % 2 == 0
     ib_blocks = ib // q_block_size
     expert_columns = lax.broadcasted_iota(jnp.int32, coeff_ref.shape, 1)
+    row_iota = (
+        lax.broadcasted_iota(jnp.int32, (m_tile, m_p_pad), 0)
+        if pos_ref is not None
+        else None
+    )
 
     def _chunk_idx(i):
         return kept_step_ref[i] if kept_step_ref is not None else i
@@ -2563,8 +2650,13 @@ def _run_sparse_row_vmem_moe_loop(
     def _one_chunk(step, _):
         ci = _chunk_idx(step)
         e = chunk_e_ref[ci]
-        if hbm_out:
-            assert p_tile_ref is not None and aux_sem_ref is not None
+        if pos_ref is not None:
+            assert chunk_off_ref is not None and row_iota is not None
+            off = chunk_off_ref[ci]
+            pos_row = pos_ref[pl.ds(e, 1), :]  # [1, m_p_pad] int32
+            p_mat = (pos_row == (row_iota + off)).astype(jnp.bfloat16)
+        elif hbm_out:
+            assert p_ref is not None and p_tile_ref is not None and aux_sem_ref is not None
             p_copy = pltpu.make_async_copy(
                 p_ref.at[ci, :, :], p_tile_ref, aux_sem_ref.at[0]
             )
@@ -2572,6 +2664,7 @@ def _run_sparse_row_vmem_moe_loop(
             p_copy.wait()
             p_mat = p_tile_ref[...]
         else:
+            assert p_ref is not None
             p_mat = p_ref[ci]  # [m_tile, m_p_pad] bf16
         c_e = jnp.sum(
             jnp.where(expert_columns == e, coeff_ref[...], 0.0),
@@ -3038,6 +3131,282 @@ def _ergo_replicated_sparse_row_vmem_moe_kernel(
     )
 
 
+def _ergo_sparse_row_vmem_moe_ikc_kernel(
+    e_cnt_ref: jax.Ref,
+    x_ref: jax.Ref,
+    coeff_ref: jax.Ref,
+    norm_scale_ref: jax.Ref,
+    pos_ref: jax.Ref,
+    w1_hbm: jax.Ref,
+    s1_hbm: jax.Ref,
+    w2_hbm: jax.Ref,
+    s2_hbm: jax.Ref,
+    out_ref: jax.Ref,
+    w1_buf: jax.Ref,
+    s1_buf: jax.Ref,
+    w2_buf: jax.Ref,
+    s2_buf: jax.Ref,
+    x_tile_ref: jax.Ref,
+    x_q_ref: jax.Ref,
+    y_e_ref: jax.Ref,
+    out_acc_ref: jax.Ref,
+    s_scr_ref: jax.Ref,
+    sem_ref: jax.Ref,
+    chunk_e_smem: jax.Ref,
+    chunk_off_smem: jax.Ref,
+    *extra_refs: jax.Ref,
+    experts: int,
+    m: int,
+    m_p_pad: int,
+    m_tile: int,
+    h: int,
+    inter: int,
+    ib: int,
+    tk: int,
+    tn2: int,
+    eps: float,
+    q_block_size: int = 32,
+    w4a8_mode: str = "off",
+    fp8_dtype: jnp.dtype = jnp.float8_e5m2,
+    use_stride0_bcast: bool = False,
+    subtile: int = 1024,
+    hbm_out: bool = False,
+) -> None:
+    """In-kernel SMEM chunk schedule + VPU p_mat sparse-row VMEM MoE (D-M2, R=1)."""
+    cnt = _build_smem_chunk_schedule(
+        e_cnt_ref,
+        None,
+        chunk_e_smem,
+        chunk_off_smem,
+        experts=experts,
+        m_tile=m_tile,
+    )
+    _run_sparse_row_vmem_moe_loop(
+        cnt,
+        chunk_e_smem,
+        None,
+        x_ref,
+        coeff_ref,
+        norm_scale_ref,
+        None,
+        w1_hbm,
+        s1_hbm,
+        w2_hbm,
+        s2_hbm,
+        out_ref,
+        w1_buf,
+        s1_buf,
+        w2_buf,
+        s2_buf,
+        x_tile_ref,
+        x_q_ref,
+        y_e_ref,
+        out_acc_ref,
+        s_scr_ref,
+        sem_ref,
+        m=m,
+        m_tile=m_tile,
+        h=h,
+        inter=inter,
+        ib=ib,
+        tk=tk,
+        tn2=tn2,
+        eps=eps,
+        q_block_size=q_block_size,
+        w4a8_mode=w4a8_mode,
+        fp8_dtype=fp8_dtype,
+        use_stride0_bcast=use_stride0_bcast,
+        subtile=subtile,
+        aux_sem_ref=extra_refs[0] if hbm_out else None,
+        hbm_out=hbm_out,
+        chunk_off_ref=chunk_off_smem,
+        pos_ref=pos_ref,
+        m_p_pad=m_p_pad,
+    )
+
+
+def _ergo_replicated_sparse_row_vmem_moe_ikc_kernel(
+    e_cnt_ref: jax.Ref,
+    global_active_ref: jax.Ref,
+    owners_flat_ref: jax.Ref,
+    rank_ref: jax.Ref,
+    x_ref: jax.Ref,
+    coeff_ref: jax.Ref,
+    norm_scale_ref: jax.Ref,
+    pos_ref: jax.Ref,
+    w1_hbm: jax.Ref,
+    s1_hbm: jax.Ref,
+    w2_hbm: jax.Ref,
+    s2_hbm: jax.Ref,
+    out_ref: jax.Ref,
+    w1_buf: jax.Ref,
+    s1_buf: jax.Ref,
+    w2_buf: jax.Ref,
+    s2_buf: jax.Ref,
+    x_tile_ref: jax.Ref,
+    x_q_ref: jax.Ref,
+    y_e_ref: jax.Ref,
+    out_acc_ref: jax.Ref,
+    s_scr_ref: jax.Ref,
+    sem_ref: jax.Ref,
+    loads_ref: jax.Ref,
+    act_e_ref: jax.Ref,
+    act_k_ref: jax.Ref,
+    local_assigned_ref: jax.Ref,
+    chunk_e_smem: jax.Ref,
+    chunk_off_smem: jax.Ref,
+    *extra_refs: jax.Ref,
+    m: int,
+    m_p_pad: int,
+    m_tile: int,
+    h: int,
+    inter: int,
+    ib: int,
+    tk: int,
+    tn2: int,
+    eps: float,
+    ep_size: int,
+    n_prim: int,
+    r_cnt: int,
+    q_block_size: int = 32,
+    w4a8_mode: str = "off",
+    fp8_dtype: jnp.dtype = jnp.float8_e5m2,
+    use_stride0_bcast: bool = False,
+    subtile: int = 1024,
+    hbm_out: bool = False,
+) -> None:
+    """In-kernel SMEM 2-pass R-choice balancer + SMEM chunking + VPU p_mat (D-M2, R>1)."""
+    e_tot = ep_size * n_prim
+    n_local = n_prim * r_cnt
+    my_rank = rank_ref[0]
+
+    def _zero_load(r, _):
+        loads_ref[r] = jnp.int32(0)
+        return None
+
+    def _zero_local(el, _):
+        local_assigned_ref[el] = jnp.int32(0)
+        return None
+
+    lax.fori_loop(0, ep_size, _zero_load, None)
+    lax.fori_loop(0, n_local, _zero_local, None)
+
+    def _pass1(e, n_act):
+        is_act = global_active_ref[e] != 0
+
+        @pl.when(is_act)
+        def _assign():
+            base = e * r_cnt
+            best_k = jnp.int32(0)
+            best_r = owners_flat_ref[base]
+            best_l = loads_ref[best_r]
+            for k in range(1, r_cnt):
+                rk = owners_flat_ref[base + k]
+                lk = loads_ref[rk]
+                take = lk < best_l
+                best_k = jnp.where(take, jnp.int32(k), best_k)
+                best_r = jnp.where(take, rk, best_r)
+                best_l = jnp.where(take, lk, best_l)
+            loads_ref[best_r] = best_l + jnp.int32(1)
+            act_e_ref[n_act] = e
+            act_k_ref[n_act] = best_k
+
+        return n_act + is_act.astype(jnp.int32)
+
+    n_act = lax.fori_loop(0, e_tot, _pass1, jnp.int32(0))
+
+    def _pass2(i, _):
+        e = act_e_ref[i]
+        ck = act_k_ref[i]
+        base = e * r_cnt
+        cr = owners_flat_ref[base + ck]
+        best_k = ck
+        best_r = cr
+        best_l = loads_ref[cr] - jnp.int32(1)
+        for k in range(r_cnt):
+            rk = owners_flat_ref[base + k]
+            lk = loads_ref[rk]
+            take = (jnp.int32(k) != ck) & (lk < best_l)
+            best_k = jnp.where(take, jnp.int32(k), best_k)
+            best_r = jnp.where(take, rk, best_r)
+            best_l = jnp.where(take, lk, best_l)
+
+        @pl.when(best_k != ck)
+        def _move():
+            loads_ref[cr] = loads_ref[cr] - jnp.int32(1)
+            loads_ref[best_r] = loads_ref[best_r] + jnp.int32(1)
+            act_k_ref[i] = best_k
+
+        return None
+
+    def _mark_mine(i, _):
+        e = act_e_ref[i]
+        ck = act_k_ref[i]
+        is_mine = owners_flat_ref[e * r_cnt + ck] == my_rank
+
+        @pl.when(is_mine)
+        def _rec():
+            local_assigned_ref[ck * n_prim + (e - (e // n_prim) * n_prim)] = jnp.int32(1)
+
+        return None
+
+    def _balance_and_build():
+        lax.fori_loop(0, n_act, _pass2, None)
+        lax.fori_loop(0, n_act, _mark_mine, None)
+        return _build_smem_chunk_schedule(
+            e_cnt_ref,
+            local_assigned_ref,
+            chunk_e_smem,
+            chunk_off_smem,
+            experts=n_local,
+            m_tile=m_tile,
+        )
+
+    cnt_mine = lax.cond(n_act > 0, _balance_and_build, lambda: jnp.int32(0))
+    _run_sparse_row_vmem_moe_loop(
+        cnt_mine,
+        chunk_e_smem,
+        None,
+        x_ref,
+        coeff_ref,
+        norm_scale_ref,
+        None,
+        w1_hbm,
+        s1_hbm,
+        w2_hbm,
+        s2_hbm,
+        out_ref,
+        w1_buf,
+        s1_buf,
+        w2_buf,
+        s2_buf,
+        x_tile_ref,
+        x_q_ref,
+        y_e_ref,
+        out_acc_ref,
+        s_scr_ref,
+        sem_ref,
+        m=m,
+        m_tile=m_tile,
+        h=h,
+        inter=inter,
+        ib=ib,
+        tk=tk,
+        tn2=tn2,
+        eps=eps,
+        q_block_size=q_block_size,
+        w4a8_mode=w4a8_mode,
+        fp8_dtype=fp8_dtype,
+        use_stride0_bcast=use_stride0_bcast,
+        subtile=subtile,
+        aux_sem_ref=extra_refs[0] if hbm_out else None,
+        hbm_out=hbm_out,
+        chunk_off_ref=chunk_off_smem,
+        pos_ref=pos_ref,
+        m_p_pad=m_p_pad,
+    )
+
+
 def _resolve_ergo_vmem_moe_ib(num_tokens: int, inter: int) -> int:
     """Select DMA intermediate block ``ib`` (auto: 1024 for T<=256, 512 for T>256)."""
     if _ERGO_VMEM_MOE_IB > 0:
@@ -3173,23 +3542,31 @@ def can_use_ergo_small_batch_vmem_moe(
     )
     if use_sparse_row:
         m_p_pad = max(128, -(-m_pad // 128) * 128)
+        in_kernel_chunks = _ergo_sparse_row_in_kernel_chunks()
+        e_pos_pad = max(8, -(-e // 8) * 8)
         max_chunks = min(
             e * ((m_pad + m_tile - 1) // m_tile),
             e + (m_pad * min(topk, e)) // m_tile,
         )
+        p_res_bytes = (
+            e_pos_pad * m_p_pad * 4
+            if in_kernel_chunks
+            else max_chunks * m_tile * m_p_pad * 2
+        )
+        p_hbm_bytes = e_pos_pad * m_p_pad * 4 if in_kernel_chunks else m_tile * m_p_pad * 2
         row_bytes_resident = (
             m_p_pad * (h * 2)
             + m_pad * (h * 6)
             + m_tile * (h * 6)
             + m_pad * 128 * 4
-            + max_chunks * m_tile * m_p_pad * 2
+            + p_res_bytes
         )
         row_bytes_hbm_out = (
             m_p_pad * (h * 2)
             + m_pad * (h * 4)
             + m_tile * (h * 6)
             + m_pad * 128 * 4
-            + m_tile * m_p_pad * 2
+            + p_hbm_bytes
         )
         hbm_mode = _ergo_sparse_row_hbm_out_mode()
         # Mosaic needs ~2 MiB extra internal scratch for the HBM-streamed variant:
@@ -3341,7 +3718,9 @@ def ergo_small_batch_vmem_moe(
     sub_tag = f"_st{subtile}" if subtile != 1024 else ""
     mode_tag = (f"_b{q_block_size}_{w4a8_mode}" if q_block_size >= 128 else "") + sub_tag
 
-    def _resolve_sparse_row_hbm_out(m_p_pad: int, max_chunks: int) -> bool:
+    def _resolve_sparse_row_hbm_out(
+        m_p_pad: int, max_chunks: int, *, in_kernel_chunks: bool = False
+    ) -> bool:
         mode = _ergo_sparse_row_hbm_out_mode()
         if mode == "off":
             return False
@@ -3352,12 +3731,18 @@ def ergo_small_batch_vmem_moe(
         w_bits = jax.dtypes.itemsize_bits(w1.dtype)
         s_bytes = jnp.dtype(scale_dtype).itemsize
         x_q_bytes = m_tile * h if use_a8 else 0
+        e_pos_pad = max(8, -(-experts // 8) * 8)
+        p_res_bytes = (
+            e_pos_pad * m_p_pad * 4
+            if in_kernel_chunks
+            else max_chunks * m_tile * m_p_pad * 2
+        )
         row_res = (
             m_p_pad * (h * 2)
             + m * (h * 6)
             + m_tile * (h * 6)
             + m * 128 * 4
-            + max_chunks * m_tile * m_p_pad * 2
+            + p_res_bytes
         )
         s_scr_bytes = (
             max(tk // 32, ib // 32) * max(tib, tn2_sub) * 4
@@ -3377,16 +3762,91 @@ def ergo_small_batch_vmem_moe(
         return req_res > vmem_limit
 
     def _call_sparse_row(coeff_active: jax.Array, name_tag: str) -> jax.Array:
-        chunk_e, chunk_p, num_chunks = _build_sparse_vmem_chunks(
-            coeff_active, local_ids.shape[1], m_pad=m, m_tile=m_tile
-        )
         m_p_pad = max(128, -(-m // 128) * 128)
-        chunk_p_pad = jnp.pad(
-            chunk_p, ((0, 0), (0, 0), (0, m_p_pad - m))
-        )
         x_p_pad = jnp.pad(x_pad, ((0, m_p_pad - m), (0, 0)))
         coeff_pad_sp = jnp.pad(
             coeff_active, ((0, m - num_tokens), (0, e_pad - experts))
+        )
+        if _ergo_sparse_row_in_kernel_chunks():
+            e_cnt, pos_pad, max_chunks = _build_sparse_vmem_pos_table(
+                coeff_active, local_ids.shape[1], m_p_pad=m_p_pad, m_tile=m_tile
+            )
+            use_hbm_out = _resolve_sparse_row_hbm_out(
+                m_p_pad, max_chunks, in_kernel_chunks=True
+            )
+            out_mem = pltpu.HBM if use_hbm_out else pltpu.VMEM
+            extra_scratch = [pltpu.SemaphoreType.DMA((1,))] if use_hbm_out else []
+            out_pad_sp = pl.pallas_call(
+                functools.partial(
+                    _ergo_sparse_row_vmem_moe_ikc_kernel,
+                    experts=experts,
+                    m=m,
+                    m_p_pad=m_p_pad,
+                    m_tile=m_tile,
+                    h=h,
+                    inter=inter,
+                    ib=ib,
+                    tk=tk,
+                    tn2=tn2,
+                    eps=float(eps),
+                    q_block_size=q_block_size,
+                    w4a8_mode=w4a8_mode,
+                    fp8_dtype=fp8_dtype,
+                    use_stride0_bcast=use_stride0_bcast,
+                    subtile=subtile,
+                    hbm_out=use_hbm_out,
+                ),
+                out_shape=jax.ShapeDtypeStruct((m, h), jnp.bfloat16),
+                grid_spec=pltpu.PrefetchScalarGridSpec(
+                    num_scalar_prefetch=1,
+                    in_specs=[
+                        pl.BlockSpec(memory_space=pltpu.VMEM),
+                        pl.BlockSpec(memory_space=pltpu.VMEM),
+                        pl.BlockSpec(memory_space=pltpu.VMEM),
+                        pl.BlockSpec(memory_space=pltpu.VMEM),
+                        pl.BlockSpec(memory_space=pltpu.HBM),
+                        pl.BlockSpec(memory_space=pltpu.HBM),
+                        pl.BlockSpec(memory_space=pltpu.HBM),
+                        pl.BlockSpec(memory_space=pltpu.HBM),
+                    ],
+                    out_specs=pl.BlockSpec(memory_space=out_mem),
+                    scratch_shapes=[
+                        pltpu.VMEM((2, h, ib), w1.dtype),
+                        pltpu.VMEM(s1_buf_shape, scale_dtype),
+                        pltpu.VMEM((2, ib, h), w2.dtype),
+                        pltpu.VMEM(s2_buf_shape, scale_dtype),
+                        pltpu.VMEM((m_tile, h), jnp.bfloat16),
+                        pltpu.VMEM(x_q_shape, fp8_dtype),
+                        pltpu.VMEM((m_tile, h), jnp.float32),
+                        pltpu.VMEM((m, h), jnp.float32),
+                        pltpu.VMEM(s_scr_shape, jnp.uint32),
+                        pltpu.SemaphoreType.DMA((2, 4)),
+                        pltpu.SMEM((max_chunks,), jnp.int32),
+                        pltpu.SMEM((max_chunks,), jnp.int32),
+                        *extra_scratch,
+                    ],
+                ),
+                compiler_params=compiler_params,
+                interpret=interpret,
+                name=f"{name_tag}_ikc{'_hbm' if use_hbm_out else ''}",
+            )(
+                e_cnt,
+                x_p_pad,
+                coeff_pad_sp,
+                norm_scale_2d,
+                pos_pad,
+                w1,
+                s1_in,
+                w2,
+                s2_in,
+            )
+            return out_pad_sp[:num_tokens]
+
+        chunk_e, chunk_p, num_chunks = _build_sparse_vmem_chunks(
+            coeff_active, local_ids.shape[1], m_pad=m, m_tile=m_tile
+        )
+        chunk_p_pad = jnp.pad(
+            chunk_p, ((0, 0), (0, 0), (0, m_p_pad - m))
         )
         use_hbm_out = _resolve_sparse_row_hbm_out(m_p_pad, int(chunk_e.shape[0]))
         kernel_fn = (
@@ -3507,17 +3967,106 @@ def ergo_small_batch_vmem_moe(
             axis=(0, 1),
         ).astype(jnp.int32)
         if use_sparse_row:
+            m_p_pad = max(128, -(-m // 128) * 128)
+            x_p_pad = jnp.pad(x_pad, ((0, m_p_pad - m), (0, 0)))
+            coeff_pad_sp = jnp.pad(
+                coeff, ((0, m - num_tokens), (0, e_pad - experts))
+            )
+            if _ergo_sparse_row_in_kernel_chunks():
+                e_cnt, pos_pad, max_chunks = _build_sparse_vmem_pos_table(
+                    coeff, local_ids.shape[1], m_p_pad=m_p_pad, m_tile=m_tile
+                )
+                use_hbm_out = _resolve_sparse_row_hbm_out(
+                    m_p_pad, max_chunks, in_kernel_chunks=True
+                )
+                out_mem = pltpu.HBM if use_hbm_out else pltpu.VMEM
+                rep_extra_scratch = (
+                    [pltpu.SemaphoreType.DMA((1,))] if use_hbm_out else []
+                )
+                out_pad_sp = pl.pallas_call(
+                    functools.partial(
+                        _ergo_replicated_sparse_row_vmem_moe_ikc_kernel,
+                        m=m,
+                        m_p_pad=m_p_pad,
+                        m_tile=m_tile,
+                        h=h,
+                        inter=inter,
+                        ib=ib,
+                        tk=tk,
+                        tn2=tn2,
+                        eps=float(eps),
+                        ep_size=ep_size,
+                        n_prim=n_prim,
+                        r_cnt=ep_num_replicas,
+                        q_block_size=q_block_size,
+                        w4a8_mode=w4a8_mode,
+                        fp8_dtype=fp8_dtype,
+                        use_stride0_bcast=use_stride0_bcast,
+                        subtile=subtile,
+                        hbm_out=use_hbm_out,
+                    ),
+                    out_shape=jax.ShapeDtypeStruct((m, h), jnp.bfloat16),
+                    grid_spec=pltpu.PrefetchScalarGridSpec(
+                        num_scalar_prefetch=4,
+                        in_specs=[
+                            pl.BlockSpec(memory_space=pltpu.VMEM),
+                            pl.BlockSpec(memory_space=pltpu.VMEM),
+                            pl.BlockSpec(memory_space=pltpu.VMEM),
+                            pl.BlockSpec(memory_space=pltpu.VMEM),
+                            pl.BlockSpec(memory_space=pltpu.HBM),
+                            pl.BlockSpec(memory_space=pltpu.HBM),
+                            pl.BlockSpec(memory_space=pltpu.HBM),
+                            pl.BlockSpec(memory_space=pltpu.HBM),
+                        ],
+                        out_specs=pl.BlockSpec(memory_space=out_mem),
+                        scratch_shapes=[
+                            pltpu.VMEM((2, h, ib), w1.dtype),
+                            pltpu.VMEM(s1_buf_shape, scale_dtype),
+                            pltpu.VMEM((2, ib, h), w2.dtype),
+                            pltpu.VMEM(s2_buf_shape, scale_dtype),
+                            pltpu.VMEM((m_tile, h), jnp.bfloat16),
+                            pltpu.VMEM(x_q_shape, fp8_dtype),
+                            pltpu.VMEM((m_tile, h), jnp.float32),
+                            pltpu.VMEM((m, h), jnp.float32),
+                            pltpu.VMEM(s_scr_shape, jnp.uint32),
+                            pltpu.SemaphoreType.DMA((2, 4)),
+                            pltpu.SMEM((ep_size,), jnp.int32),
+                            pltpu.SMEM((e_tot,), jnp.int32),
+                            pltpu.SMEM((e_tot,), jnp.int32),
+                            pltpu.SMEM((experts,), jnp.int32),
+                            pltpu.SMEM((max_chunks,), jnp.int32),
+                            pltpu.SMEM((max_chunks,), jnp.int32),
+                            *rep_extra_scratch,
+                        ],
+                    ),
+                    compiler_params=compiler_params,
+                    interpret=interpret,
+                    name=(
+                        f"ergo_rep_sparse_vmem_moe_r{ep_num_replicas}_ep{ep_size}"
+                        f"_e{experts}_h{h}_i{inter}_mt{m_tile}{mode_tag}_ikc"
+                        + ("_hbm" if use_hbm_out else "")
+                    ),
+                )(
+                    e_cnt,
+                    global_active,
+                    owners_flat,
+                    rank_1d,
+                    x_p_pad,
+                    coeff_pad_sp,
+                    norm_scale_2d,
+                    pos_pad,
+                    w1,
+                    s1_in,
+                    w2,
+                    s2_in,
+                )
+                return out_pad_sp[:num_tokens]
             chunk_e, chunk_p, num_chunks = _build_sparse_vmem_chunks(
                 coeff, local_ids.shape[1], m_pad=m, m_tile=m_tile
             )
             max_chunks = chunk_e.shape[0]
-            m_p_pad = max(128, -(-m // 128) * 128)
             chunk_p_pad = jnp.pad(
                 chunk_p, ((0, 0), (0, 0), (0, m_p_pad - m))
-            )
-            x_p_pad = jnp.pad(x_pad, ((0, m_p_pad - m), (0, 0)))
-            coeff_pad_sp = jnp.pad(
-                coeff, ((0, m - num_tokens), (0, e_pad - experts))
             )
             use_hbm_out = _resolve_sparse_row_hbm_out(m_p_pad, int(max_chunks))
             p_mem = pltpu.HBM if use_hbm_out else pltpu.VMEM
