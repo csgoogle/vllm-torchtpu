@@ -653,6 +653,25 @@ def _sp_hierrs_16_hidden_fits(hidden: int) -> bool:
     return fits
 
 
+def _sp_hierrs_fp8_mode() -> str:
+    """Lossy FP8 wire mode for ``ErgoSPHierReduceScatter`` (default off).
+
+    - ``"0"`` / ``"off"``: BF16 wire everywhere (default).
+    - ``"routed"``: FP8 wire only on routed MoE reduce-scatter (attn/shared BF16).
+    - ``"1"`` / ``"all"``: FP8 wire on all ``hierrs_tc`` reduce-scatters.
+    """
+    raw = os.environ.get("ERGO_SP_HIERRS_FP8", "0").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return "off"
+    if raw == "routed":
+        return "routed"
+    return "all"
+
+
+def _sp_hierrs_fp8_scale() -> float:
+    return float(os.environ.get("ERGO_SP_HIERRS_FP8_SCALE", "16.0"))
+
+
 class ErgoSPHierReduceScatter:
     """Opt-in Pallas hierarchical reduce-scatter for Ergo SP prefill.
 
@@ -670,6 +689,7 @@ class ErgoSPHierReduceScatter:
     def __init__(self) -> None:
         self.armed = False
         self._op: Any = None
+        self._op_routed: Any = None
         self._num_devices = 8
 
     @staticmethod
@@ -707,6 +727,9 @@ class ErgoSPHierReduceScatter:
         order: tuple[int, ...],
         axis_name: str,
         mesh_to_phys_chip: tuple[int, ...] | None = None,
+        *,
+        fp8_comm: bool = False,
+        fp8_static_scale: float = 16.0,
     ):
         """Build the ``shard_map`` local body (8c split-H or 16c 3D stream RS)."""
         import jax.numpy as jnp
@@ -723,10 +746,12 @@ class ErgoSPHierReduceScatter:
             def _local_16(part: jax.Array) -> jax.Array:
                 rows, hidden = part.shape
                 itemsize = part.dtype.itemsize
-                if supports_stream_16(rows, hidden, itemsize):
+                if supports_stream_16(rows, hidden, itemsize, fp8_comm=fp8_comm):
                     return reduce_scatter_stream_16_local(
                         part,
                         axis_name=axis_name,
+                        fp8_comm=fp8_comm,
+                        fp8_static_scale=fp8_static_scale,
                         order=order_t,
                         mesh_to_phys_chip=mesh_to_phys_chip,
                     )
@@ -753,15 +778,27 @@ class ErgoSPHierReduceScatter:
             itemsize = part.dtype.itemsize
             if supports_stream(rows, hidden, itemsize):
                 return reduce_scatter_stream_local(
-                    part, axis_name=axis_name, order=order_t
+                    part,
+                    axis_name=axis_name,
+                    fp8_comm=fp8_comm,
+                    fp8_static_scale=fp8_static_scale,
+                    order=order_t,
                 )
             if hidden % 2 == 0 and supports_stream(rows, hidden // 2, itemsize):
                 half = hidden // 2
                 out0 = reduce_scatter_stream_local(
-                    part[:, :half], axis_name=axis_name, order=order_t
+                    part[:, :half],
+                    axis_name=axis_name,
+                    fp8_comm=fp8_comm,
+                    fp8_static_scale=fp8_static_scale,
+                    order=order_t,
                 )
                 out1 = reduce_scatter_stream_local(
-                    part[:, half:], axis_name=axis_name, order=order_t
+                    part[:, half:],
+                    axis_name=axis_name,
+                    fp8_comm=fp8_comm,
+                    fp8_static_scale=fp8_static_scale,
+                    order=order_t,
                 )
                 return jnp.concatenate([out0, out1], axis=-1)
             sharded = jnp.concatenate(
@@ -862,15 +899,30 @@ class ErgoSPHierReduceScatter:
 
         tp_ranks = tuple(int(r) for r in tp.ranks)
         order_t = tuple(int(r) for r in order)
-        cache_key = (tp_ranks, order_t, ids)
-        op = _SP_HIERRS_OP_CACHE.get(cache_key)
-        if op is None:
+        fp8_mode = _sp_hierrs_fp8_mode()
+        fp8_scale = _sp_hierrs_fp8_scale()
+
+        def _get_or_build(fp8_flag: bool) -> Any:
+            cache_key = (
+                tp_ranks,
+                order_t,
+                ids,
+                fp8_flag,
+                fp8_scale if fp8_flag else 0.0,
+            )
+            cached_op = _SP_HIERRS_OP_CACHE.get(cache_key)
+            if cached_op is not None:
+                return cached_op
             from jax.sharding import PartitionSpec as P
             from torch_tpu._internal import pallas
 
             spec = P(EP_AXIS_NAME, None)
             local_fn = self.make_local_fn(
-                order_t, EP_AXIS_NAME, mesh_to_phys_chip=m2p
+                order_t,
+                EP_AXIS_NAME,
+                mesh_to_phys_chip=m2p,
+                fp8_comm=fp8_flag,
+                fp8_static_scale=fp8_scale,
             )
 
             def _fn(x: jax.Array) -> jax.Array:
@@ -887,46 +939,299 @@ class ErgoSPHierReduceScatter:
                 if num_devices == 16
                 else "pallas::ergo_sp_hierrs_tc"
             )
-            op = pallas.jax_op(
+            if fp8_flag:
+                op_name = f"{op_name}_fp8"
+            built_op = pallas.jax_op(
                 op_name,
                 _fn,
                 mesh=mesh,
                 input_partition_specs=(spec,),
                 output_partition_specs=(spec,),
             )
-            op.register_fake(
+            built_op.register_fake(
                 lambda x: x.new_empty((x.shape[0] // num_devices, x.shape[1]))
             )
-            _SP_HIERRS_OP_CACHE[cache_key] = op
+            _SP_HIERRS_OP_CACHE[cache_key] = built_op
+            return built_op
 
-        self._op = op
+        if fp8_mode == "all":
+            self._op = _get_or_build(True)
+            self._op_routed = None
+        elif fp8_mode == "routed":
+            self._op = _get_or_build(False)
+            self._op_routed = _get_or_build(True)
+        else:
+            self._op = _get_or_build(False)
+            self._op_routed = None
         self._num_devices = num_devices
         self.armed = True
         if num_devices == 16:
             logger.info_once(
-                "ERGO_SP_HIERRS_TC_16 armed: 16c TPU v7x 3D kernel_stream_16 (order=%s, m2p=%s)",
+                "ERGO_SP_HIERRS_TC_16 armed: 16c TPU v7x 3D kernel_stream_16 "
+                "(order=%s, m2p=%s, fp8_mode=%s, fp8_scale=%.1f)",
                 order_t,
                 m2p,
+                fp8_mode,
+                fp8_scale,
             )
         else:
             logger.info_once(
-                "ERGO_SP_HIERRS_TC armed: 8c TPU v7x split-H hierrs_tc stream (order=%s)",
+                "ERGO_SP_HIERRS_TC armed: 8c TPU v7x split-H hierrs_tc stream "
+                "(order=%s, fp8_mode=%s, fp8_scale=%.1f)",
                 order_t,
+                fp8_mode,
+                fp8_scale,
             )
         return True
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+    def __call__(self, x: torch.Tensor, *, routed: bool = False) -> torch.Tensor:
         from vllm.distributed import tensor_model_parallel_reduce_scatter
 
         x_c = x.contiguous()
+        op = self._op_routed if (routed and self._op_routed is not None) else self._op
         if (
             not self.armed
-            or self._op is None
+            or op is None
             or x_c.device.type != "tpu"
             or not self.is_eligible(x_c, num_devices=self._num_devices)
         ):
             return tensor_model_parallel_reduce_scatter(x_c, 0)
-        return self._op(x_c)
+        return op(x_c)
+
+
+_EP_DIRECT_WRITE_OP_CACHE: dict[tuple[Any, ...], Any] = {}
+_DIRECT_WRITE_MAX_M_PAD = 65536
+
+
+class ErgoEPDirectWriteCombine:
+    """Opt-in post-GMM direct-write EP combine for Ergo SP prefill (Stage A P-GMM-RS).
+
+    Gated strictly behind ``ERGO_PREFILL_GMM_FUSED_RS=1`` (default off), with
+    optional lossy per-row E4M3FN + FP32-scale wire behind
+    ``ERGO_PREFILL_GMM_FUSED_RS_FP8=1`` (default off).
+
+    Replaces BOTH SparseCore ``ragged_gather_reduce`` AND the routed MoE
+    ``reduce_scatter`` on SP prefill by DMA-ing each valid local sorted row
+    straight from HBM into the destination owner rank's ``[T_sp * top_k, H]``
+    landing buffer, followed by an in-``shard_map`` FP32 top-k weighted sum.
+    """
+
+    def __init__(self) -> None:
+        self.armed = False
+        self._op: Any = None
+        self._num_devices = 8
+        self._fp8_wire = False
+
+    @property
+    def num_devices(self) -> int:
+        return self._num_devices
+
+    @property
+    def fp8_wire(self) -> bool:
+        return self._fp8_wire
+
+    @staticmethod
+    def is_eligible(x_full: torch.Tensor, top_k: int, num_devices: int) -> bool:
+        from vllm_torchtpu.compilation import shape_variants
+
+        if x_full.ndim != 2 or x_full.dtype != torch.bfloat16:
+            return False
+        if x_full.device.type != "tpu":
+            return False
+        hidden = x_full.shape[1]
+        if (
+            not isinstance(hidden, int)
+            or hidden <= 0
+            or hidden % 128 != 0
+            or (hidden // 128) % 32 != 0
+        ):
+            return False
+        if (
+            torch.compiler.is_compiling()
+            and not shape_variants.can_branch_on_token_count()
+        ):
+            return False
+        rows = x_full.shape[0]
+        return bool(
+            rows >= num_devices
+            and rows % num_devices == 0
+            and rows * top_k <= _DIRECT_WRITE_MAX_M_PAD
+        )
+
+    @staticmethod
+    def make_local_fn(
+        order: tuple[int, ...],
+        axis_name: str,
+        *,
+        fp8_wire: bool = False,
+    ):
+        from vllm_torchtpu.kernels.megablox.ergo_gmm_fused_rs import (
+            ergo_ep_direct_write_combine_local,
+        )
+
+        order_t = tuple(int(r) for r in order)
+
+        def _local(
+            sorted_rows: jax.Array,
+            route_ids: jax.Array,
+            local_count: jax.Array,
+            weights_sp: jax.Array,
+        ) -> jax.Array:
+            return ergo_ep_direct_write_combine_local(
+                sorted_rows,
+                route_ids,
+                local_count,
+                weights_sp,
+                axis_name=axis_name,
+                order=order_t,
+                fp8_wire=fp8_wire,
+            )
+
+        return _local
+
+    def arm(self, device: torch.device) -> bool:
+        """Build/reuse ``pallas::ergo_ep_direct_write_combine_*`` op. Collective over TP."""
+        if self.armed or device.type != "tpu":
+            return self.armed
+        if not torch.distributed.is_initialized():
+            return False
+
+        from vllm.distributed import parallel_state
+
+        from vllm_torchtpu.distributed.chip_topology import get_chip_topology
+        from vllm_torchtpu.distributed.ep_mesh import (
+            EP_AXIS_NAME,
+            build_ep_mesh,
+            ep_rank_order,
+            get_ep_group,
+        )
+        from vllm_torchtpu.kernels.collectives.hierrs_tc.wrapper import (
+            supports_chip_topology,
+            supports_num_devices,
+        )
+        from vllm_torchtpu.logger import init_logger
+
+        logger = init_logger(__name__)
+        tp = parallel_state.get_tp_group()
+        dp = parallel_state.get_dp_group()
+        ep = get_ep_group()
+        reason: str | None = None
+        if int(dp.world_size) != 1:
+            reason = f"DP world_size={dp.world_size} != 1"
+        elif ep is None:
+            reason = "expert parallelism is off"
+        elif not supports_num_devices(int(tp.world_size), allow_16=True):
+            reason = f"TP world_size={tp.world_size} unsupported"
+        elif tuple(int(r) for r in tp.ranks) != tuple(int(r) for r in ep.ranks):
+            reason = "TP ranks differ from EP ranks"
+        elif int(tp.world_size) != int(torch.distributed.get_world_size()):
+            reason = "TP/EP group does not span world"
+        else:
+            topo = get_chip_topology()
+            if topo is None:
+                reason = "chip topology unknown"
+            elif not supports_chip_topology(
+                topo.num_chips, topo.cores_per_chip, allow_16=True
+            ):
+                reason = (
+                    f"topology {topo.num_chips}x{topo.cores_per_chip} unsupported"
+                )
+            else:
+                from jax.experimental.pallas import tpu as pltpu
+
+                chip = pltpu.get_tpu_info().chip_version
+                if chip != pltpu.ChipVersion.TPU_7X:
+                    reason = f"chip version {chip} != TPU_7X"
+
+        seen_reasons: list[str | None] = [None] * int(tp.world_size)
+        torch.distributed.all_gather_object(seen_reasons, reason, group=tp.cpu_group)
+        if any(r is not None for r in seen_reasons):
+            logger.info("ERGO_PREFILL_GMM_FUSED_RS skipped: %s", seen_reasons)
+            return False
+
+        mesh = build_ep_mesh(axis_name=EP_AXIS_NAME)
+        order = ep_rank_order()
+        assert mesh is not None and order is not None
+        ids = tuple(int(d.id) for d in mesh.devices.flat)
+        num_devices = len(ids)
+        tp_ranks = tuple(int(r) for r in tp.ranks)
+        order_t = tuple(int(r) for r in order)
+        fp8_wire = os.environ.get(
+            "ERGO_PREFILL_GMM_FUSED_RS_FP8", "0"
+        ).strip().lower() not in ("", "0", "false", "no", "off")
+
+        cache_key = (tp_ranks, order_t, ids, fp8_wire)
+        op = _EP_DIRECT_WRITE_OP_CACHE.get(cache_key)
+        if op is None:
+            from jax.sharding import PartitionSpec as P
+            from torch_tpu._internal import pallas
+
+            spec_2d = P(EP_AXIS_NAME, None)
+            spec_1d = P(EP_AXIS_NAME)
+            in_specs = (spec_2d, spec_1d, spec_1d, spec_2d)
+            local_fn = self.make_local_fn(
+                order_t, EP_AXIS_NAME, fp8_wire=fp8_wire
+            )
+
+            def _fn(
+                sorted_rows: jax.Array,
+                route_ids: jax.Array,
+                local_count: jax.Array,
+                weights_sp: jax.Array,
+            ) -> jax.Array:
+                return jax.shard_map(
+                    local_fn,
+                    mesh=mesh,
+                    in_specs=in_specs,
+                    out_specs=spec_2d,
+                    check_vma=False,
+                )(sorted_rows, route_ids, local_count, weights_sp)
+
+            op_name = (
+                f"pallas::ergo_ep_direct_write_combine_{num_devices}c"
+                f"{'_fp8' if fp8_wire else '_bf16'}"
+            )
+            op = pallas.jax_op(
+                op_name,
+                _fn,
+                mesh=mesh,
+                input_partition_specs=in_specs,
+                output_partition_specs=(spec_2d,),
+            )
+            op.register_fake(
+                lambda sorted_rows, route_ids, local_count, weights_sp: sorted_rows.new_empty(
+                    (weights_sp.shape[0], sorted_rows.shape[1])
+                )
+            )
+            _EP_DIRECT_WRITE_OP_CACHE[cache_key] = op
+
+        self._op = op
+        self._num_devices = num_devices
+        self._fp8_wire = fp8_wire
+        self.armed = True
+        logger.info_once(
+            "ERGO_PREFILL_GMM_FUSED_RS armed: %dc TPU v7x direct-write combine "
+            "(wire=%s, order=%s)",
+            num_devices,
+            "fp8_e4m3fn" if fp8_wire else "bf16",
+            order_t,
+        )
+        return True
+
+    def __call__(
+        self,
+        sorted_rows: torch.Tensor,
+        route_ids: torch.Tensor,
+        local_count: torch.Tensor,
+        weights_sp: torch.Tensor,
+    ) -> torch.Tensor:
+        assert self.armed and self._op is not None
+        return self._op(
+            sorted_rows.contiguous(),
+            route_ids.contiguous(),
+            local_count.contiguous(),
+            weights_sp.contiguous(),
+        )
 
 
 _SP_HIERAG_OP_CACHE: dict[tuple[Any, ...], dict[torch.dtype, Any]] = {}

@@ -111,6 +111,7 @@ from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
 from . import fused_residual_norm
 from .layers import (
     ErgoDirectTPAllReduce,
+    ErgoEPDirectWriteCombine,
     ErgoEPRaggedA2AMoE,
     ErgoNormScale,
     ErgoResidual,
@@ -149,9 +150,11 @@ def non_expert_linear_quant_config(
 def _sp_reduce_scatter(
     tensor: torch.Tensor,
     sp_hierrs_tc: ErgoSPHierReduceScatter | None,
+    *,
+    routed: bool = False,
 ) -> torch.Tensor:
     if sp_hierrs_tc is not None and sp_hierrs_tc.armed:
-        return sp_hierrs_tc(tensor)
+        return sp_hierrs_tc(tensor, routed=routed)
     return tensor_model_parallel_reduce_scatter(tensor.contiguous(), 0)
 
 
@@ -586,7 +589,12 @@ def _fused_expert_output(
     ep_num_replicas: int = 1,
     ep_size: int = 1,
     overlap_tensor: torch.Tensor | None = None,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    return_sorted: bool = False,
+) -> (
+    torch.Tensor
+    | tuple[torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+):
     """Routed expert output ``[tokens, hidden]`` with per-expert FP32 RMSNorm
     fused in sorted expert-major order before unpermute/combine."""
     layer = cast("TpuRoutedExperts", experts)
@@ -614,6 +622,7 @@ def _fused_expert_output(
             ep_num_replicas=ep_num_replicas,
             ep_size=ep_size,
             overlap_tensor=overlap_tensor,
+            return_sorted=return_sorted,
         )
     # CPU reference fallback for unit tests.
     rows = _expert_rows(experts, x, weights, ids)
@@ -672,6 +681,7 @@ class ErgoMoE(nn.Module):
         ep_ragged_a2a: ErgoEPRaggedA2AMoE | None = None,
         sp_hierrs_tc: ErgoSPHierReduceScatter | None = None,
         sp_hierag_tc: ErgoSPHierAllGather | None = None,
+        ep_direct_write_combine: ErgoEPDirectWriteCombine | None = None,
     ) -> None:
         _patch_allow_non_gated_moe_on_tpu()
         super().__init__()
@@ -686,6 +696,11 @@ class ErgoMoE(nn.Module):
         )
         self._sp_hierag_tc = (
             sp_hierag_tc if sp_hierag_tc is not None and sp_hierag_tc.armed else None
+        )
+        self._ep_direct_write_combine = (
+            ep_direct_write_combine
+            if ep_direct_write_combine is not None and ep_direct_write_combine.armed
+            else None
         )
         self.tp_rank = get_tensor_model_parallel_rank()
         self._layer_id = int(layer_id)
@@ -907,6 +922,25 @@ class ErgoMoE(nn.Module):
                     ep_num_replicas=self.ep_num_replicas,
                     ep_size=self.ep_size,
                     has_overlap_tensor=True,
+                )
+            if (
+                self._ep_direct_write_combine is not None
+                and self.use_ep
+                and self.tp_size > 1
+                and self.ep_num_replicas == 1
+            ):
+                prebuild_fused_moe_kernel(
+                    topk=self.top_k,
+                    activation="relu2_no_mul",
+                    use_ep=self.use_ep,
+                    skip_padded_tokens=self.skip_padded_tokens,
+                    topk_weights_float32=True,
+                    return_rows=False,
+                    has_expert_output_norm=True,
+                    expert_output_norm_eps=self.eps,
+                    ep_num_replicas=self.ep_num_replicas,
+                    ep_size=self.ep_size,
+                    return_sorted=True,
                 )
         else:
             parity = get_moe_reference_parity(get_current_vllm_config_or_none())
@@ -1275,6 +1309,41 @@ class ErgoMoE(nn.Module):
                     return _sp_reduce_scatter(t, None)
                 return _sp_reduce_scatter(t, sp_hierrs_tc)
 
+            ep_dw = getattr(self, "_ep_direct_write_combine", None)
+            if (
+                ep_dw is not None
+                and self.use_fused_expert_norm
+                and self.use_ep
+                and self.tp_size > 1
+                and self.ep_num_replicas == 1
+                and ep_dw.is_eligible(x_full, self.top_k, ep_dw.num_devices)
+            ):
+                if self._pack_tp_ar:
+                    shared_sp = _reduce_shared(shared_partial)
+                else:
+                    shared_sp = dense_sequence_parallel.slice_token_shard(
+                        shared_partial, num_tokens, tp_rank_buf, self.tp_size
+                    )
+                weights_sp = dense_sequence_parallel.slice_token_shard(
+                    weights_full, num_tokens, tp_rank_buf, self.tp_size
+                )
+                sorted_out = _fused_expert_output(
+                    self.experts,
+                    x_full,
+                    weights_full,
+                    ids_full,
+                    self.expert_output_norm.scale,
+                    self.eps,
+                    skip_padded_tokens=self.skip_padded_tokens,
+                    ep_num_replicas=self.ep_num_replicas,
+                    ep_size=self.ep_size,
+                    return_sorted=True,
+                )
+                assert isinstance(sorted_out, tuple) and len(sorted_out) == 3
+                sorted_rows, route_ids, local_count = sorted_out
+                routed_sp = ep_dw(sorted_rows, route_ids, local_count, weights_sp)
+                return routed_sp.to(x_sp.dtype), shared_sp
+
             if self._pack_tp_ar and getattr(
                 self, "_sp_overlap_shared_gather", False
             ):
@@ -1314,7 +1383,7 @@ class ErgoMoE(nn.Module):
             if routed_full.dtype != combine_dtype:
                 routed_full = routed_full.to(combine_dtype)
             if self.use_ep and self.tp_size > 1:
-                routed_sp = _sp_reduce_scatter(routed_full, sp_hierrs_tc)
+                routed_sp = _sp_reduce_scatter(routed_full, sp_hierrs_tc, routed=True)
             else:
                 routed_sp = dense_sequence_parallel.slice_token_shard(
                     routed_full, num_tokens, tp_rank_buf, self.tp_size
@@ -1397,6 +1466,7 @@ class ErgoDecoderLayer(nn.Module):
         sp_capable: bool = False,
         sp_hierrs_tc: ErgoSPHierReduceScatter | None = None,
         sp_hierag_tc: ErgoSPHierAllGather | None = None,
+        ep_direct_write_combine: ErgoEPDirectWriteCombine | None = None,
     ) -> None:
         super().__init__()
         config = cast("ErgoConfig", vllm_config.model_config.hf_config)
@@ -1439,6 +1509,7 @@ class ErgoDecoderLayer(nn.Module):
                 ep_ragged_a2a=ep_ragged_a2a,
                 sp_hierrs_tc=sp_hierrs_tc,
                 sp_hierag_tc=sp_hierag_tc,
+                ep_direct_write_combine=ep_direct_write_combine,
             )
         else:
             self.feed_forward = ErgoMLP(
@@ -1660,6 +1731,15 @@ class ErgoModel(nn.Module, EagleModelMixin):
             hierag_cand = ErgoSPHierAllGather()
             if hierag_cand.arm(self.embed_tokens.weight.device):
                 self.sp_hierag_tc = hierag_cand
+        self.ep_direct_write_combine: ErgoEPDirectWriteCombine | None = None
+        if (
+            self._sp_residual_enabled
+            and self.ep_ragged_a2a is None
+            and _env_bool("ERGO_PREFILL_GMM_FUSED_RS", False)
+        ):
+            dw_cand = ErgoEPDirectWriteCombine()
+            if dw_cand.arm(self.embed_tokens.weight.device):
+                self.ep_direct_write_combine = dw_cand
         self.register_buffer(
             "_tp_rank_buf",
             torch.tensor(
@@ -1681,6 +1761,7 @@ class ErgoModel(nn.Module, EagleModelMixin):
                     sp_capable=self._sp_residual_enabled,
                     sp_hierrs_tc=self.sp_hierrs_tc,
                     sp_hierag_tc=self.sp_hierag_tc,
+                    ep_direct_write_combine=self.ep_direct_write_combine,
                 )
                 for layer_id in range(config.num_hidden_layers)
             ]

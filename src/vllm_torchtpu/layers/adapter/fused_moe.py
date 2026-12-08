@@ -26,6 +26,7 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
     fused_moe_func_overlap,
+    fused_moe_func_sorted,
     promote_mxfp4_to_kmajor_fp8,
     quantize_to_native_fp4_kmajor,
     requant_mxfp4_unpack_kmajor,
@@ -44,7 +45,7 @@ logger = init_logger(__name__)
 
 _kernel_instance_counter = 0
 _fused_moe_kernel_cache: dict[
-    tuple[int, str, bool, Any, bool, bool, bool, bool, bool, float, int, int, bool],
+    tuple[int, str, bool, Any, bool, bool, bool, bool, bool, float, int, int, bool, bool],
     Callable,
 ] = {}
 _load_kmajor_fp4_op = None
@@ -262,6 +263,7 @@ def _build_fused_moe_custom_op(
     ep_num_replicas: int = 1,
     ep_size: int = 1,
     has_overlap_tensor: bool = False,
+    return_sorted: bool = False,
 ) -> Callable:
     kernel_instance_id = _allocate_kernel_instance_id()
     op_name = f"pallas::fused_moe_kernel_{kernel_instance_id}"
@@ -277,8 +279,16 @@ def _build_fused_moe_custom_op(
     # Pass experts_start as a runtime tensor rather than static closure arg so every EP
     # rank compiles an identical program.
     # See fa8faaf5 for background on rank-uniform sharding in compiled Pallas graphs.
+    if return_sorted:
+        if has_overlap_tensor:
+            raise ValueError("return_sorted=True cannot be combined with overlap_tensor")
+        target_fn: Callable = fused_moe_func_sorted
+    elif has_overlap_tensor:
+        target_fn = fused_moe_func_overlap
+    else:
+        target_fn = fused_moe_func
     wrapped_fn = functools.partial(
-        fused_moe_func_overlap if has_overlap_tensor else fused_moe_func,
+        target_fn,
         topk=topk,
         activation=activation,
         use_ep=use_ep,
@@ -298,6 +308,13 @@ def _build_fused_moe_custom_op(
     # We must overwrite the default fake implementation as vLLM uses dynamic
     # dimensions for the hidden_states.
     def _fake_fused_moe(hidden_states, *args, **kwargs):
+        if return_sorted:
+            num_tokens, hidden_size = hidden_states.shape
+            m_pad = num_tokens * topk
+            sorted_rows = hidden_states.new_empty((m_pad, hidden_size))
+            route_ids = hidden_states.new_empty((m_pad,), dtype=torch.int32)
+            local_count = hidden_states.new_empty((1,), dtype=torch.int32)
+            return sorted_rows, route_ids, local_count
         if return_rows:
             num_tokens, hidden_size = hidden_states.shape
             out = hidden_states.new_empty((num_tokens, topk, hidden_size))
@@ -326,6 +343,7 @@ def _get_fused_moe_custom_op(
     ep_num_replicas: int = 1,
     ep_size: int = 1,
     has_overlap_tensor: bool = False,
+    return_sorted: bool = False,
 ) -> Callable:
     # A custom op is always called with the same operands, so variants that
     # take ``row_info``, ``expert_output_norm_scale``, or ``overlap_tensor``
@@ -344,6 +362,7 @@ def _get_fused_moe_custom_op(
         int(ep_num_replicas),
         int(ep_size) if ep_num_replicas > 1 else 1,
         has_overlap_tensor,
+        return_sorted,
     )
     kernel = _fused_moe_kernel_cache.get(cache_key)
     if kernel is None:
@@ -359,6 +378,7 @@ def _get_fused_moe_custom_op(
             ep_num_replicas=int(ep_num_replicas),
             ep_size=int(ep_size) if ep_num_replicas > 1 else 1,
             has_overlap_tensor=has_overlap_tensor,
+            return_sorted=return_sorted,
         )
         _fused_moe_kernel_cache[cache_key] = kernel
     return kernel
@@ -379,6 +399,7 @@ def prebuild_fused_moe_kernel(
     ep_num_replicas: int = 1,
     ep_size: int = 1,
     has_overlap_tensor: bool = False,
+    return_sorted: bool = False,
 ) -> None:
     """Prebuild and cache fused MoE custom op outside compile-time tracing.
 
@@ -401,6 +422,7 @@ def prebuild_fused_moe_kernel(
         ep_num_replicas=ep_num_replicas,
         ep_size=ep_size,
         has_overlap_tensor=has_overlap_tensor,
+        return_sorted=return_sorted,
     )
 
 
@@ -427,7 +449,12 @@ def fused_moe_gmm(
     ep_num_replicas: int = 1,
     ep_size: int = 1,
     overlap_tensor: torch.Tensor | None = None,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    return_sorted: bool = False,
+) -> (
+    torch.Tensor
+    | tuple[torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+):
     """Fused MoE forward pass with precomputed routing.
 
     With ``skip_padded_tokens`` and a ``row_info`` tensor (1-element int32,
@@ -468,6 +495,7 @@ def fused_moe_gmm(
         ep_num_replicas=ep_num_replicas,
         ep_size=ep_size,
         has_overlap_tensor=overlap_tensor is not None,
+        return_sorted=return_sorted,
     )
     if experts_start is None:
         # The compiled program for use_ep=False never reads this operand

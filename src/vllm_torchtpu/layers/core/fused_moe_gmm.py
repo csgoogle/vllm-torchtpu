@@ -4281,7 +4281,8 @@ def moe_gmm(
     expert_output_norm_eps: float = 1e-12,
     expected_m: int | None = None,
     overlap_tensor: jax.Array | None = None,
-) -> jax.Array | tuple[jax.Array, jax.Array]:
+    return_sorted: bool = False,
+) -> jax.Array | tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
     The valid-mask gating below is a no-op for non-EP runs without
@@ -4344,6 +4345,20 @@ def moe_gmm(
             group_sizes,
             expert_output_norm_eps,
         )
+    if return_sorted:
+        # Invert `argsort_revert_indices` (flat_route -> sorted_pos) into
+        # `route_ids` (sorted_pos -> flat_route = tok * topk + k) for direct-write
+        # EP combine, skipping SparseCore ragged_gather_reduce completely.
+        route_ids = (
+            jnp.zeros_like(argsort_revert_indices)
+            .at[argsort_revert_indices]
+            .set(
+                jnp.arange(argsort_revert_indices.shape[0], dtype=jnp.int32),
+                unique_indices=True,
+            )
+        )
+        local_count = group_sizes.sum(dtype=jnp.int32)[None]
+        return gmm2_res, route_ids, local_count
     if overlap_tensor is not None:
         # Barrier 2 (P-M2): hold the consumer of overlap_tensor (e.g.
         # hier_rs(shared_partial)) until gmm2 + expert_major_rms_norm complete,
@@ -4572,6 +4587,7 @@ def _fused_moe_func_impl(
     skip_padded_tokens: bool = False,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    return_sorted: bool = False,
     expert_output_norm_eps: float = 1e-12,
     ep_num_replicas: int = 1,
     ep_size: int = 1,
@@ -4644,6 +4660,7 @@ def _fused_moe_func_impl(
         if (
             row_info is None
             and not return_rows
+            and not return_sorted
             and expert_output_norm_scale is not None
             and num_tokens <= _ERGO_EXPERT_REPLICAS_MAX_TOKENS
             and can_use_ergo_small_batch_vmem_moe(
@@ -4694,6 +4711,7 @@ def _fused_moe_func_impl(
         will_use_vmem = (
             row_info is None
             and not return_rows
+            and not return_sorted
             and expert_output_norm_scale is not None
             and can_use_ergo_small_batch_vmem_moe(
                 hidden_states,
@@ -4763,6 +4781,7 @@ def _fused_moe_func_impl(
     if (
         row_info is None
         and not return_rows
+        and not return_sorted
         and expert_output_norm_scale is not None
         and can_use_ergo_small_batch_vmem_moe(
             hidden_states,
@@ -4796,6 +4815,7 @@ def _fused_moe_func_impl(
     if (
         row_info is None
         and not return_rows
+        and not return_sorted
         and expert_output_norm_scale is None
         and 0 < num_tokens <= _DENSE_EXPERT_THRESHOLD
         and can_use_dense_expert(
@@ -4900,7 +4920,12 @@ def _fused_moe_func_impl(
         expert_output_norm_eps=expert_output_norm_eps,
         expected_m=expected_m,
         overlap_tensor=overlap_tensor,
+        return_sorted=return_sorted,
     )
+    if return_sorted:
+        assert isinstance(moe_out, tuple) and len(moe_out) == 3
+        sorted_rows, route_ids, local_count = moe_out
+        return sorted_rows[:, :hidden_size], route_ids, local_count
     if overlap_tensor is not None:
         assert isinstance(moe_out, tuple)
         out_x, overlap_out = moe_out
@@ -5026,6 +5051,70 @@ def fused_moe_func_overlap(
         skip_padded_tokens=skip_padded_tokens,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        expert_output_norm_eps=expert_output_norm_eps,
+        ep_num_replicas=ep_num_replicas,
+        ep_size=ep_size,
+    )
+
+
+@functools.partial(jax.jit, static_argnames=_FUSED_MOE_STATIC_ARGNAMES)
+def fused_moe_func_sorted(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2_bias: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array | None = None,
+    row_info: jax.Array | None = None,
+    expert_output_norm_scale: jax.Array | None = None,
+    topk: int = 1,
+    activation: str = "silu",
+    use_ep: bool = False,
+    use_sparse_core: bool = True,
+    onehot_moe_permute_threshold: int = 0,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    skip_padded_tokens: bool = False,
+    topk_weights_float32: bool = False,
+    return_rows: bool = False,
+    expert_output_norm_eps: float = 1e-12,
+    ep_num_replicas: int = 1,
+    ep_size: int = 1,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Run MoE and return normed sorted rows + routing metadata (3-tuple return).
+
+    Skips local SparseCore ``ragged_gather_reduce`` so a downstream communicating
+    direct-write combine kernel can DMA each valid sorted row straight to its
+    SP owner rank. Uses a concrete ``-> tuple[jax.Array, jax.Array, jax.Array]``
+    return annotation required by ``torch_tpu._internal.pallas.pallas._verify_signature``.
+    """
+    return _fused_moe_func_impl(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        w1_bias,
+        w2_bias,
+        topk_weights,
+        topk_ids,
+        experts_start=experts_start,
+        row_info=row_info,
+        expert_output_norm_scale=expert_output_norm_scale,
+        overlap_tensor=None,
+        topk=topk,
+        activation=activation,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype,
+        skip_padded_tokens=skip_padded_tokens,
+        topk_weights_float32=topk_weights_float32,
+        return_rows=return_rows,
+        return_sorted=True,
         expert_output_norm_eps=expert_output_norm_eps,
         ep_num_replicas=ep_num_replicas,
         ep_size=ep_size,
