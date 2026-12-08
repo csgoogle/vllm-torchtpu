@@ -24,7 +24,11 @@ import pytest
 import torch
 from jax import lax
 
-from vllm_torchtpu.kernels.router_topk import MAX_BLOCK_ROWS, select
+from vllm_torchtpu.kernels.router_topk import (
+    MAX_BLOCK_ROWS,
+    select,
+    select_with_weights,
+)
 from vllm_torchtpu.layers.core.rowmax_topk import rowmax_topk
 
 EXPERTS = 512
@@ -164,3 +168,53 @@ def test_kernel_ties_and_nan_match_the_reference():
 def test_grid_rounds_up_over_the_tuned_block(rows, grid):
     block = min(MAX_BLOCK_ROWS, rows)
     assert -(-rows // block) == grid
+
+
+@pytest.mark.parametrize(
+    "rows,experts,topk",
+    [
+        (17, 256, 8),
+        (108, 256, 8),
+        (216, 256, 8),
+        (1000, 256, 8),
+        (512, 512, 10),
+    ],
+)
+def test_select_with_weights_matches_select_plus_gather(rows, experts, topk):
+    """Fused VMEM choice+weight gather matches rowmax_topk(choice)+gather bit-for-bit."""
+    rng = np.random.default_rng(rows * 31 + experts)
+    raw = rng.random((rows, experts), dtype=np.float32)
+    bias = rng.standard_normal((1, experts), dtype=np.float32) * 0.5
+    choice = raw + bias
+
+    kw, ki = select_with_weights(
+        jnp.asarray(choice), jnp.asarray(raw), topk, interpret=True
+    )
+    _, ri = rowmax_topk(torch.from_numpy(choice), topk)
+    rw = torch.from_numpy(raw).gather(-1, ri.long())
+    np.testing.assert_array_equal(np.asarray(ki), ri.numpy())
+    np.testing.assert_array_equal(np.asarray(kw), rw.numpy())
+
+
+def test_select_with_weights_ties_and_nan_match_gather():
+    """Ties, partial NaN, all-NaN, and finite-raw with NaN-bias match gather."""
+    experts, topk = 256, 8
+    raw = np.linspace(0.01, 0.99, experts, dtype=np.float32)[None, :].repeat(5, axis=0)
+    choice = raw.copy()
+    choice[0] = 0.25  # all tied
+    choice[1, 100:115] = 5.0  # tie across top-k boundary
+    raw[2] = np.nan
+    choice[2] = np.nan  # all NaN
+    raw[3, :4] = np.nan
+    choice[3, :4] = np.nan  # partial NaN in unselected columns
+    choice[4] = -np.inf  # poisoned choice with finite raw
+
+    kw, ki = select_with_weights(
+        jnp.asarray(choice), jnp.asarray(raw), topk, interpret=True
+    )
+    _, ri = rowmax_topk(torch.from_numpy(choice), topk)
+    rw = torch.from_numpy(raw).gather(-1, ri.long())
+    np.testing.assert_array_equal(np.asarray(ki), ri.numpy())
+    assert np.isnan(np.asarray(kw)[2]).all() and np.isnan(rw.numpy()[2]).all()
+    keep = [0, 1, 3, 4]
+    np.testing.assert_array_equal(np.asarray(kw)[keep], rw.numpy()[keep])

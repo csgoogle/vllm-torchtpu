@@ -5689,3 +5689,62 @@ def test_ergo_sp_sharded_router_and_embed_rs_parity(monkeypatch) -> None:
     assert out_fp32.dtype == torch.float32 and out_bf16.dtype == torch.float32
     assert torch.equal(out_fp32, partials[0][:t_sp])
     assert torch.equal(out_bf16, partials[0][:t_sp].to(torch.bfloat16).float())
+
+
+def test_router_topk_fused_bias_weights_parity_and_tpu7x_lowering() -> None:
+    """R-4 select_with_weights is bit-exact with select+gather and lowers to TPU7x."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    np = pytest.importorskip("numpy")
+    from jax.sharding import AbstractDevice, AbstractMesh, AxisType, use_abstract_mesh
+
+    from vllm_torchtpu.kernels.router_topk import (
+        router_topk_with_weights,
+        select,
+        select_with_weights,
+    )
+
+    rng = np.random.default_rng(2026)
+    for rows in (17, 108, 216, 600):
+        raw = rng.random((rows, 256), dtype=np.float32)
+        bias = rng.standard_normal((1, 256), dtype=np.float32) * 0.4
+        choice = raw + bias
+        # Inject tie + partial NaN + all-NaN rows on first batch
+        if rows == 17:
+            choice[0] = 0.5
+            raw[1, :3] = np.nan
+            choice[1, :3] = np.nan
+            raw[2] = np.nan
+            choice[2] = np.nan
+        got_w, got_i = select_with_weights(
+            jnp.asarray(choice), jnp.asarray(raw), 8, interpret=True
+        )
+        _, ref_i = select(jnp.asarray(choice), 8, interpret=True)
+        ref_w = np.take_along_axis(raw, np.asarray(ref_i), axis=-1)
+        np.testing.assert_array_equal(np.asarray(got_i), np.asarray(ref_i))
+        np.testing.assert_array_equal(
+            np.isnan(np.asarray(got_w)), np.isnan(ref_w)
+        )
+        finite = ~np.isnan(ref_w)
+        np.testing.assert_array_equal(np.asarray(got_w)[finite], ref_w[finite])
+
+    # TPU7x lowering at B=12 knee (108 rows), B=24 (216 rows), and prefill (4096 rows)
+    mesh1 = AbstractMesh(
+        (1,),
+        ("x",),
+        axis_types=(AxisType.Auto,),
+        abstract_device=AbstractDevice("TPU7x", num_cores=2, platform="tpu"),
+    )
+    for rows in (108, 216, 4096):
+        with use_abstract_mesh(mesh1):
+            fn = jax.jit(lambda c, r: router_topk_with_weights(c, r, 8))
+            hlo = (
+                fn.trace(
+                    jax.ShapeDtypeStruct((rows, 256), jnp.float32),
+                    jax.ShapeDtypeStruct((rows, 256), jnp.float32),
+                )
+                .lower(lowering_platforms=("tpu",))
+                .as_text()
+            )
+        assert "tpu_custom_call" in hlo
+        assert "stablehlo.gather" not in hlo and "stablehlo.sort" not in hlo

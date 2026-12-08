@@ -21,7 +21,10 @@ elsewhere as the identical plain-torch algorithm in
 import torch
 from torch_tpu._internal import pallas
 
-from vllm_torchtpu.kernels.router_topk import router_topk
+from vllm_torchtpu.kernels.router_topk import (
+    router_topk,
+    router_topk_with_weights,
+)
 from vllm_torchtpu.layers.core.rowmax_topk import rowmax_topk
 
 
@@ -33,10 +36,24 @@ def _fake_router_topk(scores: torch.Tensor, topk: int):
     )
 
 
+def _fake_router_topk_with_weights(
+    choice_scores: torch.Tensor, raw_scores: torch.Tensor, topk: int
+):
+    rows = choice_scores.shape[0]
+    return (
+        torch.empty((rows, topk), dtype=torch.float32, device=choice_scores.device),
+        torch.empty((rows, topk), dtype=torch.int32, device=choice_scores.device),
+    )
+
+
 # Registered at import, not lazily: this op is called from inside the MoE
 # forward, and Dynamo cannot trace a lock-guarded registration there.
 _op = pallas.jax_op("pallas::moe_router_topk", router_topk)
 _op.register_fake(_fake_router_topk)
+_op_with_weights = pallas.jax_op(
+    "pallas::moe_router_topk_with_weights", router_topk_with_weights
+)
+_op_with_weights.register_fake(_fake_router_topk_with_weights)
 
 
 def rowmax_select(scores: torch.Tensor, topk: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -48,3 +65,18 @@ def rowmax_select(scores: torch.Tensor, topk: int) -> tuple[torch.Tensor, torch.
             f"router top-k kernel expects [rows, experts], got {scores.shape}"
         )
     return _op(scores.float(), topk)
+
+
+def rowmax_select_with_weights(
+    choice_scores: torch.Tensor, raw_scores: torch.Tensor, topk: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sort-free ``topk`` on ``choice_scores`` with fused VMEM gather from ``raw_scores``."""
+    if choice_scores.device.type != "tpu":
+        _, ids = rowmax_topk(choice_scores, topk)
+        return raw_scores.gather(-1, ids.long()), ids
+    if choice_scores.dim() != 2 or choice_scores.shape != raw_scores.shape:
+        raise ValueError(
+            "router top-k with weights expects matching 2D [rows, experts], "
+            f"got {choice_scores.shape} vs {raw_scores.shape}"
+        )
+    return _op_with_weights(choice_scores.float(), raw_scores.float(), topk)
