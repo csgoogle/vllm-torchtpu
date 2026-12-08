@@ -25,6 +25,7 @@ from vllm.config import get_current_vllm_config_or_none
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
+    fused_moe_func_overlap,
     promote_mxfp4_to_kmajor_fp8,
     quantize_to_native_fp4_kmajor,
     requant_mxfp4_unpack_kmajor,
@@ -277,7 +278,7 @@ def _build_fused_moe_custom_op(
     # rank compiles an identical program.
     # See fa8faaf5 for background on rank-uniform sharding in compiled Pallas graphs.
     wrapped_fn = functools.partial(
-        fused_moe_func,
+        fused_moe_func_overlap if has_overlap_tensor else fused_moe_func,
         topk=topk,
         activation=activation,
         use_ep=use_ep,

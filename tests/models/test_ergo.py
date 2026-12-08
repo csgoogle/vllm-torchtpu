@@ -5423,8 +5423,25 @@ def test_ergo_sp_overlap_shared_gather_barriers_and_parity(monkeypatch) -> None:
     np = pytest.importorskip("numpy")
     from jax.sharding import AbstractDevice, AbstractMesh, AxisType, use_abstract_mesh
 
+    import inspect
+
     import vllm_torchtpu.layers.core.fused_moe_gmm as fm
-    from vllm_torchtpu.layers.core.fused_moe_gmm import fused_moe_func
+    from vllm_torchtpu.kernels.router_topk import router_topk_with_weights
+    from vllm_torchtpu.layers.core.fused_moe_gmm import (
+        fused_moe_func,
+        fused_moe_func_overlap,
+    )
+
+    # 0. Strict torch_tpu pallas.jax_op signature check: NO Union return types!
+    assert inspect.signature(fused_moe_func).return_annotation is jax.Array
+    assert (
+        inspect.signature(fused_moe_func_overlap).return_annotation
+        == tuple[jax.Array, jax.Array]
+    )
+    assert (
+        inspect.signature(router_topk_with_weights).return_annotation
+        == tuple[jax.Array, jax.Array]
+    )
 
     # 1. TPU7x HLO lowering verifies BOTH optimization_barrier fences exist
     #    at the exact boundaries (after sc_ragged_gather_v2, before gmm_v2 #1;
@@ -5437,11 +5454,11 @@ def test_ergo_sp_overlap_shared_gather_barriers_and_parity(monkeypatch) -> None:
     )
     t_tok, h, inter, top_k = 4096, 8192, 4096, 8
     ep_size, r_cnt, local_e = 16, 2, 32
-    fused_moe_func.clear_cache()
+    fused_moe_func_overlap.clear_cache()
     monkeypatch.setenv("ERGO_R2_PREFILL_BALANCE", "0")
     with use_abstract_mesh(mesh1):
         fn = jax.jit(
-            lambda x, w1, w2, w, ids, ns, es, ov: fused_moe_func(
+            lambda x, w1, w2, w, ids, ns, es, ov: fused_moe_func_overlap(
                 x,
                 w1,
                 w2,
@@ -5485,9 +5502,9 @@ def test_ergo_sp_overlap_shared_gather_barriers_and_parity(monkeypatch) -> None:
     assert "sc_ragged_gather_v2" in hlo
     assert "ergo_expert_major_rms_norm" in hlo
     assert "sc_ragged_gather_reduce_v2" in hlo
-    # Verify exact barrier ordering inside @fused_moe_func:
+    # Verify exact barrier ordering inside @fused_moe_func_overlap:
     # ragged_gather_v2 < barrier1 < gmm_v2 < expert_major_rms_norm < barrier2 < ragged_gather_reduce_v2
-    body = hlo.split("func.func private @fused_moe_func")[1].split("\n  }\n")[0]
+    body = hlo.split("func.func private @fused_moe_func_overlap")[1].split("\n  }\n")[0]
     p_gath = body.index("ragged_gather_v2")
     p_b1 = body.index("stablehlo.optimization_barrier")
     p_gmm = body.index("gmm_v2")
@@ -5517,6 +5534,7 @@ def test_ergo_sp_overlap_shared_gather_barriers_and_parity(monkeypatch) -> None:
     monkeypatch.setattr(fm, "gmm_wrapper", _cpu_gmm_wrapper)
     monkeypatch.setattr(fm, "_ERGO_SMALL_BATCH_VMEM_MOE", False)
     fused_moe_func.clear_cache()
+    fused_moe_func_overlap.clear_cache()
 
     rng = np.random.default_rng(707)
     x_j = jnp.asarray(rng.normal(0.0, 0.4, size=(64, 128)), dtype=jnp.bfloat16)
@@ -5529,11 +5547,11 @@ def test_ergo_sp_overlap_shared_gather_barriers_and_parity(monkeypatch) -> None:
 
     ref_out = fused_moe_func(
         x_j, w1_j, w2_j, None, None, None, None, w_j, ids_j, jnp.int32(0),
-        None, ns_j, None,
+        None, ns_j,
         topk=2, activation="relu2_no_mul", use_ep=True, use_sparse_core=False,
         expert_output_norm_eps=1e-6,
     )
-    got_out, got_ov = fused_moe_func(
+    got_out, got_ov = fused_moe_func_overlap(
         x_j, w1_j, w2_j, None, None, None, None, w_j, ids_j, jnp.int32(0),
         None, ns_j, ov_j,
         topk=2, activation="relu2_no_mul", use_ep=True, use_sparse_core=False,

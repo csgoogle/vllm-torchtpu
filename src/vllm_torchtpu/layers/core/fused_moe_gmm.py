@@ -3984,24 +3984,23 @@ def moe_gmm_rows(
     return rows.reshape(num_tokens, topk, rows.shape[-1])
 
 
-@functools.partial(
-    jax.jit,
-    static_argnames=(
-        "topk",
-        "activation",
-        "use_ep",
-        "use_sparse_core",
-        "onehot_moe_permute_threshold",
-        "rhs_quant_dtype",
-        "skip_padded_tokens",
-        "topk_weights_float32",
-        "return_rows",
-        "expert_output_norm_eps",
-        "ep_num_replicas",
-        "ep_size",
-    ),
+_FUSED_MOE_STATIC_ARGNAMES = (
+    "topk",
+    "activation",
+    "use_ep",
+    "use_sparse_core",
+    "onehot_moe_permute_threshold",
+    "rhs_quant_dtype",
+    "skip_padded_tokens",
+    "topk_weights_float32",
+    "return_rows",
+    "expert_output_norm_eps",
+    "ep_num_replicas",
+    "ep_size",
 )
-def fused_moe_func(
+
+
+def _fused_moe_func_impl(
     hidden_states: jax.Array,
     w1: jax.Array,
     w2: jax.Array,
@@ -4027,7 +4026,7 @@ def fused_moe_func(
     expert_output_norm_eps: float = 1e-12,
     ep_num_replicas: int = 1,
     ep_size: int = 1,
-) -> jax.Array | tuple[jax.Array, jax.Array]:
+):
     """Run MoE with precomputed expert ids and weights.
 
     For linear EP placement, ``experts_start`` is the first global expert id
@@ -4359,6 +4358,129 @@ def fused_moe_func(
         return out_x[:num_tokens, :hidden_size], overlap_out
     assert not isinstance(moe_out, tuple)
     return moe_out[:num_tokens, :hidden_size]
+
+
+@functools.partial(jax.jit, static_argnames=_FUSED_MOE_STATIC_ARGNAMES)
+def fused_moe_func(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2_bias: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array | None = None,
+    row_info: jax.Array | None = None,
+    expert_output_norm_scale: jax.Array | None = None,
+    topk: int = 1,
+    activation: str = "silu",
+    use_ep: bool = False,
+    use_sparse_core: bool = True,
+    onehot_moe_permute_threshold: int = 0,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    skip_padded_tokens: bool = False,
+    topk_weights_float32: bool = False,
+    return_rows: bool = False,
+    expert_output_norm_eps: float = 1e-12,
+    ep_num_replicas: int = 1,
+    ep_size: int = 1,
+) -> jax.Array:
+    """Run MoE with precomputed expert ids and weights (single-tensor return).
+
+    Keeps a non-Union ``-> jax.Array`` return annotation required by
+    ``torch_tpu._internal.pallas.pallas._verify_signature``.
+    """
+    return _fused_moe_func_impl(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        w1_bias,
+        w2_bias,
+        topk_weights,
+        topk_ids,
+        experts_start=experts_start,
+        row_info=row_info,
+        expert_output_norm_scale=expert_output_norm_scale,
+        overlap_tensor=None,
+        topk=topk,
+        activation=activation,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype,
+        skip_padded_tokens=skip_padded_tokens,
+        topk_weights_float32=topk_weights_float32,
+        return_rows=return_rows,
+        expert_output_norm_eps=expert_output_norm_eps,
+        ep_num_replicas=ep_num_replicas,
+        ep_size=ep_size,
+    )
+
+
+@functools.partial(jax.jit, static_argnames=_FUSED_MOE_STATIC_ARGNAMES)
+def fused_moe_func_overlap(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2_bias: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array | None,
+    row_info: jax.Array | None,
+    expert_output_norm_scale: jax.Array | None,
+    overlap_tensor: jax.Array,
+    topk: int = 1,
+    activation: str = "silu",
+    use_ep: bool = False,
+    use_sparse_core: bool = True,
+    onehot_moe_permute_threshold: int = 0,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    skip_padded_tokens: bool = False,
+    topk_weights_float32: bool = False,
+    return_rows: bool = False,
+    expert_output_norm_eps: float = 1e-12,
+    ep_num_replicas: int = 1,
+    ep_size: int = 1,
+) -> tuple[jax.Array, jax.Array]:
+    """Run MoE with dual-barrier ``overlap_tensor`` passthrough (2-tuple return).
+
+    Uses a concrete ``-> tuple[jax.Array, jax.Array]`` return annotation so
+    ``torch_tpu._internal.pallas.pallas._verify_signature`` accepts it.
+    """
+    return _fused_moe_func_impl(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        w1_bias,
+        w2_bias,
+        topk_weights,
+        topk_ids,
+        experts_start=experts_start,
+        row_info=row_info,
+        expert_output_norm_scale=expert_output_norm_scale,
+        overlap_tensor=overlap_tensor,
+        topk=topk,
+        activation=activation,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype,
+        skip_padded_tokens=skip_padded_tokens,
+        topk_weights_float32=topk_weights_float32,
+        return_rows=return_rows,
+        expert_output_norm_eps=expert_output_norm_eps,
+        ep_num_replicas=ep_num_replicas,
+        ep_size=ep_size,
+    )
 
 
 def _quantize_rows_fp8_block(
