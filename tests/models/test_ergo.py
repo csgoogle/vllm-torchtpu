@@ -5275,20 +5275,24 @@ def test_ergo_sparse_row_tile64_min_t(monkeypatch):
     from vllm_torchtpu.layers.core import fused_moe_gmm as gmm
 
     monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE", 0)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE16_MAX_T", 72)
     monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE64_MIN_T", 257)
-    assert [gmm._resolve_ergo_sparse_row_tile(t) for t in (72, 144, 216, 256, 288)] == [
+    assert [gmm._resolve_ergo_sparse_row_tile(t) for t in (72, 108, 144, 216, 256, 288)] == [
         16,
+        32,
         32,
         32,
         32,
         64,
     ]
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE16_MAX_T", 144)
     monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE64_MIN_T", 180)
-    assert [gmm._resolve_ergo_sparse_row_tile(t) for t in (72, 144, 179, 180, 216, 256)] == [
+    assert [gmm._resolve_ergo_sparse_row_tile(t) for t in (72, 108, 144, 145, 179, 180, 216)] == [
+        16,
+        16,
         16,
         32,
         32,
-        64,
         64,
         64,
     ]
@@ -5326,26 +5330,27 @@ def test_ergo_r2_prefill_balance_smem_bit_exact_and_hlo_reduction(monkeypatch) -
         w_np[-17:] = 0.0
         ids_j = jnp.asarray(ids_np)
         w_j = jnp.asarray(w_np)
-        ranks_j = jnp.arange(ep, dtype=jnp.int32)
-
+        # Call per-rank (as in real SPMD serving) rather than jax.vmap so TPU
+        # Mosaic SMEM keeps a scalar (1,) rank buffer instead of a 2D vmapped window.
         monkeypatch.setenv("ERGO_R2_PREFILL_BALANCE_SMEM", "0")
-        ref_ids, ref_w = jax.device_get(
-            jax.vmap(
-                lambda r: route_replicated_prefill_experts(
-                    ids_j, w_j, r, ep_size=ep, n_prim=n_prim, ep_num_replicas=2, mode="load", min_tok=min_tok
-                )
-            )(ranks_j)
+        ref_fn = jax.jit(
+            lambda r: route_replicated_prefill_experts(
+                ids_j, w_j, r, ep_size=ep, n_prim=n_prim, ep_num_replicas=2, mode="load", min_tok=min_tok
+            )
         )
+        ref_pairs = [jax.device_get(ref_fn(jnp.int32(r))) for r in range(ep)]
+
         monkeypatch.setenv("ERGO_R2_PREFILL_BALANCE_SMEM", "1")
-        got_ids, got_w = jax.device_get(
-            jax.vmap(
-                lambda r: route_replicated_prefill_experts(
-                    ids_j, w_j, r, ep_size=ep, n_prim=n_prim, ep_num_replicas=2, mode="load", min_tok=min_tok
-                )
-            )(ranks_j)
+        got_fn = jax.jit(
+            lambda r: route_replicated_prefill_experts(
+                ids_j, w_j, r, ep_size=ep, n_prim=n_prim, ep_num_replicas=2, mode="load", min_tok=min_tok
+            )
         )
-        np.testing.assert_array_equal(got_ids, ref_ids)
-        np.testing.assert_array_equal(got_w, ref_w)
+        got_pairs = [jax.device_get(got_fn(jnp.int32(r))) for r in range(ep)]
+
+        for r, ((got_ids, got_w), (ref_ids, ref_w)) in enumerate(zip(got_pairs, ref_pairs)):
+            np.testing.assert_array_equal(got_ids, ref_ids, err_msg=f"ep={ep} rank={r} ids")
+            np.testing.assert_array_equal(got_w, ref_w, err_msg=f"ep={ep} rank={r} weights")
 
     # TPU7x lowering comparison on production T=4096 EP=16 R=2: SMEM cuts HLO
     # ops by >400/layer and emits the single ergo_r2_prefill_diffusion custom-call.
@@ -5748,3 +5753,27 @@ def test_router_topk_fused_bias_weights_parity_and_tpu7x_lowering() -> None:
             )
         assert "tpu_custom_call" in hlo
         assert "stablehlo.gather" not in hlo and "stablehlo.sort" not in hlo
+
+
+def test_ergo_sparse_row_tile16_max_t(monkeypatch):
+    """ERGO_VMEM_MOE_SPARSE_ROW_TILE16_MAX_T extends auto m_tile=16 (default 72
+    = unchanged) and composes with TILE64_MIN_T."""
+    from vllm_torchtpu.layers.core import fused_moe_gmm as gmm
+
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE", 0)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE64_MIN_T", 257)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE16_MAX_T", 72)
+    assert [gmm._resolve_ergo_sparse_row_tile(t) for t in (72, 96, 144)] == [16, 32, 32]
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE16_MAX_T", 144)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE64_MIN_T", 180)
+    assert [gmm._resolve_ergo_sparse_row_tile(t) for t in (72, 108, 144, 160, 180, 216)] == [
+        16,
+        16,
+        16,
+        32,
+        64,
+        64,
+    ]
+    # Below-default values never shrink the stock m_tile=16 range.
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE16_MAX_T", 8)
+    assert gmm._resolve_ergo_sparse_row_tile(72) == 16

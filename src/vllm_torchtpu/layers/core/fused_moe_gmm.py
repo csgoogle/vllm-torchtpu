@@ -1099,13 +1099,19 @@ def _ergo_sparse_row_hbm_out_mode() -> str:
 _ERGO_VMEM_MOE_SPARSE_ROW_TILE64_MIN_T = int(
     os.environ.get("ERGO_VMEM_MOE_SPARSE_ROW_TILE64_MIN_T", "257").strip() or "257"
 )
+# Opt-in (default 72 = unchanged): auto keeps m_tile=16 up to this many tokens.
+# Silicon (p7, 63 layers, 8c E_local=16, B=12 / T=108 skewed spec blocks):
+# m_tile=16 / subtile=1024 is 2.18 ms faster than the auto m_tile=32 (#2504).
+_ERGO_VMEM_MOE_SPARSE_ROW_TILE16_MAX_T = int(
+    os.environ.get("ERGO_VMEM_MOE_SPARSE_ROW_TILE16_MAX_T", "72").strip() or "72"
+)
 
 
 def _resolve_ergo_sparse_row_tile(num_tokens: int) -> int:
     """Select sparse-row ``m_tile`` for ``num_tokens`` (auto: 16 / 32 / 64)."""
     if _ERGO_VMEM_MOE_SPARSE_ROW_TILE > 0:
         return _ERGO_VMEM_MOE_SPARSE_ROW_TILE
-    if num_tokens <= 72:
+    if num_tokens <= max(72, _ERGO_VMEM_MOE_SPARSE_ROW_TILE16_MAX_T):
         return 16
     if num_tokens >= _ERGO_VMEM_MOE_SPARSE_ROW_TILE64_MIN_T:
         return 64
