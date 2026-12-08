@@ -539,30 +539,90 @@ def _default_tp_all_gather(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
     return tensor_model_parallel_all_gather(x, dim=dim)
 
 
+def _sharded_fast_coll() -> bool:
+    """Opt-in fast collectives for vocab-parallel top-p/argmax (default off).
+
+    When ``TPU_SHARDED_TOPP_FAST_COLL=1``:
+      1. ``sharded_top_k_top_p_probs`` reuses the global max already gathered by
+         ``sharded_argmax_with_ids`` inside ``sharded_softmax`` when
+         ``apply_topk=False`` (eliminating 1 collective per verify call; 0-ULP
+         exact because division by ``temperature + eps > 0`` is monotonic).
+      2. When a runtime ``rank_mask`` (``bool[1, tp_size, 1]``) is supplied,
+         ``sharded_argmax_with_ids`` exchanges ``(max_f32, global_id_f32)`` via
+         masked ``all_reduce_sum`` instead of ``all_gather`` (halves collective
+         latency on 16c/TP=32 while keeping exact lowest-ID tie breaking for all
+         vocabs ``<= 2^24``).
+    """
+    return os.environ.get("TPU_SHARDED_TOPP_FAST_COLL", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def _sharded_argmax_and_max(
+    local_scores: torch.Tensor,
+    vocab_start: torch.Tensor,
+    tp_size: int,
+    *,
+    fast_coll: bool | None = None,
+    rank_mask: torch.Tensor | None = None,
+    all_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    all_gather: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact vocab-parallel argmax (lowest global ID on ties) + global max."""
+    ar = _default_tp_all_reduce_sum if all_reduce_sum is None else all_reduce_sum
+    ag = _default_tp_all_gather if all_gather is None else all_gather
+    use_fast = _sharded_fast_coll() if fast_coll is None else bool(fast_coll)
+    scores_f32 = local_scores.to(torch.float32)
+    shard_max, shard_rel = torch.max(scores_f32, dim=-1, keepdim=True)
+    shard_gid = shard_rel.to(torch.int32) + vocab_start.to(torch.int32)
+    if use_fast and rank_mask is not None:
+        pair_f32 = torch.cat([shard_max, shard_gid.to(torch.float32)], dim=-1)
+        zero = torch.zeros((), dtype=torch.float32, device=pair_f32.device)
+        local_buf = torch.where(rank_mask, pair_f32.unsqueeze(1), zero)
+        gathered = ar(local_buf)
+        all_max = gathered[..., 0]
+        all_gid = gathered[..., 1].to(torch.int32)
+    else:
+        pair = torch.cat([shard_max.view(torch.int32), shard_gid], dim=-1)
+        gathered = ag(pair, -1).view(pair.shape[0], tp_size, 2)
+        all_max = gathered[..., 0].view(torch.float32)
+        all_gid = gathered[..., 1]
+    best_rank = torch.argmax(all_max, dim=-1, keepdim=True)
+    best_gid = torch.gather(all_gid, -1, best_rank).squeeze(-1)
+    global_max = torch.gather(all_max, -1, best_rank)
+    return best_gid, global_max
+
+
 def sharded_argmax_with_ids(
     local_scores: torch.Tensor,
     vocab_start: torch.Tensor,
     tp_size: int,
     *,
+    fast_coll: bool | None = None,
+    rank_mask: torch.Tensor | None = None,
+    all_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
     all_gather: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Exact vocab-parallel argmax with lowest-global-ID tie breaking.
 
-    Exchanges one ``int32[B, 2]`` `(max_f32_bits, global_id)` pair per rank via
-    ``all_gather``. Because shards are ordered by ascending ``vocab_start``,
-    ``torch.argmax(all_max, dim=-1)`` breaks cross-shard ties identically to
-    full-vocab ``torch.argmax``.
+    Exchanges one ``(max, global_id)`` pair per rank via ``all_gather`` (or
+    masked ``all_reduce_sum`` when ``TPU_SHARDED_TOPP_FAST_COLL=1`` and a
+    runtime ``rank_mask`` is supplied). Because shards are ordered by ascending
+    ``vocab_start``, ``torch.argmax(all_max, dim=-1)`` breaks cross-shard ties
+    identically to full-vocab ``torch.argmax``.
     """
-    ag = _default_tp_all_gather if all_gather is None else all_gather
-    scores_f32 = local_scores.to(torch.float32)
-    shard_max, shard_rel = torch.max(scores_f32, dim=-1, keepdim=True)
-    shard_gid = shard_rel.to(torch.int32) + vocab_start.to(torch.int32)
-    pair = torch.cat([shard_max.view(torch.int32), shard_gid], dim=-1)
-    gathered = ag(pair, -1).view(pair.shape[0], tp_size, 2)
-    all_max = gathered[..., 0].view(torch.float32)
-    all_gid = gathered[..., 1]
-    best_rank = torch.argmax(all_max, dim=-1, keepdim=True)
-    return torch.gather(all_gid, -1, best_rank).squeeze(-1)
+    best_gid, _ = _sharded_argmax_and_max(
+        local_scores,
+        vocab_start,
+        tp_size,
+        fast_coll=fast_coll,
+        rank_mask=rank_mask,
+        all_reduce_sum=all_reduce_sum,
+        all_gather=all_gather,
+    )
+    return best_gid
 
 
 def sharded_softmax(
@@ -570,18 +630,23 @@ def sharded_softmax(
     *,
     all_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
     all_gather: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
+    precomputed_global_max: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Exact vocab-parallel softmax over ``f32[B, V_shard]`` logits.
 
-    Uses ``all_gather`` on ``f32[B, 1]`` shard maxima (avoids ``ReduceOp.MAX``)
-    and one ``all_reduce_sum`` on ``f32[B, 1]`` shard normalizers. Padding
-    columns marked ``-inf`` receive exact ``0.0`` probability.
+    Uses ``all_gather`` on ``f32[B, 1]`` shard maxima (or reuses
+    ``precomputed_global_max`` when provided) and one ``all_reduce_sum`` on
+    ``f32[B, 1]`` shard normalizers. Padding columns marked ``-inf`` receive
+    exact ``0.0`` probability.
     """
     ar = _default_tp_all_reduce_sum if all_reduce_sum is None else all_reduce_sum
     ag = _default_tp_all_gather if all_gather is None else all_gather
-    local_max = local_logits_f32.max(dim=-1, keepdim=True).values
-    all_max = ag(local_max, -1)
-    global_max = all_max.max(dim=-1, keepdim=True).values
+    if precomputed_global_max is not None:
+        global_max = precomputed_global_max
+    else:
+        local_max = local_logits_f32.max(dim=-1, keepdim=True).values
+        all_max = ag(local_max, -1)
+        global_max = all_max.max(dim=-1, keepdim=True).values
     safe_gmax = torch.where(
         torch.isfinite(global_max), global_max, torch.zeros_like(global_max)
     )
@@ -719,6 +784,8 @@ def sharded_top_k_top_p_probs(
     apply_topk: bool = True,
     apply_topp: bool = True,
     radix: int | None = None,
+    rank_mask: torch.Tensor | None = None,
+    fast_coll: bool | None = None,
     all_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
     all_gather: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -733,18 +800,27 @@ def sharded_top_k_top_p_probs(
       vocab_start: ``int32`` device scalar holding this rank's starting global
         vocab ID (rank-invariant XLA input).
       tp_size: Tensor-parallel world size.
+      rank_mask: Optional runtime ``bool[1, tp_size, 1]`` mask for this rank
+        enabling masked ``all_reduce_sum`` argmax when ``fast_coll`` is on.
+      fast_coll: Override ``TPU_SHARDED_TOPP_FAST_COLL`` (default env flag).
 
     Returns:
       ``(local_target_probs [B, V_shard] float32, greedy_ids [B] int32)``.
     """
     ar = _default_tp_all_reduce_sum if all_reduce_sum is None else all_reduce_sum
     ag = _default_tp_all_gather if all_gather is None else all_gather
-    greedy_ids = sharded_argmax_with_ids(
-        local_logits, vocab_start, tp_size, all_gather=ag
+    use_fast = _sharded_fast_coll() if fast_coll is None else bool(fast_coll)
+    greedy_ids, global_max_raw = _sharded_argmax_and_max(
+        local_logits,
+        vocab_start,
+        tp_size,
+        fast_coll=use_fast,
+        rank_mask=rank_mask,
+        all_reduce_sum=ar,
+        all_gather=ag,
     )
-    scaled_logits = local_logits.to(torch.float32) / (
-        temperatures.to(torch.float32) + temperature_eps
-    )
+    denom = temperatures.to(torch.float32) + temperature_eps
+    scaled_logits = local_logits.to(torch.float32) / denom
     is_pad = torch.isneginf(scaled_logits)
     masked_logits = scaled_logits
     if apply_topk:
@@ -758,7 +834,13 @@ def sharded_top_k_top_p_probs(
         )
         masked_logits = torch.where(should_apply_topk, topk_masked, masked_logits)
         masked_logits = torch.where(is_pad, scaled_logits, masked_logits)
-    local_probs = sharded_softmax(masked_logits, all_reduce_sum=ar, all_gather=ag)
+    precomputed_gmax = (global_max_raw / denom) if (use_fast and not apply_topk) else None
+    local_probs = sharded_softmax(
+        masked_logits,
+        all_reduce_sum=ar,
+        all_gather=ag,
+        precomputed_global_max=precomputed_gmax,
+    )
     if apply_topp:
         p = top_p.squeeze(-1).to(torch.float32)
         zero_val = torch.zeros_like(local_probs)

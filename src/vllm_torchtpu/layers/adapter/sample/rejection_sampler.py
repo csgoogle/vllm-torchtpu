@@ -161,6 +161,7 @@ class RejectionSampler:
         apply_topp: bool | None = None,
         sharded_vocab_start: torch.Tensor | None = None,
         sharded_tp_size: int = 1,
+        sharded_rank_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self.forward(
             draft_token_ids=draft_token_ids,
@@ -184,6 +185,7 @@ class RejectionSampler:
             apply_topp=apply_topp,
             sharded_vocab_start=sharded_vocab_start,
             sharded_tp_size=sharded_tp_size,
+            sharded_rank_mask=sharded_rank_mask,
         )
 
     def forward(
@@ -209,6 +211,7 @@ class RejectionSampler:
         apply_topp: bool | None = None,
         sharded_vocab_start: torch.Tensor | None = None,
         sharded_tp_size: int = 1,
+        sharded_rank_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Performs rejection sampling for speculative decoding.
 
@@ -309,6 +312,7 @@ class RejectionSampler:
                     eff_topk,
                     eff_topp,
                     use_block,
+                    sharded_rank_mask,
                 )
             if use_block:
                 return _random_rejection_sample_with_segment(
@@ -982,6 +986,8 @@ def sharded_sample_bonus_tokens_impl(
     apply_topp: bool = True,
     *,
     radix: int | None = None,
+    rank_mask: torch.Tensor | None = None,
+    fast_coll: bool | None = None,
     all_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
     all_gather: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
 ) -> torch.Tensor:
@@ -998,6 +1004,8 @@ def sharded_sample_bonus_tokens_impl(
         apply_topk=apply_topk,
         apply_topp=apply_topp,
         radix=radix,
+        rank_mask=rank_mask,
+        fast_coll=fast_coll,
         all_reduce_sum=all_reduce_sum,
         all_gather=all_gather,
     )
@@ -1008,6 +1016,9 @@ def sharded_sample_bonus_tokens_impl(
         local_probs / (exp_noise + tiny),
         vocab_start,
         tp_size,
+        fast_coll=fast_coll,
+        rank_mask=rank_mask,
+        all_reduce_sum=all_reduce_sum,
         all_gather=all_gather,
     )
     is_greedy = temperatures.squeeze(-1) == 0
@@ -1025,6 +1036,7 @@ def sharded_sample_bonus_tokens(
     tp_size: int,
     apply_topk: bool = True,
     apply_topp: bool = True,
+    rank_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return sharded_sample_bonus_tokens_impl(
         local_bonus_logits,
@@ -1036,6 +1048,7 @@ def sharded_sample_bonus_tokens(
         tp_size,
         apply_topk=apply_topk,
         apply_topp=apply_topp,
+        rank_mask=rank_mask,
     )
 
 
@@ -1063,6 +1076,8 @@ def _sharded_random_rejection_sample_with_segment_impl(
     block_verify: bool = False,
     *,
     radix: int | None = None,
+    rank_mask: torch.Tensor | None = None,
+    fast_coll: bool | None = None,
     all_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
     all_gather: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
 ) -> torch.Tensor:
@@ -1096,6 +1111,8 @@ def _sharded_random_rejection_sample_with_segment_impl(
         apply_topk=apply_topk_topp and apply_topk,
         apply_topp=apply_topk_topp and apply_topp,
         radix=radix,
+        rank_mask=rank_mask,
+        fast_coll=fast_coll,
         all_reduce_sum=ar,
         all_gather=ag,
     )
@@ -1242,6 +1259,9 @@ def _sharded_random_rejection_sample_with_segment_impl(
         local_recovered_dist / (exp_noise + tiny),
         vocab_start,
         tp_size,
+        fast_coll=fast_coll,
+        rank_mask=rank_mask,
+        all_reduce_sum=ar,
         all_gather=ag,
     )
     global_m_sum = ar(local_recovered_dist.sum(dim=-1))
@@ -1411,6 +1431,7 @@ def _sharded_random_rejection_sample_with_segment(
     apply_topk: bool = True,
     apply_topp: bool = True,
     block_verify: bool = False,
+    rank_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return _sharded_random_rejection_sample_with_segment_impl(
         draft_token_ids,
@@ -1434,4 +1455,434 @@ def _sharded_random_rejection_sample_with_segment(
         apply_topk=apply_topk,
         apply_topp=apply_topp,
         block_verify=block_verify,
+        rank_mask=rank_mask,
+    )
+
+
+def _sharded_fused_verify_and_bonus_impl(
+    local_logits: torch.Tensor,
+    bonus_logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+    req_temperatures: torch.Tensor,
+    req_top_k: torch.Tensor,
+    req_top_p: torch.Tensor,
+    verify_u: torch.Tensor,
+    vocab_start: torch.Tensor,
+    tp_size: int,
+    apply_topk_topp: bool = True,
+    local_draft_probs: torch.Tensor | None = None,
+    apply_topk: bool = True,
+    apply_topp: bool = True,
+    block_verify: bool = False,
+    *,
+    radix: int | None = None,
+    rank_mask: torch.Tensor | None = None,
+    fast_coll: bool | None = None,
+    all_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    all_gather: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Single-graph vocab-parallel bonus + target top-p + rejection sampling.
+
+    Eliminates:
+      1. Separate ``spec_gather_bonus_and_target_logits`` module launch.
+      2. Separate ``sharded_sample_bonus_tokens`` module & its entire second
+         radix top-p + softmax + argmax collective chain (runs one combined
+         ``sharded_top_k_top_p_probs`` over ``[T + B, V_shard]`` and one
+         combined recovery+bonus ``sharded_argmax_with_ids``).
+      3. Three eager ``params.{temperatures,top_k,top_p}[segment_ids]`` module
+         launches (folded in-graph).
+      4. Multiple ``uniform_`` module launches (slices ``verify_u [2*T + B]``
+         into ``accept_u [T]``, ``recover_u [T, 1]``, ``bonus_u_seed [B, 1]``).
+
+    Bit-identical to running ``sharded_sample_bonus_tokens_impl`` followed by
+    ``_sharded_random_rejection_sample_with_segment_impl`` on the same random
+    draws ``verify_u = cat([accept_u, recover_u[:, 0], bonus_u_seed[:, 0]])``.
+    """
+    ar = _default_tp_all_reduce_sum if all_reduce_sum is None else all_reduce_sum
+    ag = _default_tp_all_gather if all_gather is None else all_gather
+    total_tokens = draft_token_ids.shape[0]
+    batch_size = num_draft_tokens.shape[0]
+    device = draft_token_ids.device
+    v_shard = local_logits.shape[-1]
+
+    local_bonus_logits = torch.index_select(local_logits, 0, bonus_logits_indices)
+    local_target_logits = torch.index_select(local_logits, 0, target_logits_indices)
+
+    safe_seg = segment_ids.to(torch.int64).clamp(min=0, max=max(batch_size - 1, 0))
+    temperatures = req_temperatures[safe_seg]
+    top_k = req_top_k[safe_seg]
+    top_p = req_top_p[safe_seg]
+
+    accept_u = verify_u[:total_tokens]
+    recover_u = verify_u[total_tokens : 2 * total_tokens].unsqueeze(-1)
+    bonus_u_seed = verify_u[2 * total_tokens : 2 * total_tokens + batch_size].unsqueeze(
+        -1
+    )
+
+    draft_token_ids = draft_token_ids.to(torch.int64)
+    valid_draft_token_ids = draft_token_ids >= 0
+    is_greedy = temperatures.squeeze(-1) == 0
+    bonus_is_greedy = req_temperatures.squeeze(-1) == 0
+
+    all_logits = torch.cat([local_target_logits, local_bonus_logits], dim=0)
+    all_temps = torch.cat([temperatures, req_temperatures], dim=0)
+    all_topk = torch.cat([top_k, req_top_k], dim=0)
+    all_topp = torch.cat([top_p, req_top_p], dim=0)
+    all_probs, all_greedy = sharded_top_k_top_p_probs(
+        all_logits,
+        all_temps,
+        all_topk,
+        all_topp,
+        vocab_start,
+        tp_size,
+        temperature_eps=TEMPERATURE_EPS,
+        apply_topk=apply_topk_topp and apply_topk,
+        apply_topp=apply_topk_topp and apply_topp,
+        radix=radix,
+        rank_mask=rank_mask,
+        fast_coll=fast_coll,
+        all_reduce_sum=ar,
+        all_gather=ag,
+    )
+    local_target_probs = all_probs[:total_tokens]
+    local_bonus_probs = all_probs[total_tokens:]
+    target_logits_argmax = all_greedy[:total_tokens]
+    bonus_greedy_ids = all_greedy[total_tokens:]
+
+    v_start_i64 = vocab_start.to(torch.int64)
+    in_shard = (
+        valid_draft_token_ids
+        & (draft_token_ids >= v_start_i64)
+        & (draft_token_ids < v_start_i64 + v_shard)
+    )
+    local_draft_idx = (draft_token_ids - v_start_i64).clamp(0, max(v_shard - 1, 0))
+    zero_tok = torch.zeros(
+        (total_tokens,), dtype=local_target_probs.dtype, device=device
+    )
+    local_p_x = torch.where(
+        in_shard,
+        local_target_probs.gather(-1, local_draft_idx.unsqueeze(-1)).squeeze(-1),
+        zero_tok,
+    )
+    if local_draft_probs is not None:
+        local_draft_probs_f32 = local_draft_probs.to(local_target_probs.dtype)
+        local_q_x = torch.where(
+            in_shard,
+            local_draft_probs_f32.gather(-1, local_draft_idx.unsqueeze(-1)).squeeze(-1),
+            zero_tok,
+        )
+        pq = ar(torch.stack([local_p_x, local_q_x], dim=-1))
+        target_token_probs = pq[:, 0]
+        draft_token_probs = pq[:, 1]
+        random_accept = (draft_token_probs > 0) & (
+            accept_u * draft_token_probs < target_token_probs
+        )
+    else:
+        local_draft_probs_f32 = None
+        target_token_probs = ar(local_p_x)
+        draft_token_probs = zero_tok
+        random_accept = accept_u < target_token_probs
+
+    accepted = (
+        torch.where(
+            is_greedy,
+            draft_token_ids == target_logits_argmax,
+            random_accept,
+        )
+        & valid_draft_token_ids
+    )
+
+    batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
+    match_mask = segment_ids.unsqueeze(0) == batch_indices
+    draft_limits = num_draft_tokens.to(group_indices.dtype).unsqueeze(1)
+    valid_slot_mask = torch.any(
+        match_mask & (group_indices.unsqueeze(0) < draft_limits), dim=0
+    )
+    large_value = total_tokens
+
+    do_block = (
+        block_verify
+        and local_draft_probs_f32 is not None
+        and total_tokens > 0
+        and max_draft_tokens > 0
+    )
+
+    if do_block:
+        assert local_draft_probs_f32 is not None
+        seg_i64 = segment_ids.to(torch.int64)
+        grp_i64 = group_indices.to(torch.int64).clamp(0, max_draft_tokens - 1)
+        blk_seg = torch.where(
+            valid_slot_mask, seg_i64, torch.full_like(seg_i64, batch_size)
+        )
+        blk_grp = torch.where(valid_slot_mask, grp_i64, torch.zeros_like(grp_i64))
+        r_tok = torch.where(
+            valid_draft_token_ids & (draft_token_probs > 0.0),
+            torch.clamp(
+                target_token_probs / draft_token_probs.clamp(min=1e-30),
+                max=1e20,
+            ),
+            torch.zeros_like(target_token_probs),
+        )
+        ratios = torch.ones(
+            (batch_size + 1, max_draft_tokens),
+            dtype=local_target_probs.dtype,
+            device=device,
+        )
+        ratios[blk_seg, blk_grp] = torch.where(
+            valid_slot_mask, r_tok, torch.ones_like(r_tok)
+        )
+        c_cols = [
+            torch.ones(
+                (batch_size + 1,), dtype=local_target_probs.dtype, device=device
+            )
+        ]
+        for pos in range(max_draft_tokens):
+            c_prev = c_cols[-1]
+            c_next = torch.where(
+                c_prev > 0.0,
+                torch.clamp(c_prev * ratios[:, pos], min=0.0, max=1.0),
+                torch.zeros_like(c_prev),
+            )
+            c_cols.append(c_next)
+        c_grid = torch.stack(c_cols, dim=1)
+        c_tok = torch.where(
+            is_greedy | ~valid_slot_mask,
+            torch.ones_like(target_token_probs),
+            c_grid[blk_seg, blk_grp],
+        )
+        local_recovered_dist = torch.where(
+            valid_draft_token_ids.unsqueeze(-1),
+            torch.clamp(
+                c_tok.unsqueeze(-1) * local_target_probs - local_draft_probs_f32,
+                min=0.0,
+            ),
+            local_target_probs,
+        )
+    elif local_draft_probs_f32 is not None:
+        local_recovered_dist = torch.where(
+            valid_draft_token_ids.unsqueeze(-1),
+            torch.clamp(local_target_probs - local_draft_probs_f32, min=0.0),
+            local_target_probs,
+        )
+    else:
+        local_cols = torch.arange(v_shard, dtype=torch.int64, device=device).unsqueeze(
+            0
+        )
+        is_draft_col = in_shard.unsqueeze(-1) & (
+            local_cols == local_draft_idx.unsqueeze(-1)
+        )
+        local_recovered_dist = torch.where(
+            is_draft_col,
+            torch.tensor(0.0, dtype=local_target_probs.dtype, device=device),
+            local_target_probs,
+        )
+
+    tiny = torch.finfo(local_target_probs.dtype).tiny
+    local_recover_u = _stateless_uniform_open_offset(recover_u, v_shard, vocab_start)
+    local_bonus_u = _stateless_uniform_open_offset(bonus_u_seed, v_shard, vocab_start)
+    rec_scores = local_recovered_dist / (-torch.log(local_recover_u) + tiny)
+    bon_scores = local_bonus_probs / (-torch.log(local_bonus_u) + tiny)
+    combined_sampled = sharded_argmax_with_ids(
+        torch.cat([rec_scores, bon_scores], dim=0),
+        vocab_start,
+        tp_size,
+        fast_coll=fast_coll,
+        rank_mask=rank_mask,
+        all_reduce_sum=ar,
+        all_gather=ag,
+    )
+    recovered_token_ids = combined_sampled[:total_tokens]
+    bonus_sampled_ids = combined_sampled[total_tokens:]
+    bonus_token_ids = torch.where(bonus_is_greedy, bonus_greedy_ids, bonus_sampled_ids)
+
+    global_m_sum = ar(local_recovered_dist.sum(dim=-1))
+    has_recovery_mass = global_m_sum > 0.0
+    recovered_token_ids = torch.where(
+        is_greedy | ~has_recovery_mass,
+        target_logits_argmax,
+        recovered_token_ids,
+    )
+
+    if total_tokens > 0:
+        rejection_indices = torch.where(
+            valid_slot_mask & ~accepted,
+            group_indices,
+            torch.tensor(large_value, dtype=torch.int32, device=device),
+        )
+        masked_rejection_indices = torch.where(
+            match_mask,
+            rejection_indices.unsqueeze(0),
+            torch.tensor(large_value, dtype=torch.int32, device=device),
+        )
+        first_rejection_idx_per_segment = torch.min(
+            masked_rejection_indices, dim=1
+        ).values
+        if do_block:
+            m_sum_tok = global_m_sum
+            d_sum_tok = torch.clamp(1.0 - c_tok, min=0.0) + m_sum_tok
+            a_tok = torch.where(
+                d_sum_tok > 0.0,
+                torch.clamp(m_sum_tok / d_sum_tok.clamp(min=tiny), 0.0, 1.0),
+                torch.zeros_like(m_sum_tok),
+            )
+            a_grid = torch.zeros(
+                (batch_size + 1, max_draft_tokens + 1),
+                dtype=local_target_probs.dtype,
+                device=device,
+            )
+            a_grid[blk_seg, blk_grp] = a_tok
+            u_grid = torch.ones(
+                (batch_size + 1, max_draft_tokens),
+                dtype=local_target_probs.dtype,
+                device=device,
+            )
+            u_grid[blk_seg, blk_grp] = accept_u.to(local_target_probs.dtype)
+            pos_j = torch.arange(
+                1, max_draft_tokens + 1, dtype=torch.int32, device=device
+            ).unsqueeze(0)
+            num_draft_i32 = num_draft_tokens.to(torch.int32).unsqueeze(1)
+            in_range = pos_j <= num_draft_i32
+            prob_j = torch.where(
+                pos_j == num_draft_i32,
+                c_grid[:batch_size, 1:],
+                a_grid[:batch_size, 1:],
+            )
+            hit_j = in_range & (u_grid[:batch_size, :] < prob_j)
+            blk_acc_count = (
+                torch.where(hit_j, pos_j, torch.zeros_like(pos_j)).max(dim=1).values
+            )
+            block_first_rej = torch.where(
+                blk_acc_count == num_draft_tokens.to(torch.int32),
+                torch.tensor(large_value, dtype=torch.int32, device=device),
+                blk_acc_count,
+            )
+            greedy_grid = torch.zeros(
+                (batch_size + 1, max_draft_tokens),
+                dtype=torch.bool,
+                device=device,
+            )
+            greedy_grid[blk_seg, blk_grp] = is_greedy & valid_slot_mask
+            req_is_greedy = greedy_grid[:batch_size].any(dim=1)
+            first_rejection_idx_per_segment = torch.where(
+                req_is_greedy,
+                first_rejection_idx_per_segment,
+                block_first_rej,
+            )
+    else:
+        first_rejection_idx_per_segment = torch.full(
+            (batch_size,),
+            large_value,
+            dtype=torch.int32,
+            device=device,
+        )
+
+    if total_tokens > 0:
+        first_rejection_idx_broadcast = first_rejection_idx_per_segment[safe_seg]
+        before_rejection = valid_slot_mask & (
+            group_indices < first_rejection_idx_broadcast
+        )
+        at_rejection = valid_slot_mask & (
+            group_indices == first_rejection_idx_broadcast
+        )
+        main_tokens = torch.where(
+            before_rejection,
+            draft_token_ids.to(torch.int32),
+            torch.where(
+                at_rejection,
+                recovered_token_ids,
+                torch.tensor(PLACEHOLDER_TOKEN_ID, dtype=torch.int32, device=device),
+            ),
+        )
+    else:
+        main_tokens = torch.tensor([], dtype=torch.int32, device=device)
+
+    all_accepted = first_rejection_idx_per_segment == large_value
+    no_draft_tokens = num_draft_tokens == 0
+    should_get_bonus = all_accepted | no_draft_tokens
+
+    selected_tokens = torch.full(
+        (batch_size + 1, max_draft_tokens + 1),
+        PLACEHOLDER_TOKEN_ID,
+        dtype=torch.int32,
+        device=device,
+    )
+
+    segment_ids_i64 = segment_ids.to(torch.int64)
+    group_indices_i64 = group_indices.to(torch.int64)
+    scatter_segment_ids = torch.where(
+        valid_slot_mask,
+        segment_ids_i64,
+        torch.full_like(segment_ids_i64, batch_size),
+    )
+    scatter_group_indices = torch.where(
+        valid_slot_mask, group_indices_i64, torch.zeros_like(group_indices_i64)
+    )
+    selected_tokens[scatter_segment_ids, scatter_group_indices] = main_tokens
+
+    accepted_count = torch.where(
+        all_accepted,
+        num_draft_tokens,
+        first_rejection_idx_per_segment,
+    ).to(torch.int64)
+
+    batch_range = torch.arange(batch_size, dtype=torch.int64, device=device)
+    bonus_token_at_accepted_count = torch.where(
+        should_get_bonus,
+        bonus_token_ids.to(torch.int32),
+        selected_tokens[batch_range, accepted_count],
+    )
+    selected_tokens[batch_range, accepted_count] = bonus_token_at_accepted_count
+
+    return selected_tokens[:batch_size]
+
+
+@helper_compile("sharded_fused_verify_and_bonus")
+def sharded_fused_verify_and_bonus(
+    local_logits: torch.Tensor,
+    bonus_logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+    req_temperatures: torch.Tensor,
+    req_top_k: torch.Tensor,
+    req_top_p: torch.Tensor,
+    verify_u: torch.Tensor,
+    vocab_start: torch.Tensor,
+    tp_size: int,
+    apply_topk_topp: bool = True,
+    local_draft_probs: torch.Tensor | None = None,
+    apply_topk: bool = True,
+    apply_topp: bool = True,
+    block_verify: bool = False,
+    rank_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return _sharded_fused_verify_and_bonus_impl(
+        local_logits,
+        bonus_logits_indices,
+        target_logits_indices,
+        draft_token_ids,
+        num_draft_tokens,
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+        req_temperatures,
+        req_top_k,
+        req_top_p,
+        verify_u,
+        vocab_start,
+        tp_size,
+        apply_topk_topp=apply_topk_topp,
+        local_draft_probs=local_draft_probs,
+        apply_topk=apply_topk,
+        apply_topp=apply_topp,
+        block_verify=block_verify,
+        rank_mask=rank_mask,
     )
