@@ -1302,10 +1302,7 @@ def route_replicated_prefill_experts(
     (``mode="parity"`` or ``R > 2``).
     """
     e_tot = n_prim * ep_size
-    owners_arr = jnp.asarray(
-        build_ergo_replica_owners(e_tot, ep_size, ep_num_replicas),
-        dtype=jnp.int32,
-    )
+    shifts = build_ergo_replica_shifts(e_tot, ep_size, ep_num_replicas)
     valid_in = (topk_ids >= 0) & (topk_ids < e_tot) & (topk_weights != 0)
     safe_ids = jnp.where(valid_in, topk_ids.astype(jnp.int32), jnp.int32(0))
 
@@ -1324,40 +1321,74 @@ def route_replicated_prefill_experts(
     h = h * jnp.uint32(0x7FEB352D)
     h = h ^ (h >> jnp.uint32(15))
 
+    # Per-rank local slot tables ([n_prim * R] — only 32 ints for EP=16 R=2).
+    # Eliminates all [T, K] dynamic table gathers (previously 21.6 ms/step!).
+    my_rank = my_ep_rank.reshape(()).astype(jnp.int32)
+    shifts_flat = jnp.asarray(
+        [shifts[k][j] for k in range(ep_num_replicas) for j in range(n_prim)],
+        dtype=jnp.int32,
+    )
+    j_flat = jnp.asarray(
+        [j for _ in range(ep_num_replicas) for j in range(n_prim)],
+        dtype=jnp.int32,
+    )
+    k_flat = jnp.asarray(
+        [k for k in range(ep_num_replicas) for _ in range(n_prim)],
+        dtype=jnp.int32,
+    )
+    g_s = ((my_rank + ep_size - shifts_flat) % ep_size) * n_prim + j_flat
+
     if ep_num_replicas == 2 and mode == "load":
-        # Integer-only int32 fixed-point 8-iter damped diffusion (f1_q in [0, 256]):
-        # bit-identical across all EP ranks by construction (zero FP rounding risk).
-        o0 = owners_arr[:, 0]
-        o1 = owners_arr[:, 1]
-        f1_q = jnp.where(is_hot, jnp.int32(128), jnp.int32(0))
+        # Integer-only int32 fixed-point 8-iter damped diffusion using static
+        # per-column rolls (zero scatters, zero gathers, bit-identical across
+        # all EP ranks by construction).
+        shift1 = shifts[1]
+        cnt_2d = cnt.reshape(ep_size, n_prim)
+        is_hot_2d = is_hot.reshape(ep_size, n_prim)
+        f1_q = jnp.where(is_hot_2d, jnp.int32(128), jnp.int32(0))
         for _ in range(8):
-            loads_q = (
-                jnp.zeros((ep_size,), dtype=jnp.int32)
-                .at[o0]
-                .add(cnt * (jnp.int32(256) - f1_q))
-                .at[o1]
-                .add(cnt * f1_q)
+            loads0 = jnp.sum(cnt_2d * (jnp.int32(256) - f1_q), axis=1)
+            x1 = cnt_2d * f1_q
+            x1_rolled = jnp.stack(
+                [jnp.roll(x1[:, j], shift1[j]) for j in range(n_prim)],
+                axis=1,
             )
-            l0 = loads_q[o0] >> jnp.int32(8)
-            l1 = loads_q[o1] >> jnp.int32(8)
+            loads_q = loads0 + jnp.sum(x1_rolled, axis=1)
+            loads_s = loads_q >> jnp.int32(8)
+            l0 = loads_s[:, None]
+            l1 = jnp.stack(
+                [jnp.roll(loads_s, -shift1[j]) for j in range(n_prim)],
+                axis=1,
+            )
             num = (l0 - l1) * jnp.int32(205)  # 205/256 ~= 0.80 damping step
             den = l0 + l1 + jnp.int32(1)
             step = jnp.where(num >= 0, num // den, -((-num) // den))
             f1_q = jnp.where(
-                is_hot,
+                is_hot_2d,
                 jnp.clip(f1_q + step, jnp.int32(0), jnp.int32(256)),
                 jnp.int32(0),
             )
+        f1_q_flat = f1_q.reshape(e_tot)
+        # Gather only 32 local thresholds (never [T, K]!).
+        thresh_s = f1_q_flat[g_s]
         u256 = (h & jnp.uint32(255)).astype(jnp.int32)
-        rep_k = jnp.where(u256 < f1_q[safe_ids], jnp.int32(1), jnp.int32(0))
+        slot_ok = jnp.where(
+            k_flat[None, None, :] == jnp.int32(1),
+            u256[:, :, None] < thresh_s[None, None, :],
+            u256[:, :, None] >= thresh_s[None, None, :],
+        )
     else:
+        is_hot_s = is_hot[g_s]
         u_rep = (h % jnp.uint32(ep_num_replicas)).astype(jnp.int32)
-        rep_k = jnp.where(is_hot[safe_ids], u_rep, jnp.int32(0))
+        target_k = jnp.where(is_hot_s[None, None, :], u_rep[:, :, None], jnp.int32(0))
+        slot_ok = k_flat[None, None, :] == target_k
 
-    assigned_owner = owners_arr[safe_ids, rep_k]
-    my_rank = my_ep_rank.reshape(()).astype(jnp.int32)
-    keep = valid_in & (assigned_owner == my_rank)
-    local_slot = rep_k * jnp.int32(n_prim) + (safe_ids % jnp.int32(n_prim))
+    # Local-only [T, K, E_local] fused VMEM match (at most 1 True per (t, k)
+    # because all E_local slots hold distinct global experts).
+    match = safe_ids[:, :, None] == g_s[None, None, :]
+    slot_keep = match & slot_ok
+    keep = valid_in & jnp.any(slot_keep, axis=-1)
+    local_slot = jnp.argmax(slot_keep, axis=-1).astype(jnp.int32)
     out_ids = jnp.where(keep, local_slot, jnp.full_like(local_slot, -1))
     out_weights = jnp.where(keep, topk_weights, jnp.zeros_like(topk_weights))
     return out_ids, out_weights
