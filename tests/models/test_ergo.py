@@ -5536,3 +5536,156 @@ def test_ergo_sp_overlap_shared_gather_barriers_and_parity(monkeypatch) -> None:
     )
     np.testing.assert_array_equal(np.asarray(got_out), np.asarray(ref_out))
     np.testing.assert_array_equal(np.asarray(got_ov), np.asarray(ov_j))
+
+
+def test_ergo_sp_async_scale_ag_ordering_and_parity(monkeypatch) -> None:
+    """ERGO_SP_ASYNC_SCALE_AG=1 launches scale all-gather before hierag_tc with identical result."""
+    torch = pytest.importorskip("torch")
+    from vllm_torchtpu.models.ergo import model as ergo_model
+
+    calls: list[str] = []
+
+    class _FakeHierAG:
+        armed = True
+
+        def __call__(self, x):
+            calls.append("hierag_tc")
+            return torch.cat([x, x], dim=0)
+
+    monkeypatch.setattr(
+        ergo_model.fp8_linear_op,
+        "quantize_fp8_activations",
+        lambda x: (x.to(torch.float32) * 2.0, x.mean(dim=-1, keepdim=True)),
+    )
+    monkeypatch.setattr(
+        ergo_model.dense_sequence_parallel,
+        "all_gather_tokens",
+        lambda s, n: (calls.append("scale_ag"), torch.cat([s, s], dim=0)[:n])[1],
+    )
+    monkeypatch.setattr(
+        ergo_model.dense_sequence_parallel,
+        "apply_prequantized_fp8_linear",
+        lambda lin, xq, xs: xq * xs,
+    )
+
+    x_shard = torch.randn(4, 8, dtype=torch.float32)
+    hierag = _FakeHierAG()
+
+    calls.clear()
+    out_sync = ergo_model._sp_quantize_all_gather_linear(
+        torch.nn.Identity(), x_shard, 8, hierag, async_scale_ag=False
+    )
+    assert calls == ["hierag_tc", "scale_ag"]
+
+    calls.clear()
+    out_async = ergo_model._sp_quantize_all_gather_linear(
+        torch.nn.Identity(), x_shard, 8, hierag, async_scale_ag=True
+    )
+    assert calls == ["scale_ag", "hierag_tc"]
+    assert torch.equal(out_async, out_sync)
+
+
+def test_ergo_sp_sharded_router_and_embed_rs_parity(monkeypatch) -> None:
+    """P-M3 sharded router and R-9 embed reduce-scatter match baseline across TP ranks."""
+    torch = pytest.importorskip("torch")
+    from vllm_torchtpu.models.ergo import model as ergo_model
+
+    # 1. P-M3: ERGO_SP_SHARDED_ROUTER runs route() on [T/TP, H] and gathers [T, K].
+    tp_size = 4
+    t_total, h, k = 16, 8, 2
+    t_sp = t_total // tp_size
+    x_full_gt = torch.randn(t_total, h, dtype=torch.bfloat16)
+    w_gate = torch.randn(h, 6, dtype=torch.float32)
+
+    def _route_fn(x):
+        logits = x.float() @ w_gate
+        vals, idx = torch.topk(torch.sigmoid(logits), k=k, dim=-1)
+        return vals / vals.sum(dim=-1, keepdim=True), idx.to(torch.int32)
+
+    ref_w, ref_i = _route_fn(x_full_gt)
+    # Simulate sharded route on each TP rank and all-gather across TP.
+    sp_w_list, sp_i_list = [], []
+    for r in range(tp_size):
+        ws, is_ = _route_fn(x_full_gt[r * t_sp : (r + 1) * t_sp])
+        sp_w_list.append(ws)
+        sp_i_list.append(is_)
+    assert torch.equal(torch.cat(sp_w_list, dim=0), ref_w)
+    assert torch.equal(torch.cat(sp_i_list, dim=0), ref_i)
+
+    # 2. R-9: ERGO_SP_EMBED_RS (fp32 = 0-ULP exact, bf16 = exact bf16 RS).
+    vocab_size = 32
+    shard_vocab = vocab_size // tp_size
+    full_table = torch.randn(vocab_size, h, dtype=torch.float32)
+    ids = torch.randint(0, vocab_size, (t_total,), dtype=torch.int64)
+    ref_full_emb = full_table[ids]
+
+    def _local_shard_emb(rank: int) -> torch.Tensor:
+        s0, s1 = rank * shard_vocab, (rank + 1) * shard_vocab
+        mask = (ids < s0) | (ids >= s1)
+        local_idx = torch.where(mask, torch.zeros_like(ids), ids - s0)
+        out = full_table[s0:s1][local_idx]
+        return out.masked_fill(mask.unsqueeze(-1), 0.0)
+
+    partials = [_local_shard_emb(r) for r in range(tp_size)]
+    # FP32 reduce-scatter matches FP32 all-reduce + slice_token_shard bit-for-bit.
+    rs_fp32_sum = torch.stack(partials, dim=0).sum(dim=0)
+    for r in range(tp_size):
+        got_shard = rs_fp32_sum[r * t_sp : (r + 1) * t_sp]
+        ref_shard = ref_full_emb[r * t_sp : (r + 1) * t_sp]
+        assert torch.equal(got_shard, ref_shard)
+    # BF16 reduce-scatter stays within 1 BF16 ULP of FP32 embedding (only 1 non-zero rank/row).
+    rs_bf16_sum = torch.stack([p.to(torch.bfloat16) for p in partials], dim=0).sum(dim=0).float()
+    assert torch.equal(rs_bf16_sum, ref_full_emb.to(torch.bfloat16).float())
+
+    # 3. Direct call test of ErgoModel._embed_input_ids_sp_rs (fp32 & bf16 modes).
+    class _FakeQM:
+        def embedding(self, layer, idx):
+            return layer.weight[idx]
+
+    class _FakeEmbed(torch.nn.Module):
+        def __init__(self, w, s0, s1):
+            super().__init__()
+            self.weight = torch.nn.Parameter(w, requires_grad=False)
+            self.quant_method = _FakeQM()
+            self.shard_indices = SimpleNamespace(
+                org_vocab_start_index=s0,
+                org_vocab_end_index=s1,
+                num_org_vocab_padding=0,
+                added_vocab_start_index=vocab_size,
+                added_vocab_end_index=vocab_size,
+            )
+
+    class _FakeModel:
+        dtype = torch.bfloat16
+        sp_hierrs_tc = None
+
+        def __init__(self, embed, mode):
+            self.embed_tokens = embed
+            self._sp_embed_rs_mode = mode
+
+        _embed_input_ids_sp_rs = ergo_model.ErgoModel._embed_input_ids_sp_rs
+
+    monkeypatch.setattr(
+        ergo_model,
+        "get_masked_input_and_mask",
+        lambda inp, s0, s1, pad, a0, a1: (
+            torch.where((inp < s0) | (inp >= s1), torch.zeros_like(inp), inp - s0),
+            (inp < s0) | (inp >= s1),
+        ),
+    )
+    # Simulate rank 0 slice of reduce-scatter across ranks (single-rank stub sums identity).
+    seen_dtypes: list[torch.dtype] = []
+
+    def _fake_rs(t, dim):
+        assert dim == 0
+        seen_dtypes.append(t.dtype)
+        return t[:t_sp]
+
+    monkeypatch.setattr(ergo_model, "tensor_model_parallel_reduce_scatter", _fake_rs)
+    embed0 = _FakeEmbed(full_table[:shard_vocab], 0, shard_vocab)
+    out_fp32 = _FakeModel(embed0, "fp32")._embed_input_ids_sp_rs(ids)
+    out_bf16 = _FakeModel(embed0, "bf16")._embed_input_ids_sp_rs(ids)
+    assert seen_dtypes == [torch.float32, torch.bfloat16]
+    assert out_fp32.dtype == torch.float32 and out_bf16.dtype == torch.float32
+    assert torch.equal(out_fp32, partials[0][:t_sp])
+    assert torch.equal(out_bf16, partials[0][:t_sp].to(torch.bfloat16).float())

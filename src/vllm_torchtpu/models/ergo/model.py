@@ -67,6 +67,7 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
+    get_masked_input_and_mask,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import (
@@ -168,13 +169,23 @@ def _sp_quantize_all_gather_linear(
     x_shard: torch.Tensor,
     num_tokens: int | torch.SymInt,
     sp_hierag_tc: ErgoSPHierAllGather | None,
+    *,
+    async_scale_ag: bool = False,
 ) -> torch.Tensor:
     if sp_hierag_tc is not None and sp_hierag_tc.armed:
         x_q_shard, x_scale_shard = fp8_linear_op.quantize_fp8_activations(x_shard)
-        x_q_full = sp_hierag_tc(x_q_shard).narrow(0, 0, num_tokens)
-        x_scale_full = dense_sequence_parallel.all_gather_tokens(
-            x_scale_shard, num_tokens
-        )
+        if async_scale_ag:
+            # Launch the 1 KB scale all-gather before synchronous TC
+            # hier_ag_stream16_u8_r32 so XLA overlaps it with the TC AG.
+            x_scale_full = dense_sequence_parallel.all_gather_tokens(
+                x_scale_shard, num_tokens
+            )
+            x_q_full = sp_hierag_tc(x_q_shard).narrow(0, 0, num_tokens)
+        else:
+            x_q_full = sp_hierag_tc(x_q_shard).narrow(0, 0, num_tokens)
+            x_scale_full = dense_sequence_parallel.all_gather_tokens(
+                x_scale_shard, num_tokens
+            )
         return dense_sequence_parallel.apply_prequantized_fp8_linear(
             linear, x_q_full, x_scale_full
         )
@@ -248,6 +259,7 @@ class ErgoAttention(nn.Module):
         self._sp_hierag_tc = (
             sp_hierag_tc if sp_hierag_tc is not None and sp_hierag_tc.armed else None
         )
+        self._sp_async_scale_ag = _env_bool("ERGO_SP_ASYNC_SCALE_AG", False)
         is_local = config.is_local_layer(layer_id)
         self.wqkv = QKVParallelLinear(
             config.hidden_size,
@@ -301,7 +313,11 @@ class ErgoAttention(nn.Module):
     ) -> torch.Tensor:
         if sp_fp8_ag:
             qkv = _sp_quantize_all_gather_linear(
-                self.wqkv, x.contiguous(), num_tokens, getattr(self, "_sp_hierag_tc", None)
+                self.wqkv,
+                x.contiguous(),
+                num_tokens,
+                getattr(self, "_sp_hierag_tc", None),
+                async_scale_ag=getattr(self, "_sp_async_scale_ag", False),
             )
         else:
             qkv, _ = self.wqkv(x)
@@ -354,6 +370,7 @@ class ErgoMLP(nn.Module):
         self._sp_hierag_tc = (
             sp_hierag_tc if sp_hierag_tc is not None and sp_hierag_tc.armed else None
         )
+        self._sp_async_scale_ag = _env_bool("ERGO_SP_ASYNC_SCALE_AG", False)
         self.up = ColumnParallelLinear(
             config.hidden_size,
             config.first_dense_intermediate_size,
@@ -380,7 +397,11 @@ class ErgoMLP(nn.Module):
     ) -> torch.Tensor:
         if sp_fp8_ag:
             up = _sp_quantize_all_gather_linear(
-                self.up, x.contiguous(), num_tokens, getattr(self, "_sp_hierag_tc", None)
+                self.up,
+                x.contiguous(),
+                num_tokens,
+                getattr(self, "_sp_hierag_tc", None),
+                async_scale_ag=getattr(self, "_sp_async_scale_ag", False),
             )
         else:
             up, _ = self.up(x)
@@ -799,6 +820,7 @@ class ErgoMoE(nn.Module):
         self._sp_overlap_shared_gather = _env_bool(
             "ERGO_SP_OVERLAP_SHARED_GATHER", False
         )
+        self._sp_sharded_router = _env_bool("ERGO_SP_SHARDED_ROUTER", False)
         self._hist_log_dir = os.environ.get("ERGO_LOG_EXPERT_HIST_DIR", "").strip()
         if self._hist_log_dir:
             self.register_buffer(
@@ -1210,10 +1232,24 @@ class ErgoMoE(nn.Module):
         routed MoE compute, and shards sandwich norms across TP ranks.
         """
         if self._ep_ragged_a2a is None:
-            x_full = _sp_all_gather(
-                x_sp, num_tokens, getattr(self, "_sp_hierag_tc", None)
-            )
-            weights_full, ids_full = self.route(x_full)
+            if getattr(self, "_sp_sharded_router", False):
+                # P-M3: run gate + sigmoid + topk on [T/TP, H] (16x smaller)
+                # and gather the 64 KB [T, K] routing outputs alongside x_full.
+                weights_sp, ids_sp = self.route(x_sp)
+                x_full = _sp_all_gather(
+                    x_sp, num_tokens, getattr(self, "_sp_hierag_tc", None)
+                )
+                weights_full = dense_sequence_parallel.all_gather_tokens(
+                    weights_sp.contiguous(), num_tokens
+                )
+                ids_full = dense_sequence_parallel.all_gather_tokens(
+                    ids_sp.contiguous(), num_tokens
+                )
+            else:
+                x_full = _sp_all_gather(
+                    x_sp, num_tokens, getattr(self, "_sp_hierag_tc", None)
+                )
+                weights_full, ids_full = self.route(x_full)
             if self.skip_padded_tokens:
                 ids_full, weights_full = token_padding.zero_routing_weights_for_padding(
                     ids_full, weights_full, is_local_tensor=True
@@ -1593,6 +1629,13 @@ class ErgoModel(nn.Module, EagleModelMixin):
             and self._tp_size > 1
             and sp_capable_moe
         )
+        _sp_embed_rs_raw = os.environ.get("ERGO_SP_EMBED_RS", "0").strip().lower()
+        if _sp_embed_rs_raw in ("", "0", "false", "no", "off"):
+            self._sp_embed_rs_mode = "off"
+        elif _sp_embed_rs_raw in ("fp32", "float32", "f32"):
+            self._sp_embed_rs_mode = "fp32"
+        else:
+            self._sp_embed_rs_mode = "bf16"
         self._sp_min_tokens_per_rank = int(
             os.environ.get("ERGO_SP_RESIDUAL_MIN_PER_RANK", "128")
         )
@@ -1680,6 +1723,34 @@ class ErgoModel(nn.Module, EagleModelMixin):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def _embed_input_ids_sp_rs(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Vocab-parallel embedding with reduce-scatter directly to SP shard.
+
+        Replaces the 134 MB FP32 TP all-reduce + ``slice_token_shard`` on SP
+        prefill buckets with a 33.5 MB BF16 (``ERGO_SP_EMBED_RS=bf16``) or
+        67 MB FP32 (``ERGO_SP_EMBED_RS=fp32``) reduce-scatter while lifting the
+        exact same ``embed_tokens`` shard-bound buffers as ``patched_forward``.
+        """
+        embed = self.embed_tokens
+        si = embed.shard_indices
+        masked_input, input_mask = get_masked_input_and_mask(
+            input_ids,
+            getattr(embed, "org_vocab_start_index", si.org_vocab_start_index),
+            getattr(embed, "org_vocab_end_index", si.org_vocab_end_index),
+            getattr(embed, "num_org_vocab_padding", si.num_org_vocab_padding),
+            getattr(embed, "added_vocab_start_index", si.added_vocab_start_index),
+            getattr(embed, "added_vocab_end_index", si.added_vocab_end_index),
+        )
+        local_emb = embed.quant_method.embedding(embed, masked_input.long())
+        local_emb = local_emb.masked_fill(input_mask.unsqueeze(-1), 0)
+        if self._sp_embed_rs_mode == "bf16":
+            return _sp_reduce_scatter(
+                local_emb.to(self.dtype), getattr(self, "sp_hierrs_tc", None)
+            ).float()
+        return tensor_model_parallel_reduce_scatter(
+            local_emb.contiguous(), 0
+        ).float()
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -1687,14 +1758,8 @@ class ErgoModel(nn.Module, EagleModelMixin):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-        if inputs_embeds is None:
-            assert input_ids is not None
-            inputs_embeds = self.embed_input_ids(input_ids)
         num_tokens = positions.shape[-1]
         if self._sp_residual_enabled:
-            # Unify inputs_embeds.shape[0] with num_tokens across BOTH SP and
-            # non-SP shape_variants traces so their FX input signatures match.
-            torch._check(inputs_embeds.shape[0] == num_tokens)
             sp_active = (
                 shape_variants.can_branch_on_token_count()
                 and num_tokens >= self._sp_min_tokens
@@ -1702,10 +1767,20 @@ class ErgoModel(nn.Module, EagleModelMixin):
             )
         else:
             sp_active = False
-        if sp_active:
-            residual = dense_sequence_parallel.slice_token_shard(
-                inputs_embeds.float(), num_tokens, self._tp_rank_buf, self._tp_size
-            )
+        use_embed_rs = (
+            sp_active
+            and inputs_embeds is None
+            and getattr(self, "_sp_embed_rs_mode", "off") != "off"
+            and self._tp_size > 1
+            and not getattr(self.embed_tokens, "_tpu_dp_vocab", False)
+        )
+        if use_embed_rs:
+            assert input_ids is not None
+            torch._check(input_ids.shape[0] == num_tokens)
+            residual = self._embed_input_ids_sp_rs(input_ids)
+            # Keep _tp_rank_buf at the identical FX placeholder position as the
+            # non-SP trace (zero runtime cost: XLA simplifies * 0.0 away).
+            residual = residual + (self._tp_rank_buf.float() * 0.0)
             hidden_sp = self.layers[0].attention_norm(residual, out_dtype=self.dtype)
             hidden_states = (
                 hidden_sp
@@ -1715,14 +1790,36 @@ class ErgoModel(nn.Module, EagleModelMixin):
                 )
             )
         else:
-            residual = inputs_embeds.float()
+            if inputs_embeds is None:
+                assert input_ids is not None
+                inputs_embeds = self.embed_input_ids(input_ids)
             if self._sp_residual_enabled:
-                # Keep _tp_rank_buf at the identical FX placeholder position as
-                # the SP trace (zero runtime cost: XLA simplifies * 0.0 away).
-                residual = residual + (self._tp_rank_buf.float() * 0.0)
-            hidden_states = self.layers[0].attention_norm(
-                residual, out_dtype=self.dtype
-            )
+                # Unify inputs_embeds.shape[0] with num_tokens across BOTH SP and
+                # non-SP shape_variants traces so their FX input signatures match.
+                torch._check(inputs_embeds.shape[0] == num_tokens)
+            if sp_active:
+                residual = dense_sequence_parallel.slice_token_shard(
+                    inputs_embeds.float(), num_tokens, self._tp_rank_buf, self._tp_size
+                )
+                hidden_sp = self.layers[0].attention_norm(
+                    residual, out_dtype=self.dtype
+                )
+                hidden_states = (
+                    hidden_sp
+                    if self._sp_fp8_attn_ag
+                    else _sp_all_gather(
+                        hidden_sp, num_tokens, getattr(self, "sp_hierag_tc", None)
+                    )
+                )
+            else:
+                residual = inputs_embeds.float()
+                if self._sp_residual_enabled:
+                    # Keep _tp_rank_buf at the identical FX placeholder position as
+                    # the SP trace (zero runtime cost: XLA simplifies * 0.0 away).
+                    residual = residual + (self._tp_rank_buf.float() * 0.0)
+                hidden_states = self.layers[0].attention_norm(
+                    residual, out_dtype=self.dtype
+                )
         aux_hidden_states: list[torch.Tensor] = []
         num_layers = len(self.layers)
         for layer_id, layer in enumerate(self.layers):
