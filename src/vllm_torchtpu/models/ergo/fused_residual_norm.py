@@ -174,22 +174,23 @@ def register_fused_residual_norm_ops(eps: float) -> bool:
     plain_op.register_fake(_fake)
     shared_op = pallas.jax_op("pallas::ergo_fused_residual_norm_shared", _with_shared)
     shared_op.register_fake(_fake)
-    _ops.update(eps=eps_f, plain=plain_op, shared=shared_op)
+    _ops.update(eps=eps_f, bf16=torch.bfloat16, plain=plain_op, shared=shared_op)
     return True
 
 
 def can_use_fused_residual_norm(branch: Any, eps: float) -> bool:
-    """Runtime gate for ``ergo_residual_norm``'s fused path."""
-    import torch
+    """Runtime gate for ``ergo_residual_norm``'s fused path.
 
+    Traced inside the compiled forward, so it reads no environment and imports
+    nothing: the ops exist only if the flag was on at layer init, and the
+    default (flag off) returns at the first check.
+    """
     return (
         bool(_ops)
         and _ops["eps"] == float(eps)
-        and fused_residual_norm_enabled()
         and branch.device.type == "tpu"
         and branch.ndim == 2
-        and branch.dtype == torch.bfloat16
-        and isinstance(branch.shape[-1], int)
+        and branch.dtype == _ops["bf16"]
         and branch.shape[-1] % 128 == 0
     )
 

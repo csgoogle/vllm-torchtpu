@@ -136,9 +136,9 @@ def test_fused_residual_norm_torch_tpu_matches_reference(monkeypatch, rows, shar
     ss = ws[4] if shared else None
     args = (b, r, ws[0], ws[1], ws[2], ws[3], _EPS)
 
-    monkeypatch.setenv(_ENV, "0")
-    ref = layers.ergo_residual_norm(*args, shared=s, shared_scale=ss)
-    monkeypatch.setenv(_ENV, "1")
+    with monkeypatch.context() as m:
+        m.setattr(frn, "_ops", {})  # PyTorch reference path
+        ref = layers.ergo_residual_norm(*args, shared=s, shared_scale=ss)
     assert frn.register_fused_residual_norm_ops(_EPS)
     assert frn.can_use_fused_residual_norm(b, _EPS)
     got = layers.ergo_residual_norm(*args, shared=s, shared_scale=ss)
