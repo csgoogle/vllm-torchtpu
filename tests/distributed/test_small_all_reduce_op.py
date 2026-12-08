@@ -281,3 +281,14 @@ def test_small_all_reduce_forms_interpret(cores, forms, rows):
     lines = [json.loads(s) for s in proc.stdout.splitlines() if s.startswith("{")]
     assert len(lines) == len(forms.split(",")) * len(rows.split(","))
     assert all(r["ok"] and r["det"] and r["same_all_cores"] for r in lines)
+
+
+def test_no_bounds_checks_flag_default_off(monkeypatch):
+    from vllm_torchtpu.distributed.small_collectives import common
+
+    monkeypatch.delenv("TPU_SMALL_COLLECTIVES_NO_BOUNDS_CHECK", raising=False)
+    assert common._no_bounds_checks() is False
+    monkeypatch.setenv("TPU_SMALL_COLLECTIVES_NO_BOUNDS_CHECK", "1")
+    assert common._no_bounds_checks() is True
+    monkeypatch.setenv("TPU_SMALL_COLLECTIVES_NO_BOUNDS_CHECK", "0")
+    assert common._no_bounds_checks() is False

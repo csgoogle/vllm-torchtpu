@@ -14,6 +14,8 @@
 """Shared ring topology, barrier semaphore, and VMEM scratch utilities for small collectives.
 """
 
+import os
+
 import jax
 import jax.numpy as jnp
 from jax import lax
@@ -22,6 +24,18 @@ from jax.experimental.pallas import tpu as pltpu
 
 LANES = 128
 MESH = pl.DeviceIdType.MESH
+
+
+def _no_bounds_checks() -> bool:
+    """Opt-in TPU_SMALL_COLLECTIVES_NO_BOUNDS_CHECK (default off, trace time).
+
+    Compiles the small-collective kernels with ``disable_bounds_checks=True``
+    (as fused_moe_gmm and batched_rpa already do), dropping the dynamic
+    SMEM/DMA index trap code. Indexing is unchanged, so outputs are identical.
+    """
+    return os.environ.get(
+        "TPU_SMALL_COLLECTIVES_NO_BOUNDS_CHECK", "0"
+    ).strip().lower() in ("1", "true", "yes")
 
 
 def peer(j, axis, dict_ids):
@@ -100,6 +114,9 @@ def call(kernel, x, out_rows, rank, scratch, collective_id, name):
         out_shape=jax.ShapeDtypeStruct((out_rows, x.shape[1]), x.dtype),
         in_specs=[*rank_specs, pl.BlockSpec()],
         scratch_shapes=scratch,
-        compiler_params=pltpu.CompilerParams(collective_id=collective_id),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=collective_id,
+            **({"disable_bounds_checks": True} if _no_bounds_checks() else {}),
+        ),
         name=name,
     )(*args)
