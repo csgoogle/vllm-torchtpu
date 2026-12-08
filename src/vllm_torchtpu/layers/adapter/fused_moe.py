@@ -43,7 +43,8 @@ logger = init_logger(__name__)
 
 _kernel_instance_counter = 0
 _fused_moe_kernel_cache: dict[
-    tuple[int, str, bool, Any, bool, bool, bool, bool, bool, float, int, int], Callable
+    tuple[int, str, bool, Any, bool, bool, bool, bool, bool, float, int, int, bool],
+    Callable,
 ] = {}
 _load_kmajor_fp4_op = None
 _requant_kmajor_fp4_ops: dict[int, Callable] = {}
@@ -259,6 +260,7 @@ def _build_fused_moe_custom_op(
     expert_output_norm_eps: float = 1e-12,
     ep_num_replicas: int = 1,
     ep_size: int = 1,
+    has_overlap_tensor: bool = False,
 ) -> Callable:
     kernel_instance_id = _allocate_kernel_instance_id()
     op_name = f"pallas::fused_moe_kernel_{kernel_instance_id}"
@@ -297,8 +299,12 @@ def _build_fused_moe_custom_op(
     def _fake_fused_moe(hidden_states, *args, **kwargs):
         if return_rows:
             num_tokens, hidden_size = hidden_states.shape
-            return hidden_states.new_empty((num_tokens, topk, hidden_size))
-        return torch.empty_like(hidden_states)
+            out = hidden_states.new_empty((num_tokens, topk, hidden_size))
+        else:
+            out = torch.empty_like(hidden_states)
+        if has_overlap_tensor:
+            return out, torch.empty_like(args[-1])
+        return out
 
     fused_moe_kernel_impl.register_fake(_fake_fused_moe)
     return fused_moe_kernel_impl
@@ -318,9 +324,11 @@ def _get_fused_moe_custom_op(
     expert_output_norm_eps: float = 1e-12,
     ep_num_replicas: int = 1,
     ep_size: int = 1,
+    has_overlap_tensor: bool = False,
 ) -> Callable:
     # A custom op is always called with the same operands, so variants that
-    # take ``row_info`` or ``expert_output_norm_scale`` are separate ops.
+    # take ``row_info``, ``expert_output_norm_scale``, or ``overlap_tensor``
+    # are separate ops.
     cache_key = (
         topk,
         activation,
@@ -334,6 +342,7 @@ def _get_fused_moe_custom_op(
         float(expert_output_norm_eps) if has_expert_output_norm else 0.0,
         int(ep_num_replicas),
         int(ep_size) if ep_num_replicas > 1 else 1,
+        has_overlap_tensor,
     )
     kernel = _fused_moe_kernel_cache.get(cache_key)
     if kernel is None:
@@ -348,6 +357,7 @@ def _get_fused_moe_custom_op(
             expert_output_norm_eps=expert_output_norm_eps,
             ep_num_replicas=int(ep_num_replicas),
             ep_size=int(ep_size) if ep_num_replicas > 1 else 1,
+            has_overlap_tensor=has_overlap_tensor,
         )
         _fused_moe_kernel_cache[cache_key] = kernel
     return kernel
@@ -367,6 +377,7 @@ def prebuild_fused_moe_kernel(
     expert_output_norm_eps: float = 1e-12,
     ep_num_replicas: int = 1,
     ep_size: int = 1,
+    has_overlap_tensor: bool = False,
 ) -> None:
     """Prebuild and cache fused MoE custom op outside compile-time tracing.
 
@@ -388,6 +399,7 @@ def prebuild_fused_moe_kernel(
         expert_output_norm_eps=expert_output_norm_eps,
         ep_num_replicas=ep_num_replicas,
         ep_size=ep_size,
+        has_overlap_tensor=has_overlap_tensor,
     )
 
 
@@ -413,7 +425,8 @@ def fused_moe_gmm(
     expert_output_norm_eps: float = 1e-12,
     ep_num_replicas: int = 1,
     ep_size: int = 1,
-) -> torch.Tensor:
+    overlap_tensor: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Fused MoE forward pass with precomputed routing.
 
     With ``skip_padded_tokens`` and a ``row_info`` tensor (1-element int32,
@@ -453,6 +466,7 @@ def fused_moe_gmm(
         expert_output_norm_eps=expert_output_norm_eps,
         ep_num_replicas=ep_num_replicas,
         ep_size=ep_size,
+        has_overlap_tensor=overlap_tensor is not None,
     )
     if experts_start is None:
         # The compiled program for use_ep=False never reads this operand
@@ -460,7 +474,9 @@ def fused_moe_gmm(
         # still needs a concrete tensor to call with a fixed arity.
         experts_start = torch.zeros((), dtype=torch.int32, device=hidden_states.device)
     extra_args: tuple[torch.Tensor | None, ...]
-    if expert_output_norm_scale is not None:
+    if overlap_tensor is not None:
+        extra_args = (row_info, expert_output_norm_scale, overlap_tensor)
+    elif expert_output_norm_scale is not None:
         extra_args = (row_info, expert_output_norm_scale)
     elif row_info is not None:
         extra_args = (row_info,)

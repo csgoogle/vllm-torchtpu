@@ -5408,3 +5408,131 @@ def test_ergo_r2_prefill_balance_smem_bit_exact_and_hlo_reduction(monkeypatch) -
     assert "gmm_v2" in hlo_smem
     assert "all-gather" not in hlo_smem and "all-reduce" not in hlo_smem
     assert len(hlo_base.splitlines()) - len(hlo_smem.splitlines()) > 400
+
+
+def test_ergo_sp_overlap_shared_gather_barriers_and_parity(monkeypatch) -> None:
+    """P-M2 overlap_tensor threads 0-ULP bit-exact outputs through dual XLA
+    optimization_barriers (after ragged_gather and after expert_major_rms_norm)."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    np = pytest.importorskip("numpy")
+    from jax.sharding import AbstractDevice, AbstractMesh, AxisType, use_abstract_mesh
+
+    import vllm_torchtpu.layers.core.fused_moe_gmm as fm
+    from vllm_torchtpu.layers.core.fused_moe_gmm import fused_moe_func
+
+    # 1. TPU7x HLO lowering verifies BOTH optimization_barrier fences exist
+    #    at the exact boundaries (after sc_ragged_gather_v2, before gmm_v2 #1;
+    #    after ergo_expert_major_rms_norm, before sc_ragged_gather_reduce_v2).
+    mesh1 = AbstractMesh(
+        (1,),
+        ("x",),
+        axis_types=(AxisType.Auto,),
+        abstract_device=AbstractDevice("TPU7x", num_cores=2, platform="tpu"),
+    )
+    t_tok, h, inter, top_k = 4096, 8192, 4096, 8
+    ep_size, r_cnt, local_e = 16, 2, 32
+    fused_moe_func.clear_cache()
+    monkeypatch.setenv("ERGO_R2_PREFILL_BALANCE", "0")
+    with use_abstract_mesh(mesh1):
+        fn = jax.jit(
+            lambda x, w1, w2, w, ids, ns, es, ov: fused_moe_func(
+                x,
+                w1,
+                w2,
+                None,
+                None,
+                None,
+                None,
+                w,
+                ids,
+                es,
+                None,
+                ns,
+                ov,
+                topk=top_k,
+                activation="relu2_no_mul",
+                use_ep=True,
+                use_sparse_core=True,
+                skip_padded_tokens=True,
+                expert_output_norm_eps=1e-6,
+                ep_num_replicas=r_cnt,
+                ep_size=ep_size,
+            )
+        )
+        hlo = (
+            fn.trace(
+                jax.ShapeDtypeStruct((t_tok, h), jnp.bfloat16),
+                jax.ShapeDtypeStruct((local_e, h, inter), jnp.bfloat16),
+                jax.ShapeDtypeStruct((local_e, inter, h), jnp.bfloat16),
+                jax.ShapeDtypeStruct((t_tok, top_k), jnp.float32),
+                jax.ShapeDtypeStruct((t_tok, top_k), jnp.int32),
+                jax.ShapeDtypeStruct((local_e, h), jnp.float32),
+                jax.ShapeDtypeStruct((), jnp.int32),
+                jax.ShapeDtypeStruct((t_tok, h), jnp.bfloat16),
+            )
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
+        )
+    assert hlo.count("stablehlo.optimization_barrier") >= 2, (
+        f"Expected >=2 optimization_barrier ops, found {hlo.count('stablehlo.optimization_barrier')}"
+    )
+    assert "sc_ragged_gather_v2" in hlo
+    assert "ergo_expert_major_rms_norm" in hlo
+    assert "sc_ragged_gather_reduce_v2" in hlo
+    # Verify exact barrier ordering inside @fused_moe_func:
+    # ragged_gather_v2 < barrier1 < gmm_v2 < expert_major_rms_norm < barrier2 < ragged_gather_reduce_v2
+    body = hlo.split("func.func private @fused_moe_func")[1].split("\n  }\n")[0]
+    p_gath = body.index("ragged_gather_v2")
+    p_b1 = body.index("stablehlo.optimization_barrier")
+    p_gmm = body.index("gmm_v2")
+    p_norm = body.index("ergo_expert_major_rms_norm")
+    p_b2 = body.index("stablehlo.optimization_barrier", p_b1 + 1)
+    p_red = body.index("ragged_gather_reduce_v2")
+    assert p_gath < p_b1 < p_gmm < p_norm < p_b2 < p_red
+
+    # 2. CPU 0-ULP bit-exact parity: overlap_tensor passthrough leaves routed
+    #    and overlap_tensor bit-identical to the non-overlap path.
+    def _cpu_gmm_wrapper(
+        lhs, rhs, rhs_scale, rhs_bias, group_sizes, group_offset,
+        zero_initialize=False, fuse_act=None, preferred_element_type=None,
+        rhs_quant_dtype=None, expected_m=None,
+    ):
+        del rhs_scale, rhs_bias, group_offset, zero_initialize, rhs_quant_dtype, expected_m
+        m, local_e_ = lhs.shape[0], rhs.shape[0]
+        ends = jnp.cumsum(group_sizes, dtype=jnp.int32)
+        row_idx = jnp.arange(m, dtype=jnp.int32)
+        e_of_row = jnp.clip(jnp.searchsorted(ends, row_idx, side="right"), 0, local_e_ - 1)
+        out = jnp.einsum("mk,mkn->mn", lhs.astype(jnp.float32), rhs[e_of_row].astype(jnp.float32))
+        if fuse_act == "relu2_no_mul":
+            r = jnp.maximum(out, 0.0)
+            out = r * r
+        return out.astype(preferred_element_type or lhs.dtype)
+
+    monkeypatch.setattr(fm, "gmm_wrapper", _cpu_gmm_wrapper)
+    monkeypatch.setattr(fm, "_ERGO_SMALL_BATCH_VMEM_MOE", False)
+    fused_moe_func.clear_cache()
+
+    rng = np.random.default_rng(707)
+    x_j = jnp.asarray(rng.normal(0.0, 0.4, size=(64, 128)), dtype=jnp.bfloat16)
+    ov_j = jnp.asarray(rng.normal(0.0, 0.4, size=(64, 128)), dtype=jnp.bfloat16)
+    w1_j = jnp.asarray(rng.normal(0.0, 0.05, size=(4, 128, 64)), dtype=jnp.bfloat16)
+    w2_j = jnp.asarray(rng.normal(0.0, 0.05, size=(4, 64, 128)), dtype=jnp.bfloat16)
+    ns_j = jnp.asarray(rng.uniform(0.8, 1.2, size=(4, 128)), dtype=jnp.float32)
+    ids_j = jnp.asarray(rng.integers(0, 8, size=(64, 2)), dtype=jnp.int32)
+    w_j = jnp.asarray(rng.uniform(0.2, 0.8, size=(64, 2)), dtype=jnp.float32)
+
+    ref_out = fused_moe_func(
+        x_j, w1_j, w2_j, None, None, None, None, w_j, ids_j, jnp.int32(0),
+        None, ns_j, None,
+        topk=2, activation="relu2_no_mul", use_ep=True, use_sparse_core=False,
+        expert_output_norm_eps=1e-6,
+    )
+    got_out, got_ov = fused_moe_func(
+        x_j, w1_j, w2_j, None, None, None, None, w_j, ids_j, jnp.int32(0),
+        None, ns_j, ov_j,
+        topk=2, activation="relu2_no_mul", use_ep=True, use_sparse_core=False,
+        expert_output_norm_eps=1e-6,
+    )
+    np.testing.assert_array_equal(np.asarray(got_out), np.asarray(ref_out))
+    np.testing.assert_array_equal(np.asarray(got_ov), np.asarray(ov_j))

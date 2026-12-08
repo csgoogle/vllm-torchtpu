@@ -563,7 +563,8 @@ def _fused_expert_output(
     skip_padded_tokens: bool,
     ep_num_replicas: int = 1,
     ep_size: int = 1,
-) -> torch.Tensor:
+    overlap_tensor: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Routed expert output ``[tokens, hidden]`` with per-expert FP32 RMSNorm
     fused in sorted expert-major order before unpermute/combine."""
     layer = cast("TpuRoutedExperts", experts)
@@ -590,10 +591,11 @@ def _fused_expert_output(
             expert_output_norm_eps=eps,
             ep_num_replicas=ep_num_replicas,
             ep_size=ep_size,
+            overlap_tensor=overlap_tensor,
         )
     # CPU reference fallback for unit tests.
     rows = _expert_rows(experts, x, weights, ids)
-    return ergo_post_expert_finalize(
+    out = ergo_post_expert_finalize(
         rows,
         expert_output_norm_scale,
         weights,
@@ -603,6 +605,9 @@ def _fused_expert_output(
         round_routes=True,
         out_dtype=x.dtype,
     )
+    if overlap_tensor is not None:
+        return out, overlap_tensor
+    return out
 
 
 def _patch_allow_non_gated_moe_on_tpu() -> None:
@@ -791,6 +796,9 @@ class ErgoMoE(nn.Module):
         else:
             self._sp_shared_async_rs_mode = "bf16"
         self._sp_shared_async_rs = self._sp_shared_async_rs_mode != "off"
+        self._sp_overlap_shared_gather = _env_bool(
+            "ERGO_SP_OVERLAP_SHARED_GATHER", False
+        )
         self._hist_log_dir = os.environ.get("ERGO_LOG_EXPERT_HIST_DIR", "").strip()
         if self._hist_log_dir:
             self.register_buffer(
@@ -863,6 +871,20 @@ class ErgoMoE(nn.Module):
                 ep_num_replicas=self.ep_num_replicas,
                 ep_size=self.ep_size,
             )
+            if self._pack_tp_ar and self._sp_overlap_shared_gather:
+                prebuild_fused_moe_kernel(
+                    topk=self.top_k,
+                    activation="relu2_no_mul",
+                    use_ep=self.use_ep,
+                    skip_padded_tokens=self.skip_padded_tokens,
+                    topk_weights_float32=True,
+                    return_rows=False,
+                    has_expert_output_norm=True,
+                    expert_output_norm_eps=self.eps,
+                    ep_num_replicas=self.ep_num_replicas,
+                    ep_size=self.ep_size,
+                    has_overlap_tensor=True,
+                )
         else:
             parity = get_moe_reference_parity(get_current_vllm_config_or_none())
             prebuild_fused_moe_kernel(
@@ -1199,7 +1221,8 @@ class ErgoMoE(nn.Module):
             self._record_expert_hist(weights_full, ids_full)
             shared_partial = self._shared_expert(x_full)
             sp_hierrs_tc = getattr(self, "_sp_hierrs_tc", None)
-            if self._pack_tp_ar:
+
+            def _reduce_shared(t: torch.Tensor) -> torch.Tensor:
                 rs_mode = getattr(self, "_sp_shared_async_rs_mode", None)
                 if rs_mode is None:
                     rs_mode = (
@@ -1208,24 +1231,48 @@ class ErgoMoE(nn.Module):
                         else "off"
                     )
                 if rs_mode == "fp32":
-                    shared_sp = tensor_model_parallel_reduce_scatter(
-                        shared_partial.float().contiguous(), 0
+                    return tensor_model_parallel_reduce_scatter(
+                        t.float().contiguous(), 0
                     ).to(x_sp.dtype)
-                elif rs_mode == "bf16":
-                    shared_sp = _sp_reduce_scatter(shared_partial, None)
-                else:
-                    shared_sp = _sp_reduce_scatter(shared_partial, sp_hierrs_tc)
-            routed_full = _fused_expert_output(
-                self.experts,
-                x_full,
-                weights_full,
-                ids_full,
-                self.expert_output_norm.scale,
-                self.eps,
-                skip_padded_tokens=self.skip_padded_tokens,
-                ep_num_replicas=self.ep_num_replicas,
-                ep_size=self.ep_size,
-            )
+                if rs_mode == "bf16":
+                    return _sp_reduce_scatter(t, None)
+                return _sp_reduce_scatter(t, sp_hierrs_tc)
+
+            if self._pack_tp_ar and getattr(
+                self, "_sp_overlap_shared_gather", False
+            ):
+                routed_out = _fused_expert_output(
+                    self.experts,
+                    x_full,
+                    weights_full,
+                    ids_full,
+                    self.expert_output_norm.scale,
+                    self.eps,
+                    skip_padded_tokens=self.skip_padded_tokens,
+                    ep_num_replicas=self.ep_num_replicas,
+                    ep_size=self.ep_size,
+                    overlap_tensor=shared_partial,
+                )
+                assert isinstance(routed_out, tuple)
+                routed_full, shared_partial = routed_out
+                shared_sp = _reduce_shared(shared_partial)
+            else:
+                if self._pack_tp_ar:
+                    shared_sp = _reduce_shared(shared_partial)
+                routed_full = cast(
+                    torch.Tensor,
+                    _fused_expert_output(
+                        self.experts,
+                        x_full,
+                        weights_full,
+                        ids_full,
+                        self.expert_output_norm.scale,
+                        self.eps,
+                        skip_padded_tokens=self.skip_padded_tokens,
+                        ep_num_replicas=self.ep_num_replicas,
+                        ep_size=self.ep_size,
+                    ),
+                )
             combine_dtype = x_sp.dtype if self.use_bf16_combine else torch.float32
             if routed_full.dtype != combine_dtype:
                 routed_full = routed_full.to(combine_dtype)

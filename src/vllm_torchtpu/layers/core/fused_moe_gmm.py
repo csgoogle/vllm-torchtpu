@@ -3725,7 +3725,8 @@ def moe_gmm(
     expert_output_norm_scale: jax.Array | None = None,
     expert_output_norm_eps: float = 1e-12,
     expected_m: int | None = None,
-) -> jax.Array:
+    overlap_tensor: jax.Array | None = None,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
     The valid-mask gating below is a no-op for non-EP runs without
@@ -3788,6 +3789,15 @@ def moe_gmm(
             group_sizes,
             expert_output_norm_eps,
         )
+    if overlap_tensor is not None:
+        # Barrier 2 (P-M2): hold the consumer of overlap_tensor (e.g.
+        # hier_rs(shared_partial)) until gmm2 + expert_major_rms_norm complete,
+        # launching it concurrently with SparseCore ragged_gather_reduce.
+        gmm2_res, overlap_tensor = lax.optimization_barrier((gmm2_res, overlap_tensor))
+
+    def _finish(out: jax.Array) -> jax.Array | tuple[jax.Array, jax.Array]:
+        return (out, overlap_tensor) if overlap_tensor is not None else out
+
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
     use_local_ragged_combine = (
@@ -3825,13 +3835,15 @@ def moe_gmm(
             alignment = token_block_alignment(gmm2_res.shape[-1], tpu_info)
             padded_tokens = -(-num_tokens // alignment) * alignment
             if num_tokens >= alignment and padded_tokens * 2 <= num_tokens * 3:
-                return ragged_gather_reduce_v3(
-                    gmm2_res,
-                    argsort_revert_indices,
-                    topk_weights_flat,
-                    valid_mask_flat,
-                    reduce_group_size=topk,
-                ).astype(x.dtype)
+                return _finish(
+                    ragged_gather_reduce_v3(
+                        gmm2_res,
+                        argsort_revert_indices,
+                        topk_weights_flat,
+                        valid_mask_flat,
+                        reduce_group_size=topk,
+                    ).astype(x.dtype)
+                )
     if use_ep and use_sparse_core:
         if argsort_revert_indices.size <= onehot_moe_permute_threshold:
             # Use onehot + matmul for unpermutation, which can be faster
@@ -3861,13 +3873,15 @@ def moe_gmm(
                     gmm2_res.shape[1],
                     num_tokens,
                 )
-                return blockwise_onehot_unpermute(
-                    gmm2_res,
-                    token_indices_sorted,
-                    topk_weights_sorted,
-                    valid_count,
-                    num_tokens=num_tokens,
-                ).astype(x.dtype)
+                return _finish(
+                    blockwise_onehot_unpermute(
+                        gmm2_res,
+                        token_indices_sorted,
+                        topk_weights_sorted,
+                        valid_count,
+                        num_tokens=num_tokens,
+                    ).astype(x.dtype)
+                )
             # Rows past the computed prefix (non-local experts under EP,
             # skipped padded tokens) are never written by the GMM; zero them
             # so stale NaNs cannot spread through the matmul (0 * NaN == NaN).
@@ -3882,21 +3896,23 @@ def moe_gmm(
             combine = (onehot * topk_weights[..., None] * valid_mask[..., None]).sum(
                 axis=1
             )
-            return (combine @ gmm2_res).astype(x.dtype)
-        return ragged_gather_reduce(
-            gmm2_res,
-            argsort_revert_indices,
-            topk_weights_flat,
-            valid_mask_flat,
-            reduce_group_size=topk,
-        ).astype(x.dtype)
+            return _finish((combine @ gmm2_res).astype(x.dtype))
+        return _finish(
+            ragged_gather_reduce(
+                gmm2_res,
+                argsort_revert_indices,
+                topk_weights_flat,
+                valid_mask_flat,
+                reduce_group_size=topk,
+            ).astype(x.dtype)
+        )
 
     token_hidden = gmm2_res[argsort_revert_indices]
     token_topk_hidden = token_hidden.reshape((num_tokens, topk, gmm2_res.shape[-1]))
     token_topk_hidden = token_topk_hidden * jnp.expand_dims(topk_weights, axis=-1)
     token_topk_hidden = jnp.where(valid_mask[:, :, None], token_topk_hidden, 0)
     # FP32 top-k weights can promote BF16 outputs; keep the custom-op dtype.
-    return token_topk_hidden.sum(axis=1).astype(x.dtype)
+    return _finish(token_topk_hidden.sum(axis=1).astype(x.dtype))
 
 
 def moe_gmm_rows(
@@ -3992,6 +4008,7 @@ def fused_moe_func(
     experts_start: jax.Array | None = None,
     row_info: jax.Array | None = None,
     expert_output_norm_scale: jax.Array | None = None,
+    overlap_tensor: jax.Array | None = None,
     topk: int = 1,
     activation: str = "silu",
     use_ep: bool = False,
@@ -4004,7 +4021,7 @@ def fused_moe_func(
     expert_output_norm_eps: float = 1e-12,
     ep_num_replicas: int = 1,
     ep_size: int = 1,
-) -> jax.Array:
+) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Run MoE with precomputed expert ids and weights.
 
     For linear EP placement, ``experts_start`` is the first global expert id
@@ -4098,7 +4115,7 @@ def fused_moe_func(
             )
             assert w1_scale is not None and w2_scale is not None
             my_ep_rank = experts_start // jnp.int32(n_prim)
-            return ergo_small_batch_vmem_moe(
+            out = ergo_small_batch_vmem_moe(
                 hidden_states,
                 w1,
                 w2,
@@ -4112,6 +4129,7 @@ def fused_moe_func(
                 ep_size=ep_size,
                 my_ep_rank=my_ep_rank,
             )
+            return (out, overlap_tensor) if overlap_tensor is not None else out
         # Large buckets default to primary-only [0..n_prim) experts without
         # slicing w1/w2 (XLA materializes w1[:n_prim] as a 59.4 ms/step 18 GB
         # HBM copy!). When opt-in ERGO_R2_PREFILL_BALANCE is enabled on the
@@ -4208,7 +4226,7 @@ def fused_moe_func(
     ):
         logger.info_once("Selected Ergo small-batch no-permute VMEM MoE kernel")
         assert w1_scale is not None and w2_scale is not None
-        return ergo_small_batch_vmem_moe(
+        out = ergo_small_batch_vmem_moe(
             hidden_states,
             w1,
             w2,
@@ -4219,6 +4237,7 @@ def fused_moe_func(
             expert_output_norm_scale,
             expert_output_norm_eps,
         )
+        return (out, overlap_tensor) if overlap_tensor is not None else out
 
     if (
         row_info is None
@@ -4239,9 +4258,10 @@ def fused_moe_func(
         )
     ):
         logger.info_once("Selected experimental dense-expert decode MoE")
-        return dense_expert_moe(
+        out = dense_expert_moe(
             hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids
         )
+        return (out, overlap_tensor) if overlap_tensor is not None else out
 
     (
         x,
@@ -4282,7 +4302,13 @@ def fused_moe_func(
             topk=topk,
             rhs_quant_dtype=rhs_quant_dtype,
         )
-        return rows[..., :hidden_size]
+        out_rows = rows[..., :hidden_size]
+        return (out_rows, overlap_tensor) if overlap_tensor is not None else out_rows
+    if overlap_tensor is not None:
+        # Barrier 1 (P-M2): force the producer of overlap_tensor (shared_up+down
+        # on TensorCore) to finish before gmm1 starts, running in parallel with
+        # SparseCore ragged_gather_v2 above instead of leaving TC idle.
+        x, overlap_tensor = lax.optimization_barrier((x, overlap_tensor))
     expected_m = (
         max(1, (num_tokens * topk + ep_size - 1) // ep_size)
         if use_ep and ep_size > 1
@@ -4296,7 +4322,7 @@ def fused_moe_func(
         expected_m = min(
             x.shape[0], expected_m * (w1.shape[0] // active_local_experts)
         )
-    x = moe_gmm(
+    moe_out = moe_gmm(
         x,
         w1,
         w1_scale,
@@ -4319,8 +4345,14 @@ def fused_moe_func(
         expert_output_norm_scale=expert_output_norm_scale,
         expert_output_norm_eps=expert_output_norm_eps,
         expected_m=expected_m,
+        overlap_tensor=overlap_tensor,
     )
-    return x[:num_tokens, :hidden_size]
+    if overlap_tensor is not None:
+        assert isinstance(moe_out, tuple)
+        out_x, overlap_out = moe_out
+        return out_x[:num_tokens, :hidden_size], overlap_out
+    assert not isinstance(moe_out, tuple)
+    return moe_out[:num_tokens, :hidden_size]
 
 
 def _quantize_rows_fp8_block(
