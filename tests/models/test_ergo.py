@@ -5267,3 +5267,30 @@ def test_ergo_r2_prefill_balance_tpu7x_lowering(monkeypatch) -> None:
     assert "gmm_v2" in hlo
     assert "ergo_expert_major_rms_norm_e32_h8192" in hlo
     assert "all-gather" not in hlo and "all-reduce" not in hlo and "all-to-all" not in hlo
+
+
+def test_ergo_sparse_row_tile64_min_t(monkeypatch):
+    """ERGO_VMEM_MOE_SPARSE_ROW_TILE64_MIN_T moves the auto m_tile=64 threshold
+    down (default 257 keeps the 16 / 32 / 64 law); explicit tiles still win."""
+    from vllm_torchtpu.layers.core import fused_moe_gmm as gmm
+
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE", 0)
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE64_MIN_T", 257)
+    assert [gmm._resolve_ergo_sparse_row_tile(t) for t in (72, 144, 216, 256, 288)] == [
+        16,
+        32,
+        32,
+        32,
+        64,
+    ]
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE64_MIN_T", 180)
+    assert [gmm._resolve_ergo_sparse_row_tile(t) for t in (72, 144, 179, 180, 216, 256)] == [
+        16,
+        32,
+        32,
+        64,
+        64,
+        64,
+    ]
+    monkeypatch.setattr(gmm, "_ERGO_VMEM_MOE_SPARSE_ROW_TILE", 32)
+    assert gmm._resolve_ergo_sparse_row_tile(216) == 32

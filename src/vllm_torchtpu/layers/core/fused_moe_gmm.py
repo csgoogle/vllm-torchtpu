@@ -1092,12 +1092,23 @@ def _ergo_sparse_row_hbm_out_mode() -> str:
     return "on"
 
 
+# Opt-in (default 257 = unchanged): auto picks m_tile=64 from this many tokens
+# up. At B=24 spec-verify (T=216) hot experts get 36-63 rows, which m_tile=32
+# splits into 2 chunks that each re-stream the expert's full weights; m_tile=64
+# keeps them in one chunk. Tiling never changes per-row math (0-ULP).
+_ERGO_VMEM_MOE_SPARSE_ROW_TILE64_MIN_T = int(
+    os.environ.get("ERGO_VMEM_MOE_SPARSE_ROW_TILE64_MIN_T", "257").strip() or "257"
+)
+
+
 def _resolve_ergo_sparse_row_tile(num_tokens: int) -> int:
     """Select sparse-row ``m_tile`` for ``num_tokens`` (auto: 16 / 32 / 64)."""
     if _ERGO_VMEM_MOE_SPARSE_ROW_TILE > 0:
         return _ERGO_VMEM_MOE_SPARSE_ROW_TILE
     if num_tokens <= 72:
         return 16
+    if num_tokens >= _ERGO_VMEM_MOE_SPARSE_ROW_TILE64_MIN_T:
+        return 64
     if num_tokens <= 256:
         return 32
     return 64
