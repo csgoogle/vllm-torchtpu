@@ -1248,6 +1248,22 @@ def sp_ulysses_wo_enabled() -> bool:
     )
 
 
+def sp_replicated_shared_enabled() -> bool:
+    """``ERGO_PREFILL_REPLICATED_SHARED`` (default off), read at model init.
+
+    Replicates ``shared_up_proj`` and ``shared_down_proj`` on SP prefill so each
+    rank runs the shared expert directly on its token shard ``x_sp [T/TP, H]``
+    with zero ``shared_partial`` reduce-scatter and 16x smaller activations.
+    """
+    return os.environ.get("ERGO_PREFILL_REPLICATED_SHARED", "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 class ErgoSPUlyssesA2A:
     """Opt-in P-ULYSSES-wo head->token all-to-all for Ergo SP prefill.
 

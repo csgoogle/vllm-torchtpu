@@ -123,6 +123,7 @@ from .layers import (
     ergo_post_expert_finalize,
     ergo_residual_norm,
     maybe_enable_shared_expert_w8a16,
+    sp_replicated_shared_enabled,
     sp_ulysses_wo_enabled,
     pack_ergo_dp_moe_inputs,
     pack_ergo_dp_moe_inputs_fp8,
@@ -729,6 +730,7 @@ class ErgoMoE(nn.Module):
         layer_id: int = -1,
         direct_tp_ar: ErgoDirectTPAllReduce | None = None,
         ep_ragged_a2a: ErgoEPRaggedA2AMoE | None = None,
+        sp_capable: bool = False,
         sp_hierrs_tc: ErgoSPHierReduceScatter | None = None,
         sp_hierag_tc: ErgoSPHierAllGather | None = None,
         ep_direct_write_combine: ErgoEPDirectWriteCombine | None = None,
@@ -944,6 +946,27 @@ class ErgoMoE(nn.Module):
             self.shared_down_proj,
             local_intermediate_size=config.shared_intermediate_size // max(1, self.tp_size),
         )
+        # W16-P2c (ERGO_PREFILL_REPLICATED_SHARED=1, default off): replicated
+        # copies of shared_up_proj/shared_down_proj for SP prefill, fed from the
+        # same checkpoint tensors by ErgoForCausalLM.load_weights. Runs directly
+        # on x_sp [T/TP, H] (TPx smaller activations) with zero shared_partial RS.
+        self.shared_up_proj_rep: ReplicatedLinear | None = None
+        self.shared_down_proj_rep: ReplicatedLinear | None = None
+        if sp_capable and self.tp_size > 1 and sp_replicated_shared_enabled():
+            self.shared_up_proj_rep = ReplicatedLinear(
+                hidden_size,
+                config.shared_intermediate_size,
+                bias=False,
+                quant_config=linear_quant_config,
+                prefix=f"{prefix}.shared_up_proj_rep",
+            )
+            self.shared_down_proj_rep = ReplicatedLinear(
+                config.shared_intermediate_size,
+                hidden_size,
+                bias=False,
+                quant_config=linear_quant_config,
+                prefix=f"{prefix}.shared_down_proj_rep",
+            )
         self.shared_expert_output_norm = ErgoNormScale(hidden_size)
 
         if self.use_fused_expert_norm:
@@ -1071,6 +1094,29 @@ class ErgoMoE(nn.Module):
         up, _ = self.shared_up_proj(x)
         activated = F.relu(up.float()).square().to(x.dtype)
         shared, _ = self.shared_down_proj(activated)
+        if (
+            self.shared_up_proj_rep is not None
+            and self.shared_down_proj_rep is not None
+        ):
+            shared = _retain_linear_params(shared, self.shared_up_proj_rep)
+            shared = _retain_linear_params(shared, self.shared_down_proj_rep)
+        return shared
+
+    def _shared_expert_replicated(self, x_sp: torch.Tensor) -> torch.Tensor:
+        assert (
+            self.shared_up_proj_rep is not None
+            and self.shared_down_proj_rep is not None
+        )
+        # Retain sharded shared_up/down BEFORE replicated copies so SP and
+        # non-SP shape_variants traces lift all 4 parameter groups in identical
+        # FX placeholder order (383428b pattern).
+        x_in = _retain_linear_params(
+            _retain_linear_params(x_sp, self.shared_up_proj),
+            self.shared_down_proj,
+        )
+        up, _ = self.shared_up_proj_rep(x_in)
+        activated = F.relu(up.float()).square().to(x_sp.dtype)
+        shared, _ = self.shared_down_proj_rep(activated)
         return shared
 
     def _tp_all_reduce(self, tensor: torch.Tensor) -> torch.Tensor:
@@ -1340,7 +1386,10 @@ class ErgoMoE(nn.Module):
                     ids_full, weights_full, is_local_tensor=True
                 )
             self._record_expert_hist(weights_full, ids_full)
-            shared_partial = self._shared_expert(x_full)
+            use_rep_shared = (
+                self.shared_up_proj_rep is not None
+                and self.shared_down_proj_rep is not None
+            )
             sp_hierrs_tc = getattr(self, "_sp_hierrs_tc", None)
 
             def _reduce_shared(t: torch.Tensor) -> torch.Tensor:
@@ -1359,6 +1408,15 @@ class ErgoMoE(nn.Module):
                     return _sp_reduce_scatter(t, None)
                 return _sp_reduce_scatter(t, sp_hierrs_tc)
 
+            shared_partial: torch.Tensor | None = None
+            shared_sp_precomputed: torch.Tensor | None = None
+            if use_rep_shared:
+                # W16-P2c: compute shared expert directly on x_sp [T/TP, H]
+                # with zero shared_partial reduce-scatter.
+                shared_sp_precomputed = self._shared_expert_replicated(x_sp)
+            else:
+                shared_partial = self._shared_expert(x_full)
+
             ep_dw = getattr(self, "_ep_direct_write_combine", None)
             if (
                 ep_dw is not None
@@ -1368,9 +1426,13 @@ class ErgoMoE(nn.Module):
                 and self.ep_num_replicas == 1
                 and ep_dw.is_eligible(x_full, self.top_k, ep_dw.num_devices)
             ):
-                if self._pack_tp_ar:
+                if shared_sp_precomputed is not None:
+                    shared_sp = shared_sp_precomputed
+                elif self._pack_tp_ar:
+                    assert shared_partial is not None
                     shared_sp = _reduce_shared(shared_partial)
                 else:
+                    assert shared_partial is not None
                     shared_sp = dense_sequence_parallel.slice_token_shard(
                         shared_partial, num_tokens, tp_rank_buf, self.tp_size
                     )
@@ -1394,9 +1456,12 @@ class ErgoMoE(nn.Module):
                 routed_sp = ep_dw(sorted_rows, route_ids, local_count, weights_sp)
                 return routed_sp.to(x_sp.dtype), shared_sp
 
-            if self._pack_tp_ar and getattr(
-                self, "_sp_overlap_shared_gather", False
+            if (
+                shared_sp_precomputed is None
+                and self._pack_tp_ar
+                and getattr(self, "_sp_overlap_shared_gather", False)
             ):
+                assert shared_partial is not None
                 routed_out = _fused_expert_output(
                     self.experts,
                     x_full,
@@ -1413,7 +1478,10 @@ class ErgoMoE(nn.Module):
                 routed_full, shared_partial = routed_out
                 shared_sp = _reduce_shared(shared_partial)
             else:
-                if self._pack_tp_ar:
+                if shared_sp_precomputed is not None:
+                    shared_sp = shared_sp_precomputed
+                elif self._pack_tp_ar:
+                    assert shared_partial is not None
                     shared_sp = _reduce_shared(shared_partial)
                 routed_full = cast(
                     torch.Tensor,
@@ -1438,7 +1506,8 @@ class ErgoMoE(nn.Module):
                 routed_sp = dense_sequence_parallel.slice_token_shard(
                     routed_full, num_tokens, tp_rank_buf, self.tp_size
                 )
-            if not self._pack_tp_ar:
+            if shared_sp_precomputed is None and not self._pack_tp_ar:
+                assert shared_partial is not None
                 shared_sp = dense_sequence_parallel.slice_token_shard(
                     shared_partial, num_tokens, tp_rank_buf, self.tp_size
                 )
@@ -1460,6 +1529,23 @@ class ErgoMoE(nn.Module):
             weights_sp = torch.where(
                 pad_mask[:, None], torch.zeros_like(weights_sp), weights_sp
             )
+        use_rep_shared = (
+            self.shared_up_proj_rep is not None
+            and self.shared_down_proj_rep is not None
+        )
+        if use_rep_shared:
+            shared_sp = self._shared_expert_replicated(x_sp)
+            routed_sp = self._ep_ragged_a2a.call_sp(
+                x_sp.contiguous(),
+                weights_sp.contiguous(),
+                ids_sp.contiguous(),
+                layer.w13_weight,
+                layer.w2_weight,
+                w1_scale,
+                w2_scale,
+                self.expert_output_norm.scale,
+            )
+            return routed_sp, shared_sp
         if self._pack_tp_ar and self._ep_ragged_a2a.has_packed_shared:
             # Match ErgoMoE.forward's FX parameter lift order (shared weights
             # before expert weights) so SP and non-SP shape_variants traces
@@ -1559,6 +1645,7 @@ class ErgoDecoderLayer(nn.Module):
                 layer_id=layer_id,
                 direct_tp_ar=direct_tp_ar,
                 ep_ragged_a2a=ep_ragged_a2a,
+                sp_capable=sp_capable,
                 sp_hierrs_tc=sp_hierrs_tc,
                 sp_hierag_tc=sp_hierag_tc,
                 ep_direct_write_combine=ep_direct_write_combine,
@@ -2253,16 +2340,39 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
             if name.endswith(".attention.wo.weight"):
                 yield name[: -len(".wo.weight")] + ".wo_rep.weight", weight
 
+    def _duplicate_replicated_shared(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> Iterable[tuple[str, torch.Tensor]]:
+        """W16-P2c (P-SHARED-REP): feed each ``shared_{up,down}_proj`` weight
+        to ``shared_{up,down}_proj_rep.weight`` as well."""
+        for name, weight in weights:
+            yield name, weight
+            for stem in (".shared_up_proj", ".shared_down_proj"):
+                if name.endswith(stem):
+                    yield name + "_rep.weight", weight
+                elif name.endswith(stem + ".weight"):
+                    yield name[: -len(".weight")] + "_rep.weight", weight
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         uly_attn = [
             m
             for m in self.modules()
             if isinstance(m, ErgoAttention) and getattr(m, "wo_rep", None) is not None
         ]
+        rep_shared = [
+            m
+            for m in self.modules()
+            if isinstance(m, ErgoMoE)
+            and getattr(m, "shared_up_proj_rep", None) is not None
+            and getattr(m, "shared_down_proj_rep", None) is not None
+        ]
         if uly_attn:
             weights = self._duplicate_ulysses_wo(weights)
+        weights = self._transpose_in_out(weights)
+        if rep_shared:
+            weights = self._duplicate_replicated_shared(weights)
         loaded = AutoWeightsLoader(self).load_weights(
-            self._transpose_in_out(weights), mapper=self.hf_to_vllm_mapper
+            weights, mapper=self.hf_to_vllm_mapper
         )
         if uly_attn:
             n_rep = sum(1 for n in loaded if n.endswith(".attention.wo_rep.weight"))
@@ -2277,4 +2387,22 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
                 )
                 for m in uly_attn:
                     m._sp_ulysses = None
+        if rep_shared:
+            n_up = sum(1 for n in loaded if n.endswith(".shared_up_proj_rep.weight"))
+            n_down = sum(
+                1 for n in loaded if n.endswith(".shared_down_proj_rep.weight")
+            )
+            if n_up != len(rep_shared) or n_down != len(rep_shared):
+                from vllm_torchtpu.logger import init_logger
+
+                init_logger(__name__).warning(
+                    "ERGO_PREFILL_REPLICATED_SHARED disabled: loaded up=%d/%d down=%d/%d",
+                    n_up,
+                    len(rep_shared),
+                    n_down,
+                    len(rep_shared),
+                )
+                for m in rep_shared:
+                    m.shared_up_proj_rep = None
+                    m.shared_down_proj_rep = None
         return loaded
