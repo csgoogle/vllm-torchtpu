@@ -166,13 +166,20 @@ def _retain_linear_params(
     tensor: torch.Tensor, linear: nn.Module
 ) -> torch.Tensor:
     """Keep ``linear``'s lifted FX placeholders (weight, optional weight_scale)
-    present across SP and non-SP ``shape_variants`` traces at zero runtime cost
-    (XLA folds ``* 0.0`` away)."""
-    z = cast(torch.Tensor, linear.weight).reshape(-1)[0].to(tensor.dtype) * 0.0
+    present across SP and non-SP ``shape_variants`` traces at zero runtime cost.
+
+    Avoids ``.reshape(-1)[0]``: flattening a 2D ``T(32,128)`` FP8 weight forces
+    XLA to emit two 64 MB relayout copies per retained weight per step (+11.2 ms
+    on decode for P-SHARED-REP, +5.6 ms for P-ULYSSES-wo, +2.2 ms on prefill).
+    Direct scalar indexing ``[(0,) * ndim]`` + integer ``* 0`` preserves the FX
+    placeholder order while letting XLA fold the read away completely (0 B, 0 ms).
+    """
+    w = cast(torch.Tensor, linear.weight)
+    z_i = w[(0,) * w.ndim].float().to(torch.int32) * 0
     scale = getattr(linear, "weight_scale", None)
     if isinstance(scale, torch.Tensor):
-        z = z + scale.reshape(-1)[0].to(tensor.dtype) * 0.0
-    return tensor + z
+        z_i = z_i + scale[(0,) * scale.ndim].float().to(torch.int32) * 0
+    return tensor + z_i.to(tensor.dtype)
 
 
 def _sp_all_gather(
