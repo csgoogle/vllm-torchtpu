@@ -663,6 +663,75 @@ class DFlashProposer:
             paddings.append(min(paddings[-1] * 2, max_draft_tokens))
         return paddings
 
+    def _configured_draft_token_paddings(self) -> list[int] | None:
+        """Opt-in ``TPU_DFLASH_DRAFT_TOKEN_PADDINGS`` (default unset/off).
+
+        Decouples the 5-layer draft-forward padding buckets from the 64-layer
+        target model's ``num_tokens_paddings`` (e.g., target verify buckets are
+        multiples of ``K+1=9`` while DSpark draft runs at ``block_size=8``, so
+        shared buckets leave huge gaps ``8 -> 72 -> 144 -> 216`` and push
+        ``B=10..16`` above ``TPU_DSPARK_SMALL_ALL_REDUCE_MAX_ROWS=128``).
+
+        Set to ``auto`` for dense ``block_size``-aligned buckets up to
+        ``_max_chunk_reqs() * block_size``, or a comma-separated list of
+        positive multiples of ``block_size`` (e.g. ``8,16,24,32,48,64,96,128``).
+        """
+        raw = os.environ.get("TPU_DFLASH_DRAFT_TOKEN_PADDINGS", "").strip().lower()
+        if raw in ("", "0", "off", "false", "no"):
+            return None
+        bs = self.block_size
+        max_chunk_tokens = self._max_chunk_reqs() * bs
+        if raw == "auto":
+            req_counts = (
+                1,
+                2,
+                3,
+                4,
+                6,
+                8,
+                10,
+                12,
+                16,
+                20,
+                24,
+                32,
+                48,
+                64,
+                96,
+                128,
+                192,
+                256,
+            )
+            buckets = [r * bs for r in req_counts if bs <= r * bs <= max_chunk_tokens]
+        else:
+            parsed: list[int] = []
+            for tok in raw.split(","):
+                tok = tok.strip()
+                if not tok:
+                    continue
+                val = int(tok)
+                if val < bs or val % bs != 0:
+                    raise ValueError(
+                        f"TPU_DFLASH_DRAFT_TOKEN_PADDINGS entry {val} must be "
+                        f"a positive multiple of block_size={bs}"
+                    )
+                parsed.append(val)
+            if not parsed:
+                return None
+            buckets = sorted({b for b in parsed if b <= max_chunk_tokens})
+        if not buckets or buckets[-1] < max_chunk_tokens:
+            runner_aligned = [
+                b
+                for b in self._draft_token_paddings()
+                if (not buckets or b > buckets[-1])
+                and b % bs == 0
+                and b <= max_chunk_tokens
+            ]
+            buckets.extend(runner_aligned)
+            if not buckets or buckets[-1] < max_chunk_tokens:
+                buckets.append(max_chunk_tokens)
+        return buckets
+
     def draft_forward_buckets(self) -> list[int]:
         """Buckets a draft forward runs at: a full block up to a full chunk
         (see _max_chunk_reqs).
@@ -672,6 +741,9 @@ class DFlashProposer:
         DSpark runs ``block_size=8``) never trigger an invalid partial-block
         draft forward during serving or precompile.
         """
+        custom = self._configured_draft_token_paddings()
+        if custom is not None:
+            return custom
         max_draft_tokens = self._get_padded_len(
             self._max_chunk_reqs() * self.block_size
         )
@@ -686,6 +758,15 @@ class DFlashProposer:
         return [b for b in paddings if self.block_size <= b <= max_draft_tokens]
 
     def _get_padded_len(self, target_len: int) -> int:
+        custom = self._configured_draft_token_paddings()
+        if custom is not None:
+            for p in custom:
+                if p >= target_len:
+                    return p
+            raise RuntimeError(
+                f"DFlash draft forward of {target_len} tokens exceeds the largest "
+                f"configured draft bucket {custom[-1]}"
+            )
         paddings = self._draft_token_paddings()
         for p in paddings:
             if p >= target_len and p % self.block_size == 0:
@@ -1729,7 +1810,10 @@ class DFlashProposer:
         max_ctx = self._ctx_kv_max_tokens()
 
         with runner._precompile_timed("drafter first pass"):
-            for num_tokens in self._draft_token_paddings():
+            precompile_buckets = sorted(
+                set(self._draft_token_paddings()) | draft_buckets
+            )
+            for num_tokens in precompile_buckets:
                 # Precompile KV Cache Update Graph (used in both prefill and
                 # decode). It runs at the target's bucket, capped at `max_ctx`
                 # because larger buckets split into `<= max_ctx` sub-chunks.

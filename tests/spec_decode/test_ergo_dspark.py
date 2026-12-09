@@ -3541,6 +3541,43 @@ def test_draft_forward_buckets_skip_non_block_aligned_verify_sizes():
     assert proposer.draft_forward_buckets() == [8, 16, 64, 72, 128, 144, 512]
 
 
+def test_configured_draft_token_paddings_auto_and_explicit(monkeypatch):
+    from types import SimpleNamespace
+    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+
+    proposer = object.__new__(DFlashProposer)
+    proposer.speculative_config = SimpleNamespace(num_speculative_tokens=8)
+    proposer._query_block_size = lambda _k: 8
+    proposer.runner = SimpleNamespace(
+        num_tokens_paddings=[1, 8, 9, 18, 27, 36, 54, 72, 108, 216, 512, 2048],
+        num_reqs_max_model_len=16,
+        num_reqs_most_model_len=None,
+    )
+
+    # Default off preserves existing target-derived buckets.
+    monkeypatch.delenv("TPU_DFLASH_DRAFT_TOKEN_PADDINGS", raising=False)
+    assert proposer._get_padded_len(12 * 8) == 216
+    assert proposer._get_padded_len(3 * 8) == 72
+
+    # auto provides dense block-aligned buckets independent of CS_LIST.
+    monkeypatch.setenv("TPU_DFLASH_DRAFT_TOKEN_PADDINGS", "auto")
+    assert proposer.draft_forward_buckets() == [8, 16, 24, 32, 48, 64, 80, 96, 128]
+    assert proposer._get_padded_len(3 * 8) == 24
+    assert proposer._get_padded_len(12 * 8) == 96
+    assert proposer._get_padded_len(16 * 8) == 128
+
+    # Explicit list appends max_chunk_tokens if largest configured < max.
+    monkeypatch.setenv("TPU_DFLASH_DRAFT_TOKEN_PADDINGS", "8,16,32,64,96")
+    assert proposer.draft_forward_buckets() == [8, 16, 32, 64, 96, 128]
+    assert proposer._get_padded_len(12 * 8) == 96
+    assert proposer._get_padded_len(15 * 8) == 128
+
+    # Non-multiple of block_size raises ValueError.
+    monkeypatch.setenv("TPU_DFLASH_DRAFT_TOKEN_PADDINGS", "8,18,32")
+    with pytest.raises(ValueError, match="multiple of block_size=8"):
+        proposer.draft_forward_buckets()
+
+
 def test_stateless_uniform_open_and_gumbel_strictly_open_all_23bit_values(monkeypatch):
     """Regression test for IEEE-754 f32 (2^24-1)+0.5 -> 1.0 overflow:
     23-bit midpoints ((n + 0.5) * 2^-23) stay strictly inside [2^-24, 1-2^-24]
