@@ -2008,11 +2008,11 @@ class ErgoModel(nn.Module, EagleModelMixin):
         if self._pp_size > 1:
             self.start_layer, self.end_layer, self.layers = make_layers(
                 config.num_hidden_layers,
-                lambda layer_prefix: ErgoDecoderLayer(
+                lambda prefix: ErgoDecoderLayer(
                     vllm_config,
-                    int(layer_prefix.rsplit(".", 1)[-1]),
+                    int(prefix.rsplit(".", 1)[-1]),
                     rotary_emb=self.local_rotary_emb,
-                    prefix=layer_prefix,
+                    prefix=prefix,
                     direct_tp_ar=self.direct_tp_ar,
                     ep_ragged_a2a=self.ep_ragged_a2a,
                     sp_capable=self._sp_residual_enabled,
