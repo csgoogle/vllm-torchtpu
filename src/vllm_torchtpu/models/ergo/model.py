@@ -185,6 +185,33 @@ def _sp_all_gather(
     return dense_sequence_parallel.all_gather_tokens(tensor.contiguous(), num_tokens)
 
 
+def _sp_gather_router_packed(
+    weights_sp: torch.Tensor,
+    ids_sp: torch.Tensor,
+    num_tokens: int | torch.SymInt,
+    *,
+    extra_f32_col: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Gather ``(weights_sp, ids_sp[, extra_f32_col])`` in one FP32 all-gather.
+
+    Expert IDs are small integers (< 2^24) so ``ids_sp.to(torch.float32)``
+    round-trips bit-exact (0-ULP) with zero bitcasts or NaN/subnormal patterns,
+    collapsing 2-3 small SP router/scale all-gather barriers into one.
+    """
+    k = weights_sp.shape[-1]
+    parts = [weights_sp.float(), ids_sp.to(torch.float32)]
+    if extra_f32_col is not None:
+        parts.append(extra_f32_col.float())
+    packed_sp = torch.cat(parts, dim=-1).contiguous()
+    packed_full = dense_sequence_parallel.all_gather_tokens(packed_sp, num_tokens)
+    weights_full = packed_full[:, :k].to(weights_sp.dtype)
+    ids_full = packed_full[:, k : 2 * k].to(ids_sp.dtype)
+    extra_full = (
+        packed_full[:, 2 * k :].contiguous() if extra_f32_col is not None else None
+    )
+    return weights_full, ids_full, extra_full
+
+
 def _sp_quantize_all_gather_linear(
     linear: nn.Module,
     x_shard: torch.Tensor,
@@ -889,6 +916,9 @@ class ErgoMoE(nn.Module):
             "ERGO_SP_OVERLAP_SHARED_GATHER", False
         )
         self._sp_sharded_router = _env_bool("ERGO_SP_SHARDED_ROUTER", False)
+        self._sp_packed_router_ag = _env_bool("ERGO_SP_PACKED_ROUTER_AG", False)
+        self._sp_fp8_moe_ag = False
+        self._sp_fp8_shared_up = False
         self._hist_log_dir = os.environ.get("ERGO_LOG_EXPERT_HIST_DIR", "").strip()
         if self._hist_log_dir:
             self.register_buffer(
@@ -1117,6 +1147,22 @@ class ErgoMoE(nn.Module):
         up, _ = self.shared_up_proj_rep(x_in)
         activated = F.relu(up.float()).square().to(x_sp.dtype)
         shared, _ = self.shared_down_proj_rep(activated)
+        return shared
+
+    def _shared_expert_prequantized(
+        self, x_q: torch.Tensor, x_scale: torch.Tensor, out_dtype: torch.dtype
+    ) -> torch.Tensor:
+        up = dense_sequence_parallel.apply_prequantized_fp8_linear(
+            self.shared_up_proj, x_q, x_scale
+        )
+        activated = F.relu(up.float()).square().to(out_dtype)
+        shared, _ = self.shared_down_proj(activated)
+        if (
+            self.shared_up_proj_rep is not None
+            and self.shared_down_proj_rep is not None
+        ):
+            shared = _retain_linear_params(shared, self.shared_up_proj_rep)
+            shared = _retain_linear_params(shared, self.shared_down_proj_rep)
         return shared
 
     def _tp_all_reduce(self, tensor: torch.Tensor) -> torch.Tensor:
@@ -1363,23 +1409,56 @@ class ErgoMoE(nn.Module):
         routed MoE compute, and shards sandwich norms across TP ranks.
         """
         if self._ep_ragged_a2a is None:
-            if getattr(self, "_sp_sharded_router", False):
+            sp_hierag_tc = getattr(self, "_sp_hierag_tc", None)
+            x_q_full: torch.Tensor | None = None
+            x_scale_full: torch.Tensor | None = None
+            if getattr(self, "_sp_fp8_moe_ag", False):
+                # W16-P2d: quantize [T/TP, H] -> uint8 FP8 + f32 scale so the
+                # MoE input all-gather transfers 1 B/elem via hier_ag_u8.
+                x_q_sp, x_scale_sp = fp8_linear_op.quantize_fp8_activations(
+                    x_sp.contiguous()
+                )
+                if getattr(self, "_sp_sharded_router", False):
+                    weights_sp, ids_sp = self.route(x_sp)
+                    # Launch packed (weights, ids, x_scale) XLA AG before
+                    # synchronous TC hier_ag_u8 to overlap and collapse 3 -> 1.
+                    weights_full, ids_full, x_scale_full = _sp_gather_router_packed(
+                        weights_sp, ids_sp, num_tokens, extra_f32_col=x_scale_sp
+                    )
+                    assert x_scale_full is not None
+                    x_q_full = _sp_all_gather(x_q_sp, num_tokens, sp_hierag_tc)
+                    x_full = fp8_linear_op.dequantize_fp8_activations(
+                        x_q_full, x_scale_full
+                    )
+                else:
+                    x_scale_full = dense_sequence_parallel.all_gather_tokens(
+                        x_scale_sp.contiguous(), num_tokens
+                    )
+                    x_q_full = _sp_all_gather(x_q_sp, num_tokens, sp_hierag_tc)
+                    x_full = fp8_linear_op.dequantize_fp8_activations(
+                        x_q_full, x_scale_full
+                    )
+                    weights_full, ids_full = self.route(x_full)
+            elif getattr(self, "_sp_sharded_router", False):
                 # P-M3: run gate + sigmoid + topk on [T/TP, H] (16x smaller)
                 # and gather the 64 KB [T, K] routing outputs alongside x_full.
                 weights_sp, ids_sp = self.route(x_sp)
-                x_full = _sp_all_gather(
-                    x_sp, num_tokens, getattr(self, "_sp_hierag_tc", None)
-                )
-                weights_full = dense_sequence_parallel.all_gather_tokens(
-                    weights_sp.contiguous(), num_tokens
-                )
-                ids_full = dense_sequence_parallel.all_gather_tokens(
-                    ids_sp.contiguous(), num_tokens
-                )
+                if getattr(self, "_sp_packed_router_ag", False):
+                    # W16-P2e: single packed FP32 AG overlapped before TC AG.
+                    weights_full, ids_full, _ = _sp_gather_router_packed(
+                        weights_sp, ids_sp, num_tokens
+                    )
+                    x_full = _sp_all_gather(x_sp, num_tokens, sp_hierag_tc)
+                else:
+                    x_full = _sp_all_gather(x_sp, num_tokens, sp_hierag_tc)
+                    weights_full = dense_sequence_parallel.all_gather_tokens(
+                        weights_sp.contiguous(), num_tokens
+                    )
+                    ids_full = dense_sequence_parallel.all_gather_tokens(
+                        ids_sp.contiguous(), num_tokens
+                    )
             else:
-                x_full = _sp_all_gather(
-                    x_sp, num_tokens, getattr(self, "_sp_hierag_tc", None)
-                )
+                x_full = _sp_all_gather(x_sp, num_tokens, sp_hierag_tc)
                 weights_full, ids_full = self.route(x_full)
             if self.skip_padded_tokens:
                 ids_full, weights_full = token_padding.zero_routing_weights_for_padding(
@@ -1414,6 +1493,14 @@ class ErgoMoE(nn.Module):
                 # W16-P2c: compute shared expert directly on x_sp [T/TP, H]
                 # with zero shared_partial reduce-scatter.
                 shared_sp_precomputed = self._shared_expert_replicated(x_sp)
+            elif (
+                x_q_full is not None
+                and x_scale_full is not None
+                and getattr(self, "_sp_fp8_shared_up", False)
+            ):
+                shared_partial = self._shared_expert_prequantized(
+                    x_q_full, x_scale_full, x_sp.dtype
+                )
             else:
                 shared_partial = self._shared_expert(x_full)
 
@@ -1948,6 +2035,38 @@ class ErgoModel(nn.Module, EagleModelMixin):
                     len(up_layers),
                     self._sp_min_tokens,
                     self._tp_size,
+                )
+        if (
+            self._sp_residual_enabled
+            and _env_bool("ERGO_SP_FP8_MOE_AG", False)
+            and self.dtype == torch.bfloat16
+            and model_device.type == "tpu"
+        ):
+            moe_layers: list[ErgoMoE] = []
+            shared_up_preq = 0
+            for i in range(self.start_layer, self.end_layer):
+                ff = cast(ErgoDecoderLayer, self.layers[i]).feed_forward
+                if isinstance(ff, ErgoMoE) and ff._ep_ragged_a2a is None:
+                    moe_layers.append(ff)
+            if moe_layers:
+                fp8_linear_op.register_fp8_linear_ops()
+                for ff in moe_layers:
+                    ff._sp_fp8_moe_ag = True
+                    if _supports_sp_prequantized_fp8(
+                        ff.shared_up_proj, self._sp_min_tokens
+                    ):
+                        ff._sp_fp8_shared_up = True
+                        shared_up_preq += 1
+                from vllm_torchtpu.logger import init_logger
+
+                init_logger(__name__).info(
+                    "ERGO_SP_FP8_MOE_AG armed: moe_layers=%d shared_up_preq=%d "
+                    "(sp_min_tokens=%d, tp_size=%d, hierag_tc=%s)",
+                    len(moe_layers),
+                    shared_up_preq,
+                    self._sp_min_tokens,
+                    self._tp_size,
+                    self.sp_hierag_tc is not None,
                 )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:

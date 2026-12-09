@@ -55,6 +55,16 @@ def _prequantized_fp8_matmul_jax(
     )
 
 
+def _dequantize_fp8_activations_jax(
+    x_q: jax.Array, x_scale: jax.Array
+) -> jax.Array:
+    """`([m, k] uint8 FP8 bits, [m, 1] f32 row scales)` -> `[m, k]` bf16."""
+    x_fp8 = jax.lax.bitcast_convert_type(x_q, jnp.float8_e4m3fn)
+    return (x_fp8.astype(jnp.float32) * x_scale.astype(jnp.float32)).astype(
+        jnp.bfloat16
+    )
+
+
 # The ops, built once by `register_fp8_linear_ops` outside torch.compile tracing.
 _ops: dict[str, Any] = {}
 
@@ -94,7 +104,19 @@ def register_fp8_linear_ops() -> None:
         return x_q.new_empty((x_q.shape[0], w_q.shape[-1]), dtype=torch.bfloat16)
 
     matmul_op.register_fake(_fake_matmul)
-    _ops.update(quantize=quantize_op, matmul=matmul_op)
+
+    dequantize_op = pallas.jax_op(
+        "pallas::fp8_dequantize_activations", _dequantize_fp8_activations_jax
+    )
+
+    def _fake_dequantize(
+        x_q: torch.Tensor, x_scale: torch.Tensor
+    ) -> torch.Tensor:
+        del x_scale
+        return x_q.new_empty(x_q.shape, dtype=torch.bfloat16)
+
+    dequantize_op.register_fake(_fake_dequantize)
+    _ops.update(quantize=quantize_op, matmul=matmul_op, dequantize=dequantize_op)
 
 
 def quantize_fp8_activations(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -135,3 +157,25 @@ def prequantized_fp8_matmul(
             f"x_q.shape[1] ({x_q.shape[1]}), got {tuple(weight.shape)}"
         )
     return _ops["matmul"](x_q, x_scale, weight, weight_scale)
+
+
+def dequantize_fp8_activations(
+    x_q: torch.Tensor, x_scale: torch.Tensor
+) -> torch.Tensor:
+    """Dequantizes `([m, k] uint8 FP8 bits, [m, 1] f32 scales)` -> `[m, k]` bf16."""
+    if x_q.ndim != 2 or x_q.dtype != torch.uint8:
+        raise ValueError(
+            f"dequantize_fp8_activations expects 2-D uint8 x_q, got "
+            f"{x_q.dtype} {tuple(x_q.shape)}"
+        )
+    if (
+        x_scale.ndim != 2
+        or x_scale.dtype != torch.float32
+        or x_scale.shape[0] != x_q.shape[0]
+        or x_scale.shape[1] != 1
+    ):
+        raise ValueError(
+            f"dequantize_fp8_activations expects float32 x_scale of shape "
+            f"({x_q.shape[0]}, 1), got {x_scale.dtype} {tuple(x_scale.shape)}"
+        )
+    return _ops["dequantize"](x_q, x_scale)
