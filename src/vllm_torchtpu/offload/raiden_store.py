@@ -2807,7 +2807,16 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         for group_config in config.groups:
             group = kv_cache_config.kv_cache_groups[group_config.group_id]
             if isinstance(group.kv_cache_spec, AttentionSpec):
-                expected_cp_scale = parallel.pcp_size * parallel.dcp_size
+                # Mirror vLLM's resolve_dcp_kv_block_size: sliding-window and
+                # non-DCP-sharded attention groups keep rank-local block spans
+                # under DCP>1 (dcp_sharded=False), while full-attention groups
+                # scale by dcp_size.
+                dcp_scale = (
+                    parallel.dcp_size
+                    if getattr(group.kv_cache_spec, "dcp_sharded", True)
+                    else 1
+                )
+                expected_cp_scale = parallel.pcp_size * dcp_scale
                 assert group_config.tokens_per_block == (
                     group.kv_cache_spec.block_size * expected_cp_scale
                 ), (
