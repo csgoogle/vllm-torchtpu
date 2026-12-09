@@ -115,7 +115,7 @@ def ergo_residual_norm(
     post_weight: torch.Tensor,
     branch_coef: torch.Tensor,
     residual_coef: torch.Tensor,
-    next_weight: torch.Tensor,
+    next_weight: torch.Tensor | None,
     eps: float,
     shared: torch.Tensor | None = None,
     shared_scale: torch.Tensor | None = None,
@@ -129,13 +129,14 @@ def ergo_residual_norm(
        ``branch = rms_norm_f32(branch) * post_weight``
     3. Gated FP32 residual mix:
        ``residual_out = branch_coef * branch + residual_coef * residual``
-    4. Next sublayer input norm:
+    4. Optional next sublayer input norm (omitted at PP stage handoff when
+       ``next_weight is None``, returning ``(residual_out, residual_out)``):
        ``next_input = bf16(rms_norm_f32(residual_out) * next_weight)``
 
     Returns:
-        ``(residual_out_fp32, next_input_in_branch_dtype)``.
+        ``(residual_out_fp32, next_input_in_branch_dtype_or_residual)``.
     """
-    if _frn.can_use_fused_residual_norm(branch, eps):
+    if next_weight is not None and _frn.can_use_fused_residual_norm(branch, eps):
         # Opt-in R-5 (ERGO_FUSED_RESIDUAL_RMSNORM=1): one Pallas pass per row block.
         if shared is not None:
             assert shared_scale is not None
@@ -164,6 +165,8 @@ def ergo_residual_norm(
     residual_out = (
         branch_coef.float() * b + residual_coef.float() * residual.float()
     )
+    if next_weight is None:
+        return residual_out, residual_out
     next_rstd = torch.rsqrt(residual_out.square().mean(dim=-1, keepdim=True) + eps)
     next_input = (residual_out * next_rstd * next_weight.float()).to(branch_dtype)
     return residual_out, next_input

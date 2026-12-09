@@ -103,6 +103,18 @@ def _raiden_seq_on_lane_layout() -> bool:
     return vllm_envs.VLLM_KV_CACHE_LAYOUT == "HND"
 
 
+def _raiden_allow_pp16() -> bool:
+    """Opt-in (default OFF) Raiden Stage-3 admission for 16-stage pipeline
+    parallelism (W16-P1 ``pp16_prefill`` on 8c TPU v7x = 16 cores)."""
+    return os.environ.get("TPU_RAIDEN_ALLOW_PP16", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def _allowed_pp_sizes() -> tuple[int, ...]:
+    return (2, 4, 8, 16) if _raiden_allow_pp16() else (2, 4, 8)
 def raiden_qwen35_admission_topology(
     vllm_config: Any,
     *,
@@ -135,12 +147,13 @@ def raiden_qwen35_admission_topology(
         # stages, i.e. once the pinned torch_tpu builds a stage group's meshes
         # (google-pytorch/torch_tpu#4387, for a group made standalone).
         dcp_size = int(parallel_config.decode_context_parallel_size or 1)
+        allowed_pp = _allowed_pp_sizes()
         if (
             use_seq_on_lane
             and tp_size == 1
             and dp_size == 1
             and dcp_size == 1
-            and pp_size in (2, 4, 8)
+            and pp_size in allowed_pp
         ):
             return f"pp{pp_size}pcp{pcp_size}_prefill"
         raise ValueError(
@@ -149,14 +162,15 @@ def raiden_qwen35_admission_topology(
             "(VLLM_KV_CACHE_LAYOUT=HND) and kv_producer with "
             "tensor_parallel_size=1, data_parallel_size=1, "
             "decode_context_parallel_size=1, pipeline_parallel_size in "
-            f"(2, 4, 8); got prefill_context_parallel_size={pcp_size}, "
+            f"{allowed_pp}; got prefill_context_parallel_size={pcp_size}, "
             f"tensor_parallel_size={tp_size}, "
             f"data_parallel_size={dp_size}, "
             f"decode_context_parallel_size={dcp_size}, "
             f"pipeline_parallel_size={pp_size}"
         )
+    allowed_pp = _allowed_pp_sizes()
     if is_producer:
-        if tp_size == 1 and pcp_size == 1 and dp_size == 1 and pp_size in (2, 4, 8):
+        if tp_size == 1 and pcp_size == 1 and dp_size == 1 and pp_size in allowed_pp:
             return f"pp{pp_size}_prefill"
         if tp_size == 1 and pcp_size in (4, 8) and dp_size == 1:
             return f"pcp{pcp_size}_prefill"
@@ -165,19 +179,19 @@ def raiden_qwen35_admission_topology(
         raise ValueError(
             "Raiden Qwen3.5 admission topology pcp8_prefill, "
             "pcp4_prefill, dp8_prefill, dp4_prefill, dp16_prefill, or "
-            "pp{2,4,8}_prefill requires kv_producer with "
+            f"pp{allowed_pp}_prefill requires kv_producer with "
             "tensor_parallel_size=1 and either "
             "prefill_context_parallel_size in (4, 8), "
             "data_parallel_size=1; or "
             "prefill_context_parallel_size=1, "
             "data_parallel_size in (4, 8, 16); or "
-            "pipeline_parallel_size in (2, 4, 8) alone; got "
+            f"pipeline_parallel_size in {allowed_pp} alone; got "
             f"prefill_context_parallel_size={pcp_size}, "
             f"tensor_parallel_size={tp_size}, "
             f"data_parallel_size={dp_size}, "
             f"pipeline_parallel_size={pp_size}"
         )
-    if tp_size == 1 and pcp_size == 1 and dp_size == 1 and pp_size in (2, 4, 8):
+    if tp_size == 1 and pcp_size == 1 and dp_size == 1 and pp_size in allowed_pp:
         return f"pp{pp_size}_decode"
     if pcp_size != 1 or tp_size not in (1, 2, 4) or dp_size not in (2, 4, 8, 16):
         raise ValueError(
