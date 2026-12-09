@@ -374,8 +374,10 @@ export AIPERF_RUNTIME_DIR="$SCRATCH/inferencex-agentic"
 if [ -w /root/.cache/huggingface ] 2>/dev/null; then export HF_HOME=/root/.cache/huggingface; else export HF_HOME="$DATA_SCRATCH/hf_home"; fi
 # 3.12 over their 3.11: the image's own interpreter, so uv fetches no second.
 export AIPERF_PYTHON_VERSION="${AGENTX_PYTHON_VERSION:-3.12}"
-export KV_OFFLOADING=none
-unset KV_OFFLOAD_BACKEND
+# KV offloading is the caller's to state (e.g. KV_OFFLOADING=cpu
+# KV_OFFLOAD_BACKEND=raiden); default stays "none".
+export KV_OFFLOADING="${KV_OFFLOADING:-none}"
+if [ "$KV_OFFLOADING" = none ]; then unset KV_OFFLOAD_BACKEND; else export KV_OFFLOAD_BACKEND="${KV_OFFLOAD_BACKEND:-}"; fi
 export DURATION MODEL
 export MODEL_PREFIX="$MODEL_PREFIX_ARG"
 # The deployment's shape - per role TP, EP, DP attention, workers - is the
