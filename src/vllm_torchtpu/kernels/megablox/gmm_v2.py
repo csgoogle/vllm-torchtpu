@@ -269,6 +269,13 @@ class RhsRef(ABC):
         ...
 
     @abstractmethod
+    def get_scale_block(
+        self, b_id: int, start_n: int, col_size: int, replicate_size: int
+    ) -> jax.Array:
+        """Returns `[replicate_size, col_size]` scale for one quant block."""
+        ...
+
+    @abstractmethod
     def get_bias(self) -> jax.Array: ...
 
     @abstractmethod
@@ -311,10 +318,30 @@ class WeightsRef(RhsRef):
                 lax.shift_left(u16, jnp.uint16(7)),
             )
             return lax.bitcast_convert_type(bits, jnp.bfloat16)[:, None, :]
+        if self.scale.ndim == 2:
+            # 3D FP32 scales [E, num_blocks, N] load as 2D [blocks, tile_n] tiles
+            # without 8x TPU sublane padding on a size-1 dim (W16-Q1b).
+            scale = self.scale[...].astype(jnp.float32)[:, None, :]
+            if replicate_size is not None:
+                scale = jnp.broadcast_to(
+                    scale, (scale.shape[0], replicate_size, scale.shape[-1])
+                )
+            return scale
         if replicate_size is not None:
             # Perform zero-stride load for efficient broadcasting across sublanes.
             return self.scale[:, pl.ds(0, replicate_size, 0), :]
         return self.scale[...]
+
+    def get_scale_block(
+        self, b_id: int, start_n: int, col_size: int, replicate_size: int
+    ) -> jax.Array:
+        assert self.scale is not None
+        if self.scale.ndim == 2 and self.scale.dtype == jnp.float32:
+            row = self.scale[...][b_id : b_id + 1, start_n : start_n + col_size]
+            return jnp.broadcast_to(row, (replicate_size, col_size))
+        return self.get_scale(replicate_size=replicate_size)[
+            b_id, :, start_n : start_n + col_size
+        ]
 
     def get_bias(self) -> jax.Array:
         assert self.bias is not None
@@ -341,6 +368,13 @@ class FusedWeightsRef(RhsRef):
     def get_scale(self, replicate_size: int | None = None) -> jax.Array:
         s_gate = self.gate.get_scale(replicate_size)
         s_up = self.up.get_scale(replicate_size)
+        return interleave_lane(s_gate, s_up)
+
+    def get_scale_block(
+        self, b_id: int, start_n: int, col_size: int, replicate_size: int
+    ) -> jax.Array:
+        s_gate = self.gate.get_scale_block(b_id, start_n, col_size, replicate_size)
+        s_up = self.up.get_scale_block(b_id, start_n, col_size, replicate_size)
         return interleave_lane(s_gate, s_up)
 
     def get_bias(self) -> jax.Array:
@@ -396,6 +430,7 @@ class InputConfigs:
     has_global_scale: bool = False
     has_compact_scale: bool = False
     compact_scale_is_e8m0: bool = False
+    has_3d_fp32_scale: bool = False
 
     @property
     def should_unpack(self) -> bool:
@@ -480,7 +515,10 @@ class IndexMaps:
         k_row = k_id * self.cfgs.tiles.tile_k
         b_row = k_row // self.cfgs.rhs_cfgs.quant_block_size
         b_tile_id = b_row // self.cfgs.num_quant_blocks_per_tile_k
-        if self.cfgs.rhs_cfgs.has_compact_scale:
+        if (
+            self.cfgs.rhs_cfgs.has_compact_scale
+            or self.cfgs.rhs_cfgs.has_3d_fp32_scale
+        ):
             return (group_id, b_tile_id, n_id)
         return (group_id, b_tile_id, 0, n_id)
 
@@ -524,7 +562,10 @@ def generate_block_specs(
         )
     if cfgs.rhs_cfgs.has_scale:
         scale_shape = (None, cfgs.num_quant_blocks_per_tile_k, cfgs.tiles.tile_n)
-        if not cfgs.rhs_cfgs.has_compact_scale:
+        if not (
+            cfgs.rhs_cfgs.has_compact_scale
+            or cfgs.rhs_cfgs.has_3d_fp32_scale
+        ):
             scale_shape = (*scale_shape[:-1], 1, scale_shape[-1])
         rhs_scale_block_spec = pl.BlockSpec(
             scale_shape,
@@ -748,9 +789,9 @@ def inner_kernel(
 
                     if cfgs.rhs_cfgs.should_dequantize_after_matmul:
                         b_id = start_k // rhs_qbs
-                        rhs_scale_replicated = tiled_rhs_ref.get_scale(
-                            replicate_size=bucket_m
-                        )[b_id, :, start_n : start_n + col_size]
+                        rhs_scale_replicated = tiled_rhs_ref.get_scale_block(
+                            b_id, start_n, col_size, bucket_m
+                        )
                         block_acc *= rhs_scale_replicated.astype(acc_ref.dtype)
 
                     acc_n += block_acc
@@ -814,9 +855,9 @@ def inner_kernel(
                     # Apply rhs subchannel scale per quant block.
                     if cfgs.rhs_cfgs.should_dequantize_after_matmul:
                         b_id = start_k // rhs_qbs
-                        rhs_scale_replicated = tiled_rhs_ref.get_scale(
-                            replicate_size=bucket_m
-                        )[b_id, :, start_n : start_n + col_size]
+                        rhs_scale_replicated = tiled_rhs_ref.get_scale_block(
+                            b_id, start_n, col_size, bucket_m
+                        )
                         block_acc *= rhs_scale_replicated.astype(acc_ref.dtype)
 
                     acc_n += block_acc
@@ -1245,6 +1286,13 @@ def calculate_tiling(
         tile_n_limit //= fuse_act_factor
 
     def _is_tile_k_quant_block_compatible(tk: int) -> bool:
+        if rhs_cfgs.has_3d_fp32_scale:
+            # 3D FP32 scale tile has shape (tk // qbs, tile_n); keep sublane
+            # dim aligned to 8 (FP32 TPU tile height) unless covering full K.
+            return tk % rhs_cfgs.quant_block_size == 0 and (
+                tk == dims.size_k
+                or (tk // rhs_cfgs.quant_block_size) % 8 == 0
+            )
         return (
             tk % rhs_cfgs.quant_block_size == 0 or rhs_cfgs.quant_block_size % tk == 0
         )
@@ -1485,7 +1533,7 @@ def validate_inputs(
     if rhs_scale is not None:
         num_quant_blocks = rhs_scale.shape[1]
         scale_shape = (size_group, num_quant_blocks, 1, size_n)
-        if rhs_scale.dtype == jnp.uint8 and rhs_scale.ndim == 3:
+        if rhs_scale.ndim == 3 and rhs_scale.dtype in (jnp.uint8, jnp.float32):
             scale_shape = (size_group, num_quant_blocks, size_n)
         assert rhs_scale.shape == scale_shape
         assert size_k % num_quant_blocks == 0
@@ -1608,6 +1656,11 @@ def make_gmm_configs(
         and rhs_scale.ndim == 3
         and rhs_scale.dtype == jnp.uint8
     )
+    has_3d_fp32_scale = (
+        rhs_scale is not None
+        and rhs_scale.ndim == 3
+        and rhs_scale.dtype == jnp.float32
+    )
     rhs_cfgs = InputConfigs(
         quant_dtype=rhs_quant_dtype,
         quant_block_size=block_size,
@@ -1622,6 +1675,7 @@ def make_gmm_configs(
             and block_size == 32
             and rhs_quant_dtype in (jnp.float8_e4m3fn, jnp.float4_e2m1fn)
         ),
+        has_3d_fp32_scale=has_3d_fp32_scale,
     )
 
     lhs_q_dtype = None

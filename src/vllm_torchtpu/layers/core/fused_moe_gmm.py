@@ -160,14 +160,20 @@ def requant_unpack_kmajor(
 
 
 def requant_mxfp4_unpack_kmajor(
-    w_packed: jax.Array, scale_u8: jax.Array, block: int = 128
+    w_packed: jax.Array,
+    scale_u8: jax.Array,
+    block: int = 128,
+    *,
+    compact_3d: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Requantize block-32 MXFP4 (packed E2M1 + UE8M0) to ``block >= 128`` native FP4.
 
     Reconstructs exact block-32 weights on-device per expert (bounded scratch HBM)
     and selects the minimum-MSE scale per ``block`` from power-of-2 and amax/6
     candidates, returning K-major ``float4_e2m1fn`` ``[..., K, N]`` and FP32
-    ``[..., K//block, 1, N]`` scales for W4A8/W4A16 MXU execution without HBM bloat.
+    ``[..., K//block, 1, N]`` scales (or 3D ``[..., K//block, N]`` when
+    ``compact_3d=True`` to eliminate 8x TPU sublane padding and the per-step
+    ``{3,2,1,0}->{3,1,2,0}`` scale copy in ``ergo_small_batch_vmem_moe``).
     """
     orig_ndim = w_packed.ndim
     wp_3d = w_packed[None, ...] if orig_ndim == 2 else w_packed
@@ -238,9 +244,10 @@ def requant_mxfp4_unpack_kmajor(
         best_q = best_q.reshape(n_dim, size_k)
         best_s = best_s.squeeze(-1).astype(jnp.float32)
         best_s = jnp.where(amax.squeeze(-1) == 0.0, jnp.float32(0.0), best_s)
-        return jnp.swapaxes(best_q, -1, -2), jnp.expand_dims(
-            jnp.swapaxes(best_s, -1, -2), -2
-        )
+        s_kmajor = jnp.swapaxes(best_s, -1, -2)
+        if not compact_3d:
+            s_kmajor = jnp.expand_dims(s_kmajor, -2)
+        return jnp.swapaxes(best_q, -1, -2), s_kmajor
 
     w_out, s_out = lax.map(_requant_one, (wp_3d, su8_3d))
     if orig_ndim == 2:
@@ -4618,9 +4625,19 @@ def _fused_moe_func_impl(
 
     # Convert 3D scale [experts, blocks, N] to 4D [experts, blocks, 1, N]
     # expected by gmm_v2, except compact uint8 scales which stay 3D.
-    if w1_scale is not None and w1_scale.ndim == 3 and w1_scale.dtype != jnp.uint8:
+    if (
+        w1_scale is not None
+        and w1_scale.ndim == 3
+        and w1_scale.dtype != jnp.uint8
+        and not (w1_scale.dtype == jnp.float32 and w1_scale.shape[1] % 8 == 0)
+    ):
         w1_scale = jnp.expand_dims(w1_scale, 2)
-    if w2_scale is not None and w2_scale.ndim == 3 and w2_scale.dtype != jnp.uint8:
+    if (
+        w2_scale is not None
+        and w2_scale.ndim == 3
+        and w2_scale.dtype != jnp.uint8
+        and not (w2_scale.dtype == jnp.float32 and w2_scale.shape[1] % 8 == 0)
+    ):
         w2_scale = jnp.expand_dims(w2_scale, 2)
 
     num_tokens, hidden_size = hidden_states.shape
@@ -5352,9 +5369,19 @@ def ergo_ep_ragged_a2a_moe_body(
     E4M3 dispatch (-24% total bytes); ``fp8_mode=2`` adds E4M3 dispatch +
     combine (-48.5% total bytes).
     """
-    if w1_scale is not None and w1_scale.ndim == 3 and w1_scale.dtype != jnp.uint8:
+    if (
+        w1_scale is not None
+        and w1_scale.ndim == 3
+        and w1_scale.dtype != jnp.uint8
+        and not (w1_scale.dtype == jnp.float32 and w1_scale.shape[1] % 8 == 0)
+    ):
         w1_scale = jnp.expand_dims(w1_scale, 2)
-    if w2_scale is not None and w2_scale.ndim == 3 and w2_scale.dtype != jnp.uint8:
+    if (
+        w2_scale is not None
+        and w2_scale.ndim == 3
+        and w2_scale.dtype != jnp.uint8
+        and not (w2_scale.dtype == jnp.float32 and w2_scale.shape[1] % 8 == 0)
+    ):
         w2_scale = jnp.expand_dims(w2_scale, 2)
 
     t_sp, hidden_size = x_sp.shape
@@ -5908,9 +5935,19 @@ def ergo_ep_ragged_a2a_moe_body_tbo2(
     in either microbatch is drained via lockstep ``jax.lax.cond(..., while_loop)``
     with zero dropped pairs (bit-exact parity with ``ergo_ep_ragged_a2a_moe_body``).
     """
-    if w1_scale is not None and w1_scale.ndim == 3 and w1_scale.dtype != jnp.uint8:
+    if (
+        w1_scale is not None
+        and w1_scale.ndim == 3
+        and w1_scale.dtype != jnp.uint8
+        and not (w1_scale.dtype == jnp.float32 and w1_scale.shape[1] % 8 == 0)
+    ):
         w1_scale = jnp.expand_dims(w1_scale, 2)
-    if w2_scale is not None and w2_scale.ndim == 3 and w2_scale.dtype != jnp.uint8:
+    if (
+        w2_scale is not None
+        and w2_scale.ndim == 3
+        and w2_scale.dtype != jnp.uint8
+        and not (w2_scale.dtype == jnp.float32 and w2_scale.shape[1] % 8 == 0)
+    ):
         w2_scale = jnp.expand_dims(w2_scale, 2)
 
     t_total, hidden_size = x_sp.shape

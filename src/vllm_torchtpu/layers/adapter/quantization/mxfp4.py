@@ -125,6 +125,21 @@ def _mxfp4_promote_fp8_block() -> int | None:
     return blk if blk > 0 else None
 
 
+def _vmem_moe_w4a8_3d_scale() -> bool:
+    """Opt-in (default OFF) 3D FP32 ``[E, K//block, N]`` W4A8 scales (W16-Q1b).
+
+    Avoids 8x TPU sublane padding on the size-1 dim of ``[E, K//block, 1, N]``
+    and eliminates the per-step ``{3,2,1,0}->{3,1,2,0}`` scale layout copy in
+    ``ergo_small_batch_vmem_moe`` (-5.26 ms/step on 8c L_R2).
+    """
+    return os.environ.get("ERGO_VMEM_MOE_W4A8_3D_SCALE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def _vmem_moe_w4a8_requant_block() -> int | None:
     """Opt-in block >= 128 MSE-optimal FP4 requant block for ``ERGO_VMEM_MOE_W4A8``.
 
@@ -445,17 +460,25 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
                     f"ERGO_VMEM_MOE_W4A8 requires hidden ({hidden}) and inter "
                     f"({inter}) divisible by block ({w4a8_block})."
                 )
+            use_3d_scale = (
+                _vmem_moe_w4a8_3d_scale()
+                and (hidden // w4a8_block) % 8 == 0
+                and (inter // w4a8_block) % 8 == 0
+            )
             w13_weight, w13_scale_out = requant_mxfp4_load_kmajor_fp4(
                 fresh_buffer(w13_packed),
                 fresh_buffer(w13_scale_raw),
                 w4a8_block,
+                compact_3d=use_3d_scale,
             )
             w2_weight, w2_scale_out = requant_mxfp4_load_kmajor_fp4(
                 fresh_buffer(w2_packed),
                 fresh_buffer(w2_scale_raw),
                 w4a8_block,
+                compact_3d=use_3d_scale,
             )
-            mode = f"native FP4 W4A8 MSE-requant block-{w4a8_block}"
+            scale_tag = ", 3D scale" if use_3d_scale else ""
+            mode = f"native FP4 W4A8 MSE-requant block-{w4a8_block}{scale_tag}"
         elif can_compact:
             w13_scale_out = fresh_buffer(w13_scale_raw.movedim(-1, 1).contiguous())
             w2_scale_out = fresh_buffer(w2_scale_raw.movedim(-1, 1).contiguous())
