@@ -2040,7 +2040,7 @@ class ErgoModel(nn.Module, EagleModelMixin):
             self._sp_residual_enabled
             and _env_bool("ERGO_SP_FP8_MOE_AG", False)
             and self.dtype == torch.bfloat16
-            and model_device.type == "tpu"
+            and self.embed_tokens.weight.device.type == "tpu"
         ):
             moe_layers: list[ErgoMoE] = []
             shared_up_preq = 0
