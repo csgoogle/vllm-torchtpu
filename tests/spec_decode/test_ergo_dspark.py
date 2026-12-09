@@ -4913,6 +4913,59 @@ def test_ds5_small_all_reduce_allow_ctx_and_bf16_embed_ar_bit_exact() -> None:
     assert torch.equal(got_bf16, ref_bf16), "BF16 pre-AR embedding is not 0-ULP bit-exact!"
 
 
+def test_dspark_draft_block_size_override_slices_to_k(monkeypatch):
+    """W16-C3: VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE=8 runs the 5L backbone at its
+    trained block_size=8 while slicing both greedy and probabilistic Markov
+    outputs to K=num_speculative_tokens (e.g. K=6)."""
+    from vllm_torchtpu.spec_decode import dspark as dspark_mod
+
+    B, block_size, K, H, V, R = 2, 8, 6, 16, 32, 8
+    g = torch.Generator().manual_seed(123)
+    lm_w = torch.randn(V, H, generator=g)
+    w1 = torch.randn(V, R, generator=g)
+    w2 = torch.randn(V, R, generator=g)
+
+    def _make_stub():
+        p = object.__new__(dspark_mod.DSparkProposer)
+        p.sample_from_anchor = True
+        p._draft_block_size = block_size
+        p.speculative_config = SimpleNamespace(num_speculative_tokens=K)
+        p._use_sharded_markov_argmax = False
+        p._use_sharded_markov_prob = False
+        p._draft_probs_dtype = torch.float32
+        p.use_confidence_head = False
+        p.vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(get_vocab_size=lambda: V)
+        )
+        p.draft_model = SimpleNamespace(
+            model=lambda input_ids, positions: torch.randn(
+                input_ids.shape[0], H, generator=torch.Generator().manual_seed(7)
+            ),
+            compute_draft_logits=lambda h: h @ lm_w.t(),
+            markov_embed=lambda tok: w1[tok],
+            markov_bias=lambda emb: emb @ w2.t(),
+            map_draft_to_target=lambda tok: tok,
+            draft_id_to_target_id=None,
+        )
+        return p
+
+    p = _make_stub()
+    assert p.block_size == block_size
+    input_ids = torch.zeros(B * block_size, dtype=torch.int64)
+    positions = torch.arange(block_size, dtype=torch.int64).repeat(B)
+
+    toks_g, _ = p._forward_and_sample_impl(input_ids, positions, block_size)
+    assert toks_g.shape == (B, K)
+
+    temps = torch.ones((B, 1), dtype=torch.float32)
+    uniform_u = torch.full((B, K), 0.5, dtype=torch.float32)
+    toks_p, _, probs_p = p._forward_and_sample_prob_impl(
+        input_ids, positions, block_size, temps, uniform_u
+    )
+    assert toks_p.shape == (B, K)
+    assert probs_p.shape == (B, K, V)
+
+
 
 
 

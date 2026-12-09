@@ -170,6 +170,16 @@ class ErgoPrefixScheduler(AsyncScheduler):
             1, _env_int("TPU_SCHED_PREFILL_DEFER_MIN_TOKENS", 256)
         )
         self._prefill_defer_count: int = 0
+        # Opt-in step-based Prefill-Decode Interval (W16-C1, default OFF):
+        # mirrors SGLang --prefill-decode-interval + --prefill-decode-interval-min-bs.
+        # While >= pdi_min_bs decoders are active, emit `pdi_steps` consecutive
+        # pure-decode steps (0 prefill tokens) between prefill steps, unless a
+        # prefill waits >= pdi_max_wait_s (optional TTFT SLA backstop).
+        self._pdi_steps = max(0, _env_int("TPU_SCHED_PDI_STEPS", 0))
+        self._pdi_min_bs = max(1, _env_int("TPU_SCHED_PDI_MIN_BS", 8))
+        self._pdi_max_wait_s = max(0.0, _env_float("TPU_SCHED_PDI_MAX_WAIT_S", 0.0))
+        self._pdi_decode_streak: int = 0
+        self._pdi_defer_count: int = 0
 
         # Opt-in running-prefill hold-back for dedicated P engines (default OFF):
         # prevents a single long cold prompt (e.g. 300K-722K) in `self.running`
@@ -230,6 +240,7 @@ class ErgoPrefixScheduler(AsyncScheduler):
             "srpf_running=%s, cold_chunk_cap=%d, cold_threshold=%d, "
             "cold_min_decoders=%d, step_total_cap=%d, finish_steps=%d@%d, "
             "aging=%g tok/s, max_wait=%gs, prefill_defer=%gs(min_dec=%d,min_tok=%d), "
+            "pdi=%d(min_bs=%d,max_wait=%gs), "
             "hold_long_prefill=%s(max_consec=%d,min_rem=%d,tgt_max=%d,min_free=%d), "
             "kv_prefetch=%d@reserve=%d)",
             self._paw_window,
@@ -246,6 +257,9 @@ class ErgoPrefixScheduler(AsyncScheduler):
             self._prefill_defer_max_s,
             self._prefill_defer_min_decoders,
             self._prefill_defer_min_tokens,
+            self._pdi_steps,
+            self._pdi_min_bs,
+            self._pdi_max_wait_s,
             self._hold_long_prefill,
             self._hold_max_consecutive,
             self._hold_min_remaining,
@@ -798,6 +812,13 @@ class ErgoPrefixScheduler(AsyncScheduler):
             self._finish_decode_defer_streak += 1
         else:
             self._finish_decode_defer_streak = 0
+        if getattr(self, "_pdi_steps", 0) > 0:
+            if self._step_prefill_tokens_by_req:
+                self._pdi_decode_streak = 0
+            elif self._step_num_decoding >= getattr(self, "_pdi_min_bs", 8):
+                self._pdi_decode_streak = getattr(self, "_pdi_decode_streak", 0) + 1
+            else:
+                self._pdi_decode_streak = 0
         self._paw_steps += 1
         return out
 
@@ -849,10 +870,28 @@ class ErgoPrefixScheduler(AsyncScheduler):
         already_scheduled = self._step_decode_tokens + prior_prefill
         block_size = self._get_block_size()
 
+        # Step-based Prefill-Decode Interval (W16-C1): run `pdi_steps` clean
+        # pure-decode steps between prefill chunks when >= pdi_min_bs decoders
+        # are active, unless a prefill exceeds optional `pdi_max_wait_s`.
+        wait_s = self._wait_seconds(request, self._step_wall_time)
+        pdi_steps = getattr(self, "_pdi_steps", 0)
+        if (
+            pdi_steps > 0
+            and self._step_num_decoding >= getattr(self, "_pdi_min_bs", 8)
+            and getattr(self, "_pdi_decode_streak", 0) < pdi_steps
+            and getattr(request, "num_preemptions", 0) == 0
+            and not has_prior_prefill
+            and (
+                getattr(self, "_pdi_max_wait_s", 0.0) <= 0.0
+                or wait_s < self._pdi_max_wait_s
+            )
+        ):
+            self._pdi_defer_count = getattr(self, "_pdi_defer_count", 0) + 1
+            return 0
+
         # SLA-budgeted decode-first gate (#601/#602): emit pure-decode steps
         # while active decoders exist and this prefill is still well inside
         # its TTFT SLA budget (wait_s < PREFILL_DEFER_MAX_S).
-        wait_s = self._wait_seconds(request, self._step_wall_time)
         if (
             getattr(self, "_prefill_defer_max_s", 0.0) > 0.0
             and self._step_num_decoding >= getattr(self, "_prefill_defer_min_decoders", 1)

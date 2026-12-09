@@ -469,3 +469,58 @@ def test_no_pad_spec_decode_sets_neutral_dynamic_lookup():
     sched.num_spec_tokens = 0
     sched._apply_no_pad_spec_decode()
     assert sched.dynamic_sd_lookup is None
+
+
+def test_pdi_steps_cadence_and_sla_backstop():
+    """W16-C1: TPU_SCHED_PDI_STEPS enforces N consecutive pure-decode steps
+    between prefill chunks when >= pdi_min_bs decoders are active, while
+    allowing immediate admission below min_bs or past pdi_max_wait_s."""
+    sched = _make_sched()
+    sched._pdi_steps = 3
+    sched._pdi_min_bs = 4
+    sched._pdi_max_wait_s = 5.0
+    sched._pdi_decode_streak = 0
+    sched._prefill_defer_max_s = 0.0
+    sched._finish_decode_steps = 0
+    sched._cold_chunk_cap = 0
+    sched._step_total_cap = 0
+    sched._step_wall_time = 100.0
+    sched._step_decode_tokens = 36
+    sched._step_prefill_tokens_by_req = {}
+
+    prefill_req = types.SimpleNamespace(
+        request_id="p1",
+        num_prompt_tokens=8192,
+        num_tokens=8192,
+        num_computed_tokens=0,
+        num_preemptions=0,
+        arrival_time=99.0,  # wait_s = 1.0 < 5.0
+    )
+
+    # Below pdi_min_bs -> prefill admitted immediately.
+    sched._step_num_decoding = 3
+    assert sched._cap_prefill_tokens(prefill_req, 0, 2048) == 2048
+
+    # At/above pdi_min_bs -> deferred for streak 0, 1, 2; admitted at streak 3.
+    sched._step_num_decoding = 4
+    for streak in (0, 1, 2):
+        sched._pdi_decode_streak = streak
+        assert sched._cap_prefill_tokens(prefill_req, 0, 2048) == 0
+    sched._pdi_decode_streak = 3
+    assert sched._cap_prefill_tokens(prefill_req, 0, 2048) == 2048
+
+    # Optional SLA backstop: wait_s >= pdi_max_wait_s admits even at streak 0.
+    sched._pdi_decode_streak = 0
+    stale_req = types.SimpleNamespace(
+        request_id="p2",
+        num_prompt_tokens=8192,
+        num_tokens=8192,
+        num_computed_tokens=0,
+        num_preemptions=0,
+        arrival_time=94.0,  # wait_s = 6.0 >= 5.0
+    )
+    assert sched._cap_prefill_tokens(stale_req, 0, 2048) == 2048
+
+    # Disabled (pdi_steps=0): always admits.
+    sched._pdi_steps = 0
+    assert sched._cap_prefill_tokens(prefill_req, 0, 2048) == 2048

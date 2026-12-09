@@ -52,6 +52,7 @@ from vllm.distributed import (
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import set_forward_context
 
+from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
@@ -205,6 +206,19 @@ class DSparkProposer(DFlashProposer):
         # omit it (-> True); the speculators converter writes it explicitly.
         self.sample_from_anchor = bool(hf_dict.get("sample_from_anchor", True))
         K = self.speculative_config.num_speculative_tokens
+        default_block = self._query_block_size(K)
+        override_block = tpu_envs.VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE
+        if override_block is not None:
+            if override_block < default_block:
+                raise ValueError(
+                    f"VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE={override_block} must be "
+                    f">= query block size {default_block} required for "
+                    f"num_speculative_tokens={K} "
+                    f"(sample_from_anchor={self.sample_from_anchor})."
+                )
+            self._draft_block_size = int(override_block)
+        else:
+            self._draft_block_size = default_block
         spec = self.speculative_config
         draft_sample_method = getattr(spec, "draft_sample_method", "greedy") or "greedy"
         self.probabilistic_drafting = draft_sample_method == "probabilistic"
@@ -282,6 +296,16 @@ class DSparkProposer(DFlashProposer):
     # has_own_embed_tokens / has_own_lm_head flags the loader sets (upstream
     # load_dspark_model does the same via _should_share).
     _force_share_target_embeddings = False
+
+    @property
+    def block_size(self) -> int:
+        """Query tokens per request in a draft forward (may exceed K when
+        ``VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE`` runs a larger trained block and
+        slices the first K drafted tokens/probs/confidences)."""
+        override = getattr(self, "_draft_block_size", None)
+        if override is not None:
+            return override
+        return self._query_block_size(self.speculative_config.num_speculative_tokens)
 
     def _query_block_size(self, K: int) -> int:
         # Dense layout: K query tokens (anchor + K-1 noise), every slot
@@ -589,6 +613,13 @@ class DSparkProposer(DFlashProposer):
         draft_tokens = []
         markov_embeds = []
         sample_start = 0 if self.sample_from_anchor else 1
+        spec_cfg = getattr(self, "speculative_config", None)
+        num_k = (
+            int(spec_cfg.num_speculative_tokens)
+            if spec_cfg is not None
+            else (block_size - sample_start)
+        )
+        sample_end = min(block_size, sample_start + num_k)
 
         if self._use_sharded_markov_argmax:
             assert self._local_markov_w2_weight_t is not None
@@ -609,7 +640,7 @@ class DSparkProposer(DFlashProposer):
                     dtype=torch.int64,
                     device=valid_hidden.device,
                 )
-            for i in range(sample_start, block_size):
+            for i in range(sample_start, sample_end):
                 markov_embed = self.draft_model.markov_embed(prev)
                 me = (
                     markov_embed.to(head_dtype)
@@ -631,7 +662,7 @@ class DSparkProposer(DFlashProposer):
             # draft space and ids are remapped to target vocab after argmax.
             logits = self.draft_model.compute_draft_logits(valid_hidden)
             logits_3d = logits.view(padded_num_reqs, block_size, logits.shape[-1])
-            for i in range(sample_start, block_size):
+            for i in range(sample_start, sample_end):
                 markov_embed = self.draft_model.markov_embed(prev)
                 bias = self.draft_model.markov_bias(markov_embed)
                 step = self.draft_model.map_draft_to_target(
@@ -645,7 +676,7 @@ class DSparkProposer(DFlashProposer):
         if not self.use_confidence_head:
             return draft_tokens_chunk, hidden
         sampled_hidden = valid_hidden.view(padded_num_reqs, block_size, -1)[
-            :, sample_start:
+            :, sample_start:sample_end
         ]
         confidence = self.draft_model.compute_confidence(
             sampled_hidden.flatten(0, 1),
@@ -725,6 +756,13 @@ class DSparkProposer(DFlashProposer):
         )
         prev = ids_3d[:, 0]
         sample_start = 0 if self.sample_from_anchor else 1
+        spec_cfg = getattr(self, "speculative_config", None)
+        num_k = (
+            int(spec_cfg.num_speculative_tokens)
+            if spec_cfg is not None
+            else (block_size - sample_start)
+        )
+        sample_end = min(block_size, sample_start + num_k)
 
         probs_dtype = self._draft_probs_dtype
         temps_col = temperatures.to(torch.float32)
@@ -775,7 +813,7 @@ class DSparkProposer(DFlashProposer):
                 logits_local = logits_local[..., :v_local]
             logits_3d = logits_local.view(padded_num_reqs, block_size, v_local)
 
-            for step_idx, i in enumerate(range(sample_start, block_size)):
+            for step_idx, i in enumerate(range(sample_start, sample_end)):
                 markov_embed = self.draft_model.markov_embed(prev)
                 me = (
                     markov_embed.to(head_dtype)
@@ -984,7 +1022,7 @@ class DSparkProposer(DFlashProposer):
                     padded_num_reqs, -1
                 )
 
-            for step_idx, i in enumerate(range(sample_start, block_size)):
+            for step_idx, i in enumerate(range(sample_start, sample_end)):
                 markov_embed = self.draft_model.markov_embed(prev)
                 bias = self.draft_model.markov_bias(markov_embed)
                 step_logits = logits_3d[:, i] + bias
@@ -1024,7 +1062,7 @@ class DSparkProposer(DFlashProposer):
         if not self.use_confidence_head:
             return draft_tokens_chunk, hidden, draft_probs_chunk
         sampled_hidden = valid_hidden.view(padded_num_reqs, block_size, -1)[
-            :, sample_start:
+            :, sample_start:sample_end
         ]
         confidence = self.draft_model.compute_confidence(
             sampled_hidden.flatten(0, 1),
