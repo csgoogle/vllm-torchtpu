@@ -1865,6 +1865,7 @@ class ErgoDecoderLayer(nn.Module):
     dynamic_arg_dims={
         "input_ids": 0,
         "positions": 0,
+        "intermediate_tensors": 0,
         "inputs_embeds": 0,
     }
 )
@@ -2297,6 +2298,8 @@ class ErgoModel(nn.Module, EagleModelMixin):
                     )
         else:
             assert intermediate_tensors is not None
+            torch._check(intermediate_tensors["hidden_states"].shape[0] == num_tokens)
+            torch._check(intermediate_tensors["residual"].shape[0] == num_tokens)
             residual = (
                 intermediate_tensors["hidden_states"].float()
                 + intermediate_tensors["residual"].float()
@@ -2319,6 +2322,7 @@ class ErgoModel(nn.Module, EagleModelMixin):
                 ]
             else:
                 assert intermediate_tensors is not None
+                torch._check(intermediate_tensors["dspark_aux"].shape[0] == num_tokens)
                 pp_dspark_slots = list(
                     intermediate_tensors["dspark_aux"].split(h_dim, dim=-1)
                 )
