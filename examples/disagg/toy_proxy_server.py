@@ -97,19 +97,40 @@ class _DecodeRouter:
 
     _MAX_SESSIONS = 16384
 
-    def __init__(self, num_decodes: int, policy: str, log_interval_s: float):
+    def __init__(
+        self,
+        num_decodes: int,
+        policy: str,
+        log_interval_s: float,
+        role: str = "decode",
+        spill_ratio: float = 0.0,
+    ):
+        self.role = role
         self.policy = policy
+        self.spill_ratio = spill_ratio
         self.inflight = [0] * num_decodes
         self.dispatched = [0] * num_decodes
+        self._pinned = [0] * num_decodes
         self._cycle = itertools.cycle(range(num_decodes))
         self._session_map: OrderedDict[str, int] = OrderedDict()
         self._session_hits = 0
         self._session_misses = 0
+        self._spills = 0
         self._log_interval_s = log_interval_s
         self._next_log = time.monotonic() + log_interval_s
         self.extra_stats = ""
 
-    def _pick_least_loaded(self) -> int:
+    def _pick_least_loaded(self, balance_pinned: bool = False) -> int:
+        if balance_pinned:
+            low = min(
+                (self.inflight[i], self._pinned[i])
+                for i in range(len(self.inflight))
+            )
+            for _ in range(len(self.inflight)):
+                idx = next(self._cycle)
+                if (self.inflight[idx], self._pinned[idx]) == low:
+                    return idx
+            return 0
         low = min(self.inflight)
         # Some index holds the minimum, so this stops within one lap.
         for _ in range(len(self.inflight)):
@@ -130,13 +151,26 @@ class _DecodeRouter:
             if session_key and session_key in self._session_map:
                 idx = self._session_map[session_key]
                 self._session_map.move_to_end(session_key)
-                self._session_hits += 1
+                if self.spill_ratio > 0 and len(self.inflight) > 1:
+                    mean_inf = sum(self.inflight) / len(self.inflight)
+                    if (
+                        self.inflight[idx] >= max(4, self.spill_ratio * mean_inf)
+                        and min(self.inflight) < self.inflight[idx]
+                    ):
+                        idx = self._pick_least_loaded()
+                        self._spills += 1
+                    else:
+                        self._session_hits += 1
+                else:
+                    self._session_hits += 1
             else:
-                idx = self._pick_least_loaded()
+                idx = self._pick_least_loaded(balance_pinned=True)
                 if session_key:
                     self._session_map[session_key] = idx
+                    self._pinned[idx] += 1
                     if len(self._session_map) > self._MAX_SESSIONS:
-                        self._session_map.popitem(last=False)
+                        _, evicted = self._session_map.popitem(last=False)
+                        self._pinned[evicted] = max(0, self._pinned[evicted] - 1)
                     self._session_misses += 1
         elif self.policy == "least_loaded":
             idx = self._pick_least_loaded()
@@ -158,11 +192,12 @@ class _DecodeRouter:
             self._next_log = now + self._log_interval_s
             sticky_info = (
                 f" sticky_hits={self._session_hits} sticky_misses={self._session_misses}"
+                + (f" spills={self._spills}" if self._spills else "")
                 if self.policy == "sticky_session"
                 else ""
             )
             print(
-                f"PERF PROXY decode_routing policy={self.policy} "
+                f"PERF PROXY {self.role}_routing policy={self.policy} "
                 f"dispatched={self.dispatched} inflight={self.inflight}"
                 f"{sticky_info}{self.extra_stats}",
                 flush=True,
@@ -721,12 +756,20 @@ async def lifespan(app: FastAPI):
             }
         )
 
-    # Initialize round-robin iterators
+    # Initialize round-robin iterators and session-aware routers
     app.state.prefill_iterator = itertools.cycle(range(len(app.state.prefill_clients)))
+    app.state.prefill_router = _DecodeRouter(
+        len(app.state.prefill_clients),
+        global_args.prefill_routing,
+        _proxy_latency_interval(),
+        role="prefill",
+        spill_ratio=global_args.prefill_sticky_spill_ratio,
+    )
     app.state.decode_router = _DecodeRouter(
         len(app.state.decode_clients),
         global_args.decode_routing,
         _proxy_latency_interval(),
+        role="decode",
     )
     app.state.direct_tracker = _DirectDecodeTracker(
         global_args.direct_decode_max_delta_chars,
@@ -749,7 +792,9 @@ async def lifespan(app: FastAPI):
     print(
         f"Initialized {len(app.state.prefill_clients)} prefill clients "
         f"and {len(app.state.decode_clients)} decode clients "
-        f"(decode routing: {global_args.decode_routing}, direct decode: "
+        f"(prefill routing: {global_args.prefill_routing}"
+        f" spill_ratio={global_args.prefill_sticky_spill_ratio}, "
+        f"decode routing: {global_args.decode_routing}, direct decode: "
         f"max_delta_chars={global_args.direct_decode_max_delta_chars} "
         f"max_delta_tokens={global_args.direct_decode_max_delta_tokens})."
     )
@@ -792,6 +837,22 @@ def parse_args():
     )
     parser.add_argument(
         "--decoder-ports", "--decoder-port", type=int, nargs="+", default=[9400]
+    )
+    parser.add_argument(
+        "--prefill-routing",
+        choices=["round_robin", "least_loaded", "sticky_session"],
+        default=os.getenv("PROXY_PREFILL_ROUTING", "round_robin"),
+        help="How a request picks its prefill instance: round_robin (default), "
+        "least_loaded, or sticky_session (pin session/prompt-prefix key to "
+        "one prefill replica to preserve multi-turn prefix-cache locality).",
+    )
+    parser.add_argument(
+        "--prefill-sticky-spill-ratio",
+        type=float,
+        default=_env_float("PROXY_PREFILL_STICKY_SPILL_RATIO", 0.0),
+        help="When --prefill-routing sticky_session is enabled and >0, spill a "
+        "request to the least-loaded prefiller if its home prefiller has "
+        "inflight >= max(4, ratio * mean_inflight). 0 disables spilling.",
     )
     parser.add_argument(
         "--decode-routing",
@@ -1078,21 +1139,26 @@ async def _handle_completions(api: str, request: Request):
             flush=True,
         )
 
-        # Get the next prefill client in round-robin fashion
-        prefill_client_info = get_next_client(request.app, "prefill")
+        # Render/tokenize round-robin (stateless), then route prefill via prefill_router.
+        render_client_info = get_next_client(request.app, "prefill")
         render_endpoint = _render_endpoint_for_api(api)
         if render_endpoint is not None:
             render_response = await render_completion_prompt(
-                prefill_client_info, render_endpoint, req_data, request_id, forwarded
+                render_client_info, render_endpoint, req_data, request_id, forwarded
             )
             req_data = _replace_prompt_with_rendered_token_ids(
                 req_data, render_response.json()
             )
 
         router = request.app.state.decode_router
+        prefill_router = request.app.state.prefill_router
+        need_session_key = (
+            router.policy == "sticky_session"
+            or prefill_router.policy == "sticky_session"
+        )
         session_key = (
             _extract_decode_session_key(request.headers, req_data)
-            if router.policy == "sticky_session"
+            if need_session_key
             else None
         )
         tracker = request.app.state.direct_tracker
@@ -1109,6 +1175,7 @@ async def _handle_completions(api: str, request: Request):
             except BaseException:
                 router.release(early_idx)
                 raise
+        prefill_client_info = render_client_info
         if direct_idx is not None:
             # Conditional disaggregation: the session's decode replica holds
             # the whole previous turn; it prefills this short delta itself.
@@ -1122,6 +1189,8 @@ async def _handle_completions(api: str, request: Request):
         else:
             if tracker.enabled:
                 tracker.pd_routes += 1
+            prefill_idx = prefill_router.acquire(session_key)
+            prefill_client_info = request.app.state.prefill_clients[prefill_idx]
             try:
                 kv_uuid_log = await _prefill_hop(
                     prefill_client_info, api, req_data, request_id, forwarded,
@@ -1132,6 +1201,8 @@ async def _handle_completions(api: str, request: Request):
                     slots[early_idx].release()
                     router.release(early_idx)
                 raise
+            finally:
+                prefill_router.release(prefill_idx)
 
         # Pick the decode instance: round-robin, least loaded, or sticky session.
         decode_idx = early_idx if early_idx is not None else router.acquire(session_key)
