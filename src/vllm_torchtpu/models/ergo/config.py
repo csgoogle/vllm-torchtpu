@@ -67,8 +67,17 @@ class TPUErgoConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: VllmConfig) -> None:
         parallel = vllm_config.parallel_config
-        if parallel.pipeline_parallel_size != 1:
-            raise ValueError("Ergo on TPU requires pipeline_parallel_size=1.")
+        allow_pp = os.environ.get("ERGO_ALLOW_PP", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        if parallel.pipeline_parallel_size != 1 and not allow_pp:
+            raise ValueError(
+                "Ergo on TPU requires pipeline_parallel_size=1 "
+                "(set ERGO_ALLOW_PP=1 to opt into experimental PP)."
+            )
         allow_dcp = os.environ.get("ERGO_ALLOW_DCP", "0").strip().lower() in (
             "1",
             "true",

@@ -227,3 +227,26 @@ def test_pp_dspark_aux_packed_carry_across_16_stages() -> None:
     assert len(final_slots) == 5
     for idx, lid in enumerate(aux_layers):
         assert torch.equal(final_slots[idx], expected[lid])
+
+
+def test_ergo_config_allow_pp_opt_in(monkeypatch) -> None:
+    """W16-P1c: TPUErgoConfig rejects PP>1 by default and admits it under ERGO_ALLOW_PP=1."""
+    from vllm_torchtpu.models.ergo.config import TPUErgoConfig
+
+    cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=16,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            enable_eplb=False,
+            data_parallel_size=1,
+            enable_expert_parallel=False,
+            expert_placement_strategy="linear",
+        )
+    )
+    monkeypatch.delenv("ERGO_ALLOW_PP", raising=False)
+    with pytest.raises(ValueError, match="ERGO_ALLOW_PP=1"):
+        TPUErgoConfig.verify_and_update_config(cfg)
+
+    monkeypatch.setenv("ERGO_ALLOW_PP", "1")
+    TPUErgoConfig.verify_and_update_config(cfg)
