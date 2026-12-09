@@ -1193,22 +1193,29 @@ class TPUModelRunner(GPUModelRunner):
         self.speculative_config = self.vllm_config.speculative_config
         speculative_config = self.speculative_config
         # The producer populates draft context KV without generating proposals.
-        self._is_dspark_pd_producer = bool(
+        # Under PP>1 (opt-in ERGO_PP_DSPARK_PRODUCER=1), only the last stage
+        # hosts DSpark and runs prepare_prefill_handoff() on the carried aux
+        # hidden states; earlier stages only forward target aux states.
+        _is_dspark_pd = bool(
             transfer_config is not None
             and transfer_config.kv_connector in RAIDEN_PD_CONNECTOR_NAMES
             and transfer_config.is_kv_producer
             and speculative_config is not None
             and speculative_config.method == "dspark"
         )
-        if self._is_dspark_pd_producer:
+        _pp_dspark_ok = os.environ.get(
+            "ERGO_PP_DSPARK_PRODUCER", "0"
+        ).strip().lower() not in ("", "0", "false", "no", "off")
+        if _is_dspark_pd:
             if not self._unified_kv_layout:
                 raise ValueError("DSpark PD requires the unified block pool.")
             if self.scheduler_config.async_scheduling:
                 raise ValueError(
                     "DSpark PD producer currently requires sync scheduling."
                 )
-            if self.parallel_config.pipeline_parallel_size != 1:
+            if self.parallel_config.pipeline_parallel_size != 1 and not _pp_dspark_ok:
                 raise ValueError("DSpark PD producer currently requires PP=1.")
+        self._is_dspark_pd_producer = bool(_is_dspark_pd and self._pp_is_last)
         # Maximum query length to be considered a decode.
         self.reorder_batch_threshold = 1
         self.spec_decode_manager = SpeculativeDecodingManager(self)

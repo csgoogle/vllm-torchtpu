@@ -99,6 +99,17 @@ _REMOVED_PIPELINE_ENVS = {
 }
 
 
+def _pp_dspark_producer_enabled() -> bool:
+    """Opt-in Wave-16 P1b gate admitting PP>1 DSpark KV producers."""
+    return os.environ.get("ERGO_PP_DSPARK_PRODUCER", "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 def validate_pipeline_parallel_config(vllm_config: Any) -> None:
     """Reject configurations the TPU pipeline-parallel path does not serve.
 
@@ -157,11 +168,13 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
         # placeholder substitution reads from the device.
         unsupported = "async scheduling"
         remedy = " Pass --no-async-scheduling."
-    elif (spec := vllm_config.speculative_config) is not None and (
-        spec.method != "mtp"
-        or spec.num_speculative_tokens != 1
-        or vllm_config.kv_transfer_config is None
-        or not vllm_config.kv_transfer_config.is_kv_producer
+    elif (spec := vllm_config.speculative_config) is not None and not (
+        vllm_config.kv_transfer_config is not None
+        and vllm_config.kv_transfer_config.is_kv_producer
+        and (
+            (spec.method == "mtp" and spec.num_speculative_tokens == 1)
+            or (_pp_dspark_producer_enabled() and spec.method == "dspark")
+        )
     ):
         # The last stage hosts the draft and runs it over each prefill chunk
         # so the draft layer's KV reaches a decode peer; it never verifies,
@@ -173,7 +186,8 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
         )
         remedy = (
             " Use method=mtp with num_speculative_tokens=1 on an engine whose "
-            "kv_transfer_config has kv_role kv_producer."
+            "kv_transfer_config has kv_role kv_producer (or set "
+            "ERGO_PP_DSPARK_PRODUCER=1 for a DSpark KV producer)."
         )
     elif vllm_config.kv_transfer_config is not None and (
         others := _non_raiden_connectors(vllm_config.kv_transfer_config)
@@ -216,6 +230,12 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
 
     hf_config = vllm_config.model_config.hf_text_config
     carried = 2 if getattr(hf_config, "index_topk", None) is not None else 1
+    if (
+        _pp_dspark_producer_enabled()
+        and vllm_config.speculative_config is not None
+        and vllm_config.speculative_config.method == "dspark"
+    ):
+        carried += 1
     check_buffered_receives(
         parallel_config.pipeline_parallel_size, envs.TPU_PP_HANDOFF_DEPTH, carried
     )

@@ -1880,7 +1880,16 @@ class ErgoModel(nn.Module, EagleModelMixin):
         self._pp_is_first = bool(pp_group.is_first_rank)
         self._pp_is_last = bool(pp_group.is_last_rank)
         self._pp_bf16_handoff = _env_bool("ERGO_PP_BF16_HANDOFF", False)
-        if self._pp_is_first:
+        spec_cfg = vllm_config.speculative_config
+        self._pp_dspark_producer = bool(
+            self._pp_size > 1
+            and _env_bool("ERGO_PP_DSPARK_PRODUCER", False)
+            and spec_cfg is not None
+            and spec_cfg.method == "dspark"
+        )
+        # Under ERGO_PP_DSPARK_PRODUCER=1, Ergo-dspark has has_own_embed_tokens=False
+        # and shares target_model.model.embed_tokens on the last PP stage.
+        if self._pp_is_first or (self._pp_is_last and self._pp_dspark_producer):
             self.embed_tokens: nn.Module = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
@@ -2126,6 +2135,29 @@ class ErgoModel(nn.Module, EagleModelMixin):
                     self._tp_size,
                     self.sp_hierag_tc is not None,
                 )
+        # Wave-16 P1b (opt-in ERGO_PP_DSPARK_PRODUCER=1): carry the DSpark
+        # target_layer_ids aux hidden states across PP stages in one packed
+        # side tensor ("dspark_aux": [T, N_aux * H]) so the last stage can
+        # populate DSpark's 5 sw=32768 KV layers for Raiden P->D transfer.
+        self._pp_dspark_target_layers: tuple[int, ...] = ()
+        self._pp_dspark_layer_to_slot: dict[int, int] = {}
+        if (
+            self._pp_dspark_producer
+            and spec_cfg is not None
+            and spec_cfg.draft_model_config is not None
+        ):
+            from vllm_torchtpu.spec_decode.utils import normalize_draft_config
+
+            dflash_cfg = normalize_draft_config(spec_cfg.draft_model_config.hf_config)
+            target_ids = dflash_cfg.get("target_layer_ids")
+            if target_ids:
+                aux_offset = int(os.environ.get("TPU_DFLASH_AUX_LAYER_OFFSET", "1"))
+                self._pp_dspark_target_layers = tuple(
+                    int(i) + aux_offset for i in target_ids
+                )
+                self._pp_dspark_layer_to_slot = {
+                    lid: idx for idx, lid in enumerate(self._pp_dspark_target_layers)
+                }
 
     def make_empty_intermediate_tensors(
         self, batch_size: int, dtype: torch.dtype, device: torch.device
@@ -2134,20 +2166,28 @@ class ErgoModel(nn.Module, EagleModelMixin):
         # FP32 (default) is 0-ULP bit-exact with single-stage execution.
         # ERGO_PP_BF16_HANDOFF=1 optionally halves inter-stage P2P bytes.
         handoff_dtype = dtype if self._pp_bf16_handoff else torch.float32
-        return IntermediateTensors(
-            {
-                "hidden_states": torch.zeros(
-                    (batch_size, self.config.hidden_size),
-                    dtype=handoff_dtype,
-                    device=device,
+        tensors: dict[str, torch.Tensor] = {
+            "hidden_states": torch.zeros(
+                (batch_size, self.config.hidden_size),
+                dtype=handoff_dtype,
+                device=device,
+            ),
+            "residual": torch.zeros(
+                (batch_size, self.config.hidden_size),
+                dtype=handoff_dtype,
+                device=device,
+            ),
+        }
+        if self._pp_dspark_target_layers:
+            tensors["dspark_aux"] = torch.zeros(
+                (
+                    batch_size,
+                    len(self._pp_dspark_target_layers) * self.config.hidden_size,
                 ),
-                "residual": torch.zeros(
-                    (batch_size, self.config.hidden_size),
-                    dtype=handoff_dtype,
-                    device=device,
-                ),
-            }
-        )
+                dtype=dtype,
+                device=device,
+            )
+        return IntermediateTensors(tensors)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -2265,13 +2305,38 @@ class ErgoModel(nn.Module, EagleModelMixin):
                 residual, out_dtype=self.dtype
             )
         aux_hidden_states: list[torch.Tensor] = []
+        pp_dspark_slots: list[torch.Tensor] | None = None
+        if self._pp_dspark_target_layers:
+            h_dim = self.config.hidden_size
+            if self._pp_is_first:
+                pp_dspark_slots = [
+                    torch.zeros(
+                        (residual.shape[0], h_dim),
+                        dtype=self.dtype,
+                        device=residual.device,
+                    )
+                    for _ in self._pp_dspark_target_layers
+                ]
+            else:
+                assert intermediate_tensors is not None
+                pp_dspark_slots = list(
+                    intermediate_tensors["dspark_aux"].split(h_dim, dim=-1)
+                )
         for layer_id in range(self.start_layer, self.end_layer):
             layer = cast(ErgoDecoderLayer, self.layers[layer_id])
             # Aux state for layer i is the residual entering layer i (output of
             # i-1). ERGO_AUX_CAPTURE=normed captures that layer's attention_norm
             # output instead (the tensor the layer actually consumes), for the
             # DSpark acceptance bisect.
-            if layer_id in self.aux_hidden_state_layers:
+            if pp_dspark_slots is not None:
+                slot_idx = self._pp_dspark_layer_to_slot.get(layer_id)
+                if slot_idx is not None:
+                    pp_dspark_slots[slot_idx] = (
+                        hidden_states.to(self.dtype)
+                        if _ERGO_AUX_CAPTURE == "normed"
+                        else residual.to(self.dtype)
+                    )
+            elif layer_id in self.aux_hidden_state_layers:
                 aux_hidden_states.append(
                     hidden_states.to(self.dtype)
                     if _ERGO_AUX_CAPTURE == "normed"
@@ -2301,12 +2366,15 @@ class ErgoModel(nn.Module, EagleModelMixin):
         if not self._pp_is_last:
             handoff_dtype = self.dtype if self._pp_bf16_handoff else torch.float32
             out_res = residual.to(handoff_dtype)
-            return IntermediateTensors(
-                {
-                    "hidden_states": out_res,
-                    "residual": torch.zeros_like(out_res),
-                }
-            )
+            out_tensors: dict[str, torch.Tensor] = {
+                "hidden_states": out_res,
+                "residual": torch.zeros_like(out_res),
+            }
+            if pp_dspark_slots is not None:
+                out_tensors["dspark_aux"] = torch.cat(pp_dspark_slots, dim=-1)
+            return IntermediateTensors(out_tensors)
+        if pp_dspark_slots is not None and self.aux_hidden_state_layers:
+            return hidden_states, pp_dspark_slots
         if aux_hidden_states:
             if sp_active and _ERGO_AUX_CAPTURE != "normed":
                 aux_hidden_states = [
