@@ -73,6 +73,38 @@ def parse_hybrid_kv_group_size() -> int | str | None:
     return val
 
 
+def parse_hybrid_kv_draft_group_size() -> int | None:
+    """Return ``None`` (disabled) or positive ``int`` for small/draft buckets.
+
+    Controlled by ``TPU_HYBRID_KV_DRAFT_GROUP_SIZE`` (default ``0``, disabled).
+    When enabled alongside ``TPU_HYBRID_KV_GROUP_SIZE``, any pure-attention
+    bucket strictly smaller than the resolved ``group_size`` (or the unique
+    smallest bucket when ``min(counts) < max(counts)``) is split into groups of
+    at most this size instead of being bundled into a single multi-layer group.
+
+    Under pipeline parallelism (e.g. Ergo ``PP=16`` + 5-layer DSpark on the
+    last PP stage), bundling all 5 draft layers into 1 group forces the last
+    stage to allocate 5 physical KV storages per block (``5x`` HBM/block) vs 1
+    on all other stages. Setting ``TPU_HYBRID_KV_DRAFT_GROUP_SIZE=1`` on both P
+    and D keeps each draft layer in its own 1-layer group so every PP stage
+    uses 1 storage per block (``~5x`` more KV blocks on P).
+    """
+    raw = os.environ.get("TPU_HYBRID_KV_DRAFT_GROUP_SIZE", "0").strip().lower()
+    if raw in ("", "0", "off", "false", "no", "none"):
+        return None
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"TPU_HYBRID_KV_DRAFT_GROUP_SIZE={raw!r}: expected 0 or a positive integer."
+        ) from exc
+    if val < 1:
+        raise ValueError(
+            f"TPU_HYBRID_KV_DRAFT_GROUP_SIZE={val}: expected 0 or a positive integer."
+        )
+    return val
+
+
 def _bucket_token_weight(spec: Any) -> int:
     sw = getattr(spec, "sliding_window", None)
     if sw is not None and int(sw) > 0:
@@ -166,33 +198,56 @@ def patch_vllm_hybrid_kv_group_size() -> None:
         counts = [len(b) for b in layer_buckets]
         weights = [max(_bucket_token_weight(s) for s in sb) for sb in spec_buckets]
         group_size = choose_optimal_group_size(counts, weights, mode)
+        draft_group_size = parse_hybrid_kv_draft_group_size()
 
-        # Match upstream default when no reduction is needed.
-        if group_size == min(counts) and max(counts) >= min(counts) * 1.5:
+        # Match upstream default when no reduction is needed and no draft
+        # bucket split is requested.
+        if (
+            draft_group_size is None
+            and group_size == min(counts)
+            and max(counts) >= min(counts) * 1.5
+        ):
             return orig(kv_cache_spec)
+
+        min_count = min(counts)
+        has_sub_group_bucket = any(c < group_size for c in counts)
+        unique_smallest = (
+            counts.count(min_count) == 1 and min_count < max(counts)
+        )
 
         grouped_layers: list[list[str]] = []
         for layers in layer_buckets:
-            num_padding = group_size - len(layers) % group_size
-            if num_padding != group_size:
+            use_draft_g = draft_group_size is not None and (
+                len(layers) < group_size
+                if has_sub_group_bucket
+                else (unique_smallest and len(layers) == min_count)
+            )
+            bucket_g = (
+                min(draft_group_size, len(layers))
+                if use_draft_g and draft_group_size is not None
+                else group_size
+            )
+            num_padding = bucket_g - len(layers) % bucket_g
+            if num_padding != bucket_g:
                 logger.info(
                     "TPU_HYBRID_KV_GROUP_SIZE=%s (group_size=%d): bucket of %d "
                     "layers padded by +%d (%.2f%%)",
                     mode,
-                    group_size,
+                    bucket_g,
                     len(layers),
                     num_padding,
                     num_padding / len(layers) * 100.0,
                 )
-            num_groups = math.ceil(len(layers) / group_size)
+            num_groups = math.ceil(len(layers) / bucket_g)
             for i in range(num_groups):
                 grouped_layers.append(layers[i::num_groups])
 
         logger.info(
-            "TPU hybrid KV group patch active: counts=%s, mode=%s -> "
-            "group_size=%d (%d groups, upstream min_count=%d).",
+            "TPU hybrid KV group patch active: counts=%s, mode=%s, "
+            "draft_group_size=%s -> group_size=%d (%d groups, upstream min_count=%d).",
             counts,
             mode,
+            draft_group_size,
             group_size,
             len(grouped_layers),
             min(counts),

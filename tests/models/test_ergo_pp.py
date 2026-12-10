@@ -250,3 +250,72 @@ def test_ergo_config_allow_pp_opt_in(monkeypatch) -> None:
 
     monkeypatch.setenv("ERGO_ALLOW_PP", "1")
     TPUErgoConfig.verify_and_update_config(cfg)
+
+
+def test_hybrid_kv_draft_group_size_pp16_single_storage(monkeypatch) -> None:
+    """W16-P1i: TPU_HYBRID_KV_DRAFT_GROUP_SIZE=1 splits the 5-layer DSpark bucket
+    into 5 1-layer groups so PP=16 Worker_PP15 allocates 1 storage/block instead
+    of 5 (default 0 preserves 9-group behavior)."""
+    from vllm.v1.core import kv_cache_planning
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+
+    from vllm_torchtpu.spec_decode.kv_group_patch import (
+        parse_hybrid_kv_draft_group_size,
+        patch_vllm_hybrid_kv_group_size,
+    )
+
+    torch = pytest.importorskip("torch")
+    patch_vllm_hybrid_kv_group_size()
+
+    kv_spec: dict[str, object] = {}
+    for layer in range(64):
+        name = f"model.layers.{layer}.attention.attn"
+        if layer % 4 == 3:
+            kv_spec[name] = FullAttentionSpec(
+                block_size=512,
+                num_kv_heads=8,
+                head_size=128,
+                dtype=torch.float8_e4m3fn,
+            )
+        else:
+            kv_spec[name] = SlidingWindowSpec(
+                block_size=512,
+                num_kv_heads=8,
+                head_size=128,
+                dtype=torch.float8_e4m3fn,
+                sliding_window=512,
+            )
+    for layer in range(64, 69):
+        kv_spec[f"model.layers.{layer}.self_attn.attn"] = SlidingWindowSpec(
+            block_size=512,
+            num_kv_heads=8,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+            sliding_window=32768,
+        )
+
+    monkeypatch.setenv("TPU_HYBRID_KV_GROUP_SIZE", "8")
+    monkeypatch.delenv("TPU_HYBRID_KV_DRAFT_GROUP_SIZE", raising=False)
+    assert parse_hybrid_kv_draft_group_size() is None
+    groups_default = kv_cache_planning._get_kv_cache_groups_uniform_page_size(kv_spec)
+    assert len(groups_default) == 9
+    assert sorted(len(g.layer_names) for g in groups_default) == [5, 8, 8, 8, 8, 8, 8, 8, 8]
+
+    monkeypatch.setenv("TPU_HYBRID_KV_DRAFT_GROUP_SIZE", "1")
+    assert parse_hybrid_kv_draft_group_size() == 1
+    groups_split = kv_cache_planning._get_kv_cache_groups_uniform_page_size(kv_spec)
+    assert len(groups_split) == 13
+    assert sorted(len(g.layer_names) for g in groups_split) == (
+        [1, 1, 1, 1, 1, 8, 8, 8, 8, 8, 8, 8, 8]
+    )
+    # Every PP=16 stage (including Worker_PP15 with layers 60..63 + 64..68)
+    # must have at most 1 local layer per KV group (storages == 1).
+    for stage in range(16):
+        local = {f"model.layers.{l}.attention.attn" for l in range(stage * 4, (stage + 1) * 4)}
+        if stage == 15:
+            local |= {f"model.layers.{l}.self_attn.attn" for l in range(64, 69)}
+        assert max(sum(1 for ln in g.layer_names if ln in local) for g in groups_split) == 1
+
+    monkeypatch.setenv("TPU_HYBRID_KV_DRAFT_GROUP_SIZE", "bad")
+    with pytest.raises(ValueError, match="TPU_HYBRID_KV_DRAFT_GROUP_SIZE"):
+        parse_hybrid_kv_draft_group_size()
