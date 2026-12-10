@@ -3762,7 +3762,17 @@ class TPURaidenConnectorWorker:
 
                 assert self._raiden_manifest is not None
                 group_block_ids = req_meta.group_block_ids
-                if not group_block_ids or len(group_block_ids) != len(sol_groups):
+                if not group_block_ids or (
+                    len(group_block_ids) != len(sol_groups)
+                    and not (
+                        pipeline
+                        and len(group_block_ids) > len(sol_groups)
+                        and all(
+                            g.cache_group_index < len(group_block_ids)
+                            for g in sol_groups
+                        )
+                    )
+                ):
                     raise RuntimeError(
                         "Stage-3 SOL multi-group send requires one block table "
                         f"per transfer group: tables="
@@ -3773,9 +3783,18 @@ class TPURaidenConnectorWorker:
                 total_kv_heads = self._model_config_int("num_key_value_heads", 0)
                 dst_dcp_size = _raiden_dst_dcp_size(self.vllm_config)
                 primary_local_ids: tuple[int, ...] = ()
-                for pos, (group, raw_group_ids) in enumerate(
-                    zip(sol_groups, group_block_ids)
-                ):
+                group_pairs = (
+                    list(zip(sol_groups, group_block_ids))
+                    if len(group_block_ids) == len(sol_groups)
+                    else [
+                        (group, group_block_ids[group.cache_group_index])
+                        for group in sol_groups
+                    ]
+                )
+                for pos, (group, raw_group_ids) in enumerate(group_pairs):
+                    group_tags = self._stage3_sol_group_tags(group.cache_group_index)
+                    if not group_tags:
+                        continue
                     g_page_tokens = int(group.page_tokens)
                     g_interleave = self._raiden_interleave_tokens(
                         g_page_tokens, lowering_parallelism
@@ -3834,9 +3853,7 @@ class TPURaidenConnectorWorker:
                         tag=fa_group_tag(group.cache_group_index),
                     )
                     if g_reg.spans:
-                        for tag in self._stage3_sol_group_tags(
-                            group.cache_group_index
-                        ):
+                        for tag in group_tags:
                             fa_pool_spans.append(dataclasses.replace(g_reg, tag=tag))
                 local_ids = primary_local_ids if fa_pool_spans else ()
             elif _raiden_seq_on_lane_layout():
@@ -4573,6 +4590,11 @@ class TPURaidenConnectorWorker:
             )
         tags = [pool.tag for pool in manifest.pools_of_class(group_tag)]
         if not tags:
+            if _engine_is_pipeline(self.vllm_config):
+                # Under PP>1, a group whose layers live only on another stage
+                # (e.g. DSpark draft KV on the last stage) has 0 local pools
+                # on earlier stages.
+                return []
             raise RuntimeError(
                 f"Stage-3 admitted manifest contains no FA pools for {group_tag!r}"
             )
