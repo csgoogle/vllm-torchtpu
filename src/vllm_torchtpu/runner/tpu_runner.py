@@ -7103,6 +7103,10 @@ class TPUModelRunner(GPUModelRunner):
                         assert self.speculative_config is not None
                         replicated_draft = (
                             self.speculative_config.draft_tensor_parallel_size == 1
+                            and not (
+                                self._is_dspark_pd_producer
+                                and self.parallel_config.tensor_parallel_size == 1
+                            )
                         )
                     if replicated_draft:
                         impl.decode_query_size = 1
@@ -8941,6 +8945,19 @@ class TPUModelRunner(GPUModelRunner):
                 # drafter, and a stage that raised first would leave the
                 # others waiting at the warmup's hand-off barrier.
                 self._check_draft_buckets()
+            elif (
+                self._is_async_drafter
+                and self._is_dspark_pd_producer
+                and self.parallel_config.pipeline_parallel_size > 1
+            ):
+                # PP>1 DSpark KV producer only runs context-KV projection on the
+                # last stage (never proposes or verifies); skip single-stage
+                # decode/verify warmup which would hang on PP handoff.
+                self._async_drafter.precompile()
+                logger.info(
+                    "Skipping rejection replay and decode/verify warmup "
+                    "for PP>1 DSpark KV producer"
+                )
             elif self._is_async_drafter:
                 self._async_drafter.precompile()
                 self._precompile_rejection_sampler()
